@@ -1,0 +1,1 @@
+fn main() { let x = Some(box_new(1)) match x { _ => print_int(1) } let y = x }

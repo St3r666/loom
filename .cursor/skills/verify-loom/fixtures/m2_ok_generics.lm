@@ -1,0 +1,17 @@
+struct Pair[A, B] { first: A, second: B }
+impl[A, B] Pair[A, B] {
+    fn first(self) -> A { return self.first }
+}
+enum Choice[A, B] { Left(A), Right(B) }
+fn id[T](x: T) -> T { return x }
+fn pick[A, B](p: Pair[A, B]) -> A { return p.first() }
+fn main() {
+    let p = Pair[int, bool] { first: id(12), second: id[bool](true) }
+    if p.second { print_int(pick(p)) }
+    let q = Pair { first: false, second: 5 }
+    if !q.first() { print_int(id[int](q.second)) }
+    let x: Choice[int, bool] = Choice.Left(23)
+    match x { Left(a) => print_int(a), Right(_) => print_int(0) }
+    let y = Choice[bool, int].Right(34)
+    match y { Left(_) => print_int(0), Right(b) => print_int(b) }
+}

@@ -1,0 +1,33 @@
+fn fetch(ok: bool) -> Result[BoxInt, String] {
+    if ok { return Ok(box_new(42)) }
+    return Err("bad")
+}
+fn run(ok: bool) -> Result[int, String] {
+    let a = box_new(1)
+    defer print_int(box_get(a))
+    if true {
+        let b = box_new(2)
+        defer print_int(box_get(b))
+        defer print_int(3)
+        let x = fetch(ok)?
+        return Ok(box_get(x))
+    }
+    return Err("unused")
+}
+fn opt(ok: bool) -> Option[int] {
+    let a = box_new(4)
+    defer print_int(box_get(a))
+    let v: Option[BoxInt] = match Result[int, int].Ok(1) {
+        Ok(n) => { if ok { return Some(n) } None },
+        Err(_) => None,
+    }
+    let x = v?
+    return Some(box_get(x))
+}
+fn main() {
+    match run(false) { Ok(x) => print_int(x), Err(s) => println(s) }
+    match run(true) { Ok(x) => print_int(x), Err(s) => println(s) }
+    match opt(false) { Some(x) => print_int(x), None => print_int(0) }
+    let x: Option[int] = Some(8)
+    match x { Some(n) => print_int(n), None => print_int(0) }
+}

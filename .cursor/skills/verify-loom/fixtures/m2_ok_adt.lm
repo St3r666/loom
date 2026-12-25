@@ -1,0 +1,20 @@
+enum Shape { Empty, Circle(int), Rect(int, int) }
+
+fn area(s: Shape) -> int {
+    return match s {
+        Shape.Empty => 0,
+        Shape.Circle(r) => r * r,
+        Shape.Rect(w, h) => { let a = w * h; a },
+    }
+}
+
+fn main() {
+    print_int(area(Shape.Empty))
+    print_int(area(Shape.Circle(5)))
+    let shape = Shape.Rect(3, 4)
+    match shape {
+        Rect(w, h) => { print_int(w + h) },
+        _ => print_int(0),
+    }
+    print_int(area(shape))
+}

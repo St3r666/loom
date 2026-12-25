@@ -1,0 +1,2 @@
+enum S { A, B }
+fn main() { match S.A { A => print_int(1) } }

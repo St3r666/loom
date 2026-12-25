@@ -1,0 +1,2 @@
+fn f(x: Option[String]) { match x { Some(s) => println(s), None => {} } }
+fn main() {}

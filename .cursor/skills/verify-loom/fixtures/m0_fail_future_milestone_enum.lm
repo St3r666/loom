@@ -1,8 +1,0 @@
-enum Color {
-    Red,
-    Blue,
-}
-
-fn main() -> int {
-    return 0
-}

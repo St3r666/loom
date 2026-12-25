@@ -22,7 +22,7 @@ This directory is the maintained source for verifying the user-facing behavior a
 - Positive compilation proof requires both C11 emission and native binary execution, not `check` alone.
 - Negative safety proof requires exit code `1`, the exact `E0xxx` code, a valid source span, and proof that `loomc build` produced no output binary.
 - Report an environment-limited sanitizer check as `SKIPPED_ENV` with the missing capability from `doctor.json`. Never report `SKIPPED_ENV` as `PASS`.
-- Report an unimplemented milestone feature (`M2`–`M4`) as `UNMET_PRECONDITION` with the exact milestone and `E0501` or missing construct. Never weaken a journey to pass.
+- Report an unimplemented milestone feature (`M3`–`M4`) as `UNMET_PRECONDITION` with the exact milestone and `E0501` or missing construct. Never weaken a journey to pass.
 
 ## Feature entry contract
 
@@ -40,6 +40,6 @@ Keep compiler internals out of the map. Name only CLI commands, flags, fixtures,
 - [CLI and doctor](./cli-and-doctor.md) (`M0`, active) covers version reporting, environment doctor probes, help, bad arguments, missing files, and exit code contracts.
 - [Compile and run](./compile-and-run.md) (`M0`, active) covers `check`, deterministic `emit-c`, strict C11 `build`, native binary execution, and non-zero exit code forwarding.
 - [Memory safety (MVS)](./memory-safety-mvs.md) (`M0` + `M1`, active) covers `in`/`inout`/`sink` modes, use-after-move (`E0201`), path-based Law of Exclusivity (`E0202`), borrow escape (`E0203`), definite initialization (`E0204`), immutability (`E0205`), call-site markers (`E0206`), structs/methods, recursive drops, `defer`, `String`, and `Vec[T]` with bounds traps.
-- [Types and errors](./types-and-errors.md) (`M0`/`M1` active checks + `M2` gated) covers scalar/type diagnostics (`E0101`), honest milestone gating (`E0501` via `enum`), and gated `M2` `enum`/`match`/`Option`/`Result`/`?`/`[T]` generics.
+- [Types and errors](./types-and-errors.md) (`M0`–`M2`, active) covers scalar/type diagnostics (`E0101`), honest milestone gating (`E0501` via `interface`), and active `M2` `enum`/`match`/`Option`/`Result`/`?`/`[T]` generics.
 - [Concurrency and races](./concurrency-and-races.md) (`M3`, precondition-gated) covers `scope`, `spawn`, `chan[T]`, `select`, compile-time race rejection (`E0401`), and TSan stress runs.
 - [C11 sanitizers and UB](./c11-sanitizers-and-ub.md) (`M0`, active + env-gated sanitizers) covers strict C11 warnings-as-errors, sanitizer runtime enforcement (no silent downgrade), MSVC `/RTC1` or Clang/GCC ASan/UBSan checks, crash-freedom fuzzing, and negative-control self-verification.

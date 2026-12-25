@@ -1,0 +1,24 @@
+struct Cell { item: BoxInt }
+enum Packet { Empty, Data(BoxInt, String, Vec[int], Cell) }
+
+fn packet() -> Packet {
+    var v = Vec[int].new()
+    v.push(9)
+    return Packet.Data(box_new(11), "loom", move v, Cell { item: box_new(22) })
+}
+fn main() {
+    var a = packet()
+    let b = a
+    a = Packet.Empty
+    match b {
+        Packet.Data(x, s, v, cell) => {
+            print_int(box_get(x))
+            println(s)
+            print_int(v[0])
+            print_int(box_get(cell.item))
+        },
+        _ => print_int(0),
+    }
+    let c = packet()
+    match c { Packet.Empty => print_int(0), _ => print_int(77) }
+}

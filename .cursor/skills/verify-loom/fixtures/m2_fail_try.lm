@@ -1,0 +1,2 @@
+fn f(x: Result[int, bool]) -> Result[int, int] { return Ok(x?) }
+fn main() {}

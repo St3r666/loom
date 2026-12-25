@@ -211,7 +211,21 @@ def check_skill_structure() -> dict[str, Any]:
         "m0_fail_immutable_inout.lm",
         "m0_fail_missing_call_marker.lm",
         "m0_fail_type_mismatch.lm",
-        "m0_fail_future_milestone_enum.lm",
+        "m0_fail_future_milestone_interface.lm",
+        "m2_fail_binding.lm",
+        "m2_fail_borrow.lm",
+        "m2_fail_duplicate.lm",
+        "m2_fail_exclusive.lm",
+        "m2_fail_generic.lm",
+        "m2_fail_missing.lm",
+        "m2_fail_move.lm",
+        "m2_fail_try.lm",
+        "m2_fail_wild.lm",
+        "m2_ok_adt.lm",
+        "m2_ok_generics.lm",
+        "m2_ok_nested_try.lm",
+        "m2_ok_owned_enum.lm",
+        "m2_ok_try.lm",
         "m0_fuzz_deep_nesting.lm",
         "m0_trap_signed_overflow.lm",
         "m0_trap_div_by_zero.lm",
@@ -325,7 +339,7 @@ def run_doctor_probe(loomc_override: str | None) -> dict[str, Any]:
     version_str = ""
     loomc_doc: dict[str, Any] = {
         "ok": False,
-        "milestone": "m1",
+        "milestone": "m2",
         "git_rev": "",
         "source_fingerprint": "",
         "c_compiler": {"found": False, "kind": "none", "path": "", "c11_strict": False},
@@ -464,6 +478,18 @@ def verify_drop_trace(
     if expected_drop_order is not None and drop_ids != expected_drop_order:
         return False, f"expected drop order {expected_drop_order}, observed {drop_ids}"
     return True, f"drop trace verified: order={drop_ids}, allocs={allocs}, drops={drops}, live=0"
+
+
+def attach(run_dir: Path, case: dict[str, Any], name: str, data: bytes) -> None:
+    path = run_dir / case["evidence_dir"] / name
+    path.write_bytes(data)
+    case["artifacts"][name] = path.relative_to(run_dir).as_posix()
+
+
+def record_step(run_dir: Path, case: dict[str, Any], name: str,
+                cmd: list[str], result: dict[str, Any]) -> None:
+    data = {"command": cmd, **result}
+    attach(run_dir, case, f"{name}.json", json.dumps(data, indent=2).encode())
 
 
 def eval_positive_run(
@@ -607,7 +633,7 @@ def run_feature_cases(
     scratch_dir: Path,
 ) -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
-    active_m = doctor_data.get("active_milestone", "m1")
+    active_m = doctor_data.get("active_milestone", "m0")
     sanitizers = doctor_data.get("loomc_doctor", {}).get("sanitizers", {})
     checkout_fp = doctor_data.get("checkout_source_fingerprint", "")
 
@@ -626,7 +652,7 @@ def run_feature_cases(
             short_fp = checkout_fp[:16]
             ok = (
                 res["exit_code"] == 0
-                and ver_out.startswith("loomc 0.2.0-m1 (rev ")
+                and ver_out.startswith("loomc 0.3.0-m2 (rev ")
                 and f"fp {short_fp})" in ver_out
             )
             cases.append({
@@ -657,7 +683,7 @@ def run_feature_cases(
                     san = d.get("sanitizers", {})
                     has_keys = all(isinstance(san.get(k), bool) for k in ("address", "undefined", "thread", "rtc"))
                     fp_ok = d.get("source_fingerprint") == checkout_fp and bool(d.get("git_rev"))
-                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys and fp_ok
+                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys and fp_ok and d.get("milestone") == "m2"
                     reason = "doctor JSON healthy with C11 strict probe and matching fingerprint" if ok else f"doctor mismatch: {d}"
                 except json.JSONDecodeError as exc:
                     reason = f"doctor JSON parse error: {exc}"
@@ -1179,22 +1205,75 @@ def run_feature_cases(
                     "types-honest-milestone-gate",
                     feature,
                     "loomc check --format json (E0501)",
-                    FIXTURES_DIR / "m0_fail_future_milestone_enum.lm",
+                    FIXTURES_DIR / "m0_fail_future_milestone_interface.lm",
                     "E0501",
                 )
             )
         if include("m2"):
-            for cid in ("types-m2-adt-and-match", "types-m2-result-and-try", "types-m2-generics"):
-                cases.append(
-                    make_gated_case(
-                        run_dir,
-                        cid,
-                        feature,
-                        f"loomc check/run ({cid})",
-                        "m2",
-                        f"active compiler milestone is {active_m}; M2 ADTs/Result/generics not yet implemented",
-                    )
+            positives = [
+                ("adt-and-match", "adt", "0\n25\n7\n12", None),
+                ("owned-enum", "owned_enum", "11\nloom\n9\n22\n77", (8, [4, 1, 3, 2, 8, 5, 7, 6])),
+                ("result-and-try", "try", "3\n2\n1\nbad\n3\n2\n1\n42\n4\n0\n8", (7, [2, 1, 3, 6, 5, 4, 7])),
+                ("nested-try", "nested_try", "99\n1\n99\n2\n99\n15", (3, [1, 2, 3])),
+                ("generics", "generics", "12\n5\n23\n34", None),
+            ]
+            for name, stem, stdout, trace in positives:
+                cid = f"types-m2-{name}"
+                if MILESTONE_ORDER.get(active_m, -1) < 2:
+                    cases.append(make_gated_case(run_dir, cid, feature, "loomc run", "m2",
+                                                 f"M2 required, compiler reports {active_m}"))
+                    continue
+                fixture = FIXTURES_DIR / f"m2_ok_{stem}.lm"
+                case = eval_positive_run(
+                    loomc, run_dir, cid, feature, f"loomc run {fixture.name}", fixture,
+                    expected_stdout=stdout, extra_env={"LOOM_TRACE_DROPS": "1"},
+                    drop_expect=trace, milestone="m2",
                 )
+                cases.append(case)
+                emitted = []
+                for n in (1, 2):
+                    path = scratch_dir / f"det{n}" / f"{stem}.c"
+                    cmd = [str(loomc), "emit-c", str(fixture), "-o", str(path)]
+                    res = run_subprocess(cmd)
+                    record_step(run_dir, case, f"emit{n}", cmd, res)
+                    if res["exit_code"] != 0 or has_compiler_panic(res) or not path.is_file():
+                        case.update(status="FAIL", reason=f"emit-c run {n} failed")
+                        break
+                    emitted.append(path.read_bytes())
+                if len(emitted) == 2:
+                    hashes = [hashlib.sha256(data).hexdigest() for data in emitted]
+                    attach(run_dir, case, "emitted.c", emitted[0])
+                    attach(run_dir, case, "emitted.sha256",
+                           f"run1={hashes[0]}\nrun2={hashes[1]}\n".encode())
+                    if hashes[0] != hashes[1]:
+                        case.update(status="FAIL", reason="non-deterministic C11")
+                    if stem == "generics" and not all(token in emitted[0] for token in (
+                        b"int64_t loom_fn_LoomGen2_id_3_int(", b"bool loom_fn_LoomGen2_id_4_bool(",
+                    )):
+                        case.update(status="FAIL", reason="missing concrete int/bool specializations")
+                    if stem == "owned_enum" and not all(token in emitted[0] for token in (
+                        b"union {", b"switch (v->f_tag)", b"loom_s_Packet_move(",
+                    )):
+                        case.update(status="FAIL", reason="missing union or tagged ownership helpers")
+
+            if MILESTONE_ORDER.get(active_m, -1) >= 2:
+                for stem, code in (
+                    ("missing", "E0301"), ("duplicate", "E0302"), ("wild", "E0302"),
+                    ("move", "E0201"), ("binding", "E0201"), ("borrow", "E0203"),
+                    ("exclusive", "E0202"), ("try", "E0101"), ("generic", "E0101"),
+                ):
+                    cid = f"types-m2-reject-{stem}"
+                    fixture = FIXTURES_DIR / f"m2_fail_{stem}.lm"
+                    case = eval_negative_check(loomc, run_dir, cid, feature,
+                                               f"loomc check --format json ({code})",
+                                               fixture, code, milestone="m2")
+                    cases.append(case)
+                    binary = scratch_dir / f"{cid}.exe"
+                    cmd = [str(loomc), "build", "--format", "json", str(fixture), "-o", str(binary)]
+                    res = run_subprocess(cmd)
+                    record_step(run_dir, case, "build", cmd, res)
+                    if res["exit_code"] != 1 or binary.exists() or has_compiler_panic(res):
+                        case.update(status="FAIL", reason="build did not reject cleanly")
 
     elif feature == "concurrency-and-races":
         if include("m3"):
@@ -1722,7 +1801,7 @@ def make_stale_fingerprint_shim(scratch: Path, doctor_data: dict[str, Any]) -> P
         py_helper.write_text(
             "import sys\n"
             "if '--version' in sys.argv:\n"
-            "    print('loomc 0.2.0-m1 (rev fake, fp 0000000000000000)')\n"
+            "    print('loomc 0.3.0-m2 (rev fake, fp 0000000000000000)')\n"
             "elif 'doctor' in sys.argv:\n"
             f"    print({doc_json!r})\n",
             encoding="utf-8",
@@ -1735,7 +1814,7 @@ def make_stale_fingerprint_shim(scratch: Path, doctor_data: dict[str, Any]) -> P
             f"#!{sys.executable}\n"
             "import sys\n"
             "if '--version' in sys.argv:\n"
-            "    print('loomc 0.2.0-m1 (rev fake, fp 0000000000000000)')\n"
+            "    print('loomc 0.3.0-m2 (rev fake, fp 0000000000000000)')\n"
             "elif 'doctor' in sys.argv:\n"
             f"    print({doc_json!r})\n",
             encoding="utf-8",
@@ -2182,7 +2261,7 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
                     "run_id": target_dir.name,
                     "timestamp_utc": utc_now(),
                     "git_commit": doctor_data["git"]["commit"],
-                    "loomc_version": doctor_data["loomc_version"] or "0.2.0-m1",
+                    "loomc_version": doctor_data["loomc_version"] or "0.3.0-m2",
                     "milestone": milestone_val,
                     "status": "PASS",
                     "doctor_artifact": "doctor.json",

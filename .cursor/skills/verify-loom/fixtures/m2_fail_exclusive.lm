@@ -1,0 +1,2 @@
+fn f(x: inout Option[int], y: int) {}
+fn main() { var x = Some(1) f(inout x, match x { Some(n) => n, None => 0 }) }

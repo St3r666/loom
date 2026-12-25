@@ -1,0 +1,17 @@
+enum Bundle { Data(BoxInt, int) }
+fn consume(b: sink Bundle, n: int) -> int {
+    return match b { Data(x, _) => box_get(x) + n }
+}
+fn value(ok: bool) -> Option[int] {
+    if ok { return Some(10) }
+    return None
+}
+fn nested(first: bool, second: bool) -> Option[int] {
+    defer print_int(99)
+    return Some(consume(Bundle.Data(box_new(5), value(first)?), value(second)?))
+}
+fn main() {
+    match nested(false, true) { Some(n) => print_int(n), None => print_int(1) }
+    match nested(true, false) { Some(n) => print_int(n), None => print_int(2) }
+    match nested(true, true) { Some(n) => print_int(n), None => print_int(3) }
+}
