@@ -193,6 +193,8 @@ All commands operate on UTF-8 `.lm` source files.
 | `loomc emit-c [--format text\|json] <file.lm> [-o <out.c>]` | Check and emit deterministic C11 source to `-o` or stdout. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc build [--format text\|json] [--cc <path>] [--sanitize <mode>] [--link-c <file.c>]... <file.lm> -o <out_bin>` | Check, emit C11, compile with strict C11 flags into `<out_bin>`, and clean temp files. Repeatable `--link-c` extra C11 sources are compiled and linked into the binary. | `0` built, `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
 | `loomc run [--format text\|json] [--cc <path>] [--sanitize <mode>] [--link-c <file.c>]... <file.lm> [-- <args...>]` | Build in a disposable temp directory (including any `--link-c` sources), run the binary forwarding stdout and stderr, clean temp files, and return the program's exit code. | Program exit code on run (`102` on Loom runtime trap), `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
+| `loomc fmt [--check] <path...>` | Format `.lm` files (or directories recursively) in place, or with `--check` report files whose formatted output differs without modifying them. | `0` formatted/already clean, `1` `--check` found unformatted files, `2` CLI or I/O error |
+| `loomc test [--format text\|json] <path...>` | Extract and run every top-level `test "name" { ... }` block from `.lm` files (or directories recursively) without requiring `main`. | `0` all tests passed, `1` any test failed, `2` CLI or I/O error |
 
 `--sanitize <mode>` accepts `none`, `address`, `undefined`, `thread`, or `rtc`. If the host C compiler does not support the requested sanitizer mode, `loomc build` and `loomc run` exit `2` with an explicit diagnostic and never silently downgrade to `none`.
 
@@ -243,14 +245,14 @@ JSON format (`--format json`):
 - `E0302`: Unreachable `match` arm (M2).
 - `E0303`: Type does not satisfy required `interface` (M3).
 - `E0401`: Concurrent data-race violation (illegal borrow capture in `spawn` or non-owned send on `chan`) (M3).
-- `E0501`: Unimplemented milestone feature encountered by current compiler stage (a language feature reserved for a later milestone or separate tooling). `extern "C"` is implemented in M4.
+- `E0501`: Reserved post-v1 keyword `async` encountered by the compiler; emits a milestone-gate diagnostic instead of silently treating it as an identifier. All M0–M4 language features, including `extern "C"`, are implemented.
 
 ## 6. Staged milestones
 
 | Milestone | Scope | Verification status |
 | :--- | :--- | :--- |
-| **M0 (Bootstrap)** | `loomc` CLI (`--version`, `doctor`, `check`, `emit-c`, `build`, `run`), `fn`, `int`, `bool`, `BoxInt` (owned heap linear type with deterministic `drop`), `let`/`var`, `in`/`inout`/`sink`, `if`/`else`/`while`/`return`, `print_int`, `E0001`–`E0104`, `E0201`, `E0202`, `E0205`, `E0206`, `E0501`, deterministic C11 emission, strict C11 native build. | Implemented and live-verified |
+| **M0 (Bootstrap)** | `loomc` CLI (`--version`, `doctor`, `check`, `emit-c`, `build`, `run`, `fmt`, `test`), `fn`, `int`, `bool`, `BoxInt` (owned heap linear type with deterministic `drop`), `let`/`var`, `in`/`inout`/`sink`, `if`/`else`/`while`/`return`, `print_int`, `E0001`–`E0104`, `E0201`, `E0202`, `E0205`, `E0206`, `E0501`, deterministic C11 emission, strict C11 native build. | Implemented and live-verified |
 | **M1 (Composites & Ownership)** | `struct` values and literals, fields, `impl` methods (`self`/`inout self`/`sink self`), reverse-field recursive `drop`, path-based disjoint field exclusivity (`inout pair.a`/`inout pair.b`, `inout p.x`, `move p.a`), `E0203` borrow escape in fields/returns/borrowed fields, `E0204` definite initialization, `defer` LIFO on block/return/break/continue, loop-condition temporary cleanup, `String` (escapes, methods, `+`, `==`/`!=`, `println`), `Vec[T]` (`int`, `bool`, `BoxInt`, `String`, structs; push/index/set/for, drops, bounds traps), `break`/`continue`. | Implemented and live-verified |
 | **M2 (ADTs & Generics)** | `enum` tagged unions, exhaustive `match` (`E0301`/`E0302`), `Option[T]`, `Result[T, E]`, `?` propagation with drop/defer unwinding, `[T]` generic monomorphization. | Implemented; verified by the M2 suite |
 | **M3 (Interfaces & Concurrency)** | Implicit `interface` (static bounds and non-escaping fat pointers), `scope`, `spawn`, `chan[T]`, `select`, `E0303`, `E0401`, TSan race checks. | Implemented; verified by the M3 suite and WSL GCC TSan/ASan |
-| **M4 (Tooling & FFI)** | `extern "C"` FFI and repeatable `--link-c`, `Map[K, V]`, `Pool[T]`/`Id[T]` generational arena, CLI args (`args_len`/`args_get`), `file_read`/`file_write`, `assert`, `int_to_string`; `loom fmt`/`loom test` tooling delivered separately. | Core compiler/runtime implemented and live-verified; `loom fmt`/`loom test` staged separately |
+| **M4 (Tooling & FFI)** | `extern "C"` FFI and repeatable `--link-c`, `Map[K, V]`, `Pool[T]`/`Id[T]` generational arena, CLI args (`args_len`/`args_get`), `file_read`/`file_write`, `assert`, `int_to_string`, `loomc fmt [--check]`, and `loomc test` (`test "..."` blocks). | Implemented and live-verified |

@@ -188,6 +188,10 @@ fn field_c_type(ty: &Type) -> String {
 }
 
 fn type_cloneable(ty: &Type, info: &CheckInfo) -> bool {
+    type_cloneable_rec(ty, info, &mut BTreeSet::new())
+}
+
+fn type_cloneable_rec(ty: &Type, info: &CheckInfo, visiting: &mut BTreeSet<String>) -> bool {
     match ty {
         Type::Int | Type::Bool | Type::BoxInt | Type::String | Type::Unit => true,
         Type::Struct(n) => match info.structs.get(n) {
@@ -195,10 +199,20 @@ fn type_cloneable(ty: &Type, info: &CheckInfo) -> bool {
                 Some(Builtin::Id(_)) => true,
                 Some(_) => false,
                 None => {
-                    !d.channel
-                        && !d.interface
-                        && d.variants.is_empty()
-                        && d.fields.iter().all(|(_, t)| type_cloneable(t, info))
+                    if d.channel || d.interface || !visiting.insert(n.clone()) {
+                        return false;
+                    }
+                    let res = if d.variants.is_empty() {
+                        d.fields
+                            .iter()
+                            .all(|(_, t)| type_cloneable_rec(t, info, visiting))
+                    } else {
+                        d.variants
+                            .iter()
+                            .all(|v| v.payload.iter().all(|t| type_cloneable_rec(t, info, visiting)))
+                    };
+                    visiting.remove(n);
+                    res
                 }
             },
             None => false,
@@ -1155,6 +1169,40 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                 n = name
             ));
             out.push_str("    memset(dst, 0, sizeof(*dst));\n");
+            if !def.variants.is_empty() {
+                out.push_str("    dst->f_tag = src->f_tag;\n");
+                out.push_str("    switch (src->f_tag) {\n");
+                for (i, variant) in def.variants.iter().enumerate() {
+                    out.push_str(&format!("    case {}:\n", i + 1));
+                    for (j, fty) in variant.payload.iter().enumerate() {
+                        let src_f = format!("src->f_data.v{}.p{}", i + 1, j);
+                        let dst_f = format!("dst->f_data.v{}.p{}", i + 1, j);
+                        if info.is_copy(fty) {
+                            out.push_str(&format!("        {} = {};\n", dst_f, src_f));
+                        } else {
+                            match fty {
+                                Type::BoxInt => out.push_str(&format!(
+                                    "        {} = loom_box_int_new(loom_box_int_get(&{}));\n",
+                                    dst_f, src_f
+                                )),
+                                Type::String => out.push_str(&format!(
+                                    "        {} = loom_string_clone(&{});\n",
+                                    dst_f, src_f
+                                )),
+                                Type::Struct(child) => out.push_str(&format!(
+                                    "        loom_clone_s_{c}(&{s}, &{d});\n",
+                                    c = child,
+                                    s = src_f,
+                                    d = dst_f
+                                )),
+                                _ => out.push_str(&format!("        {} = {};\n", dst_f, src_f)),
+                            }
+                        }
+                    }
+                    out.push_str("        break;\n");
+                }
+                out.push_str("    default: break;\n    }\n");
+            } else {
             for (fname, fty) in &def.fields {
                 if info.is_copy(fty) {
                     out.push_str(&format!("    dst->f_{f} = src->f_{f};\n", f = fname));
@@ -1176,6 +1224,7 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                         _ => out.push_str(&format!("    dst->f_{f} = src->f_{f};\n", f = fname)),
                     }
                 }
+            }
             }
             out.push_str("}\n\n");
         }

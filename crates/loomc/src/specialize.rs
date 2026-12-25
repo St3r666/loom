@@ -587,24 +587,40 @@ impl Lower<'_> {
     }
 
     fn cloneable(&self, t: &Type) -> bool {
+        self.cloneable_rec(t, &mut Set::new())
+    }
+
+    fn cloneable_rec(&self, t: &Type, visiting: &mut Set<String>) -> bool {
         match t {
             Type::Int | Type::Bool | Type::BoxInt | Type::String => true,
-            Type::Struct(n) => match self.instances.get(n) {
-                Some((b, _)) if b == "Id" => true,
-                Some((b, _)) if matches!(b.as_str(), "Map" | "Pool" | "Id" | "chan" | "Sender") => {
-                    false
+            Type::Struct(n) => {
+                if let Some((b, _)) = self.instances.get(n) {
+                    if b == "Id" {
+                        return true;
+                    }
+                    if matches!(b.as_str(), "Map" | "Pool" | "chan" | "Sender") {
+                        return false;
+                    }
                 }
-                Some((b, _)) if b == "Option" || b == "Result" => false,
-                Some(_) => self
+                if !visiting.insert(n.clone()) {
+                    return false;
+                }
+                let res = self
                     .out
                     .structs
                     .iter()
                     .find(|d| d.name == *n)
                     .is_some_and(|d| {
-                        d.variants.is_empty() && d.fields.iter().all(|f| self.cloneable(&f.ty))
-                    }),
-                None => false,
-            },
+                        !self.out.channels.contains_key(n)
+                            && !self.src.interfaces.contains(n)
+                            && d.fields.iter().all(|f| self.cloneable_rec(&f.ty, visiting))
+                            && d.variants
+                                .iter()
+                                .all(|v| v.payload.iter().all(|p| self.cloneable_rec(p, visiting)))
+                    });
+                visiting.remove(n);
+                res
+            }
             _ => false,
         }
     }

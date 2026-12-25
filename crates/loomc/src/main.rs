@@ -3,9 +3,11 @@ mod ast;
 mod checker;
 mod codegen;
 mod concurrency;
+mod fmt;
 mod lexer;
 mod parser;
 mod stdlib;
+mod test_runner;
 mod toolchain;
 
 use std::env;
@@ -48,6 +50,11 @@ fn main() -> ExitCode {
         "emit-c" => cmd_emit_c(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "run" => cmd_run(&args[1..]),
+        "fmt" => fmt::cmd_fmt(&args[1..]),
+        "test" => {
+            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("loomc"));
+            test_runner::cmd_test(&args[1..], &exe)
+        }
         other => {
             eprintln!("error: unknown command '{}'\n", other);
             print_usage();
@@ -66,7 +73,9 @@ fn print_usage() {
            check [--format text|json] <file.lm>             Parse, typecheck, and verify MVS safety\n\
            emit-c [--format text|json] <file.lm> [-o out.c] Emit deterministic C11\n\
            build [options] --link-c <file.c> <file.lm> -o <out_bin>  Compile .lm to a native executable\n\
-           run [options] --link-c <file.c> <file.lm> [-- <args...>]  Compile and run in a disposable temp dir"
+           run [options] --link-c <file.c> <file.lm> [-- <args...>]  Compile and run in a disposable temp dir\n\
+           fmt [--check] <path...>                          Format .lm source files in place or check\n\
+           test [--format text|json] <path...>              Run test blocks in .lm files"
     );
 }
 
@@ -982,6 +991,35 @@ fn main() {
             let errors = check_str(src).unwrap_err();
             assert!(errors.iter().any(|d| d.code == code), "{src}: {errors:?}");
         }
+    }
+
+    #[test]
+    fn pool_and_map_clone_structs_with_enum_fields() {
+        let src = r#"
+struct EdgeNode { label: int, name: String, next: Option[Id[EdgeNode]] }
+fn main() {
+    var p: Pool[EdgeNode] = Pool[EdgeNode].new()
+    let a: Id[EdgeNode] = p.insert(EdgeNode { label: 1, name: "a".clone(), next: None })
+    let b: Id[EdgeNode] = p.insert(EdgeNode { label: 2, name: "b".clone(), next: Some(a) })
+    match p.get(b) {
+        Some(n) => {
+            println(n.name)
+            match n.next { Some(_) => { print_int(n.label) }, None => {} }
+        },
+        None => {}
+    }
+    var m: Map[int, EdgeNode] = Map[int, EdgeNode].new()
+    m.set(1, EdgeNode { label: 3, name: "c".clone(), next: Some(a) })
+    match m.get(1) {
+        Some(n) => { print_int(n.label) },
+        None => {}
+    }
+    return
+}
+"#;
+        let c = check_str(src).expect("enum fields should be cloneable in Pool/Map");
+        assert_eq!(c, check_str(src).unwrap());
+        assert!(c.contains("loom_clone_s_"));
     }
 
     #[test]

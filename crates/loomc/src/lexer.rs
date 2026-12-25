@@ -164,6 +164,15 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 col += 1;
             }
             let word: String = chars[start_i..i].iter().collect();
+            if word == "async" {
+                diags.push(Diagnostic::new(
+                    "E0501",
+                    "keyword 'async' is reserved for a future milestone",
+                    file,
+                    span,
+                ));
+                continue;
+            }
             let kind = match word.as_str() {
                 "fn" => TokenKind::Fn,
                 "let" => TokenKind::Let,
