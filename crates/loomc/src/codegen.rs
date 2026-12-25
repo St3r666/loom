@@ -704,6 +704,8 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                 "static const {} *{}_at(const {} *v, int64_t i) {{\n",
                 ct, vn, vn
             ));
+            // Keep constant invalid reads as runtime traps under MSVC /WX.
+            out.push_str("#ifdef _MSC_VER\n    volatile int64_t runtime_index = i;\n    i = runtime_index;\n#endif\n");
             out.push_str("    if (i < 0 || i >= v->len) { loom_trap_oob(); }\n");
             out.push_str("    return &v->data[i];\n");
             out.push_str("}\n\n");

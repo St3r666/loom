@@ -561,7 +561,6 @@ struct PathAccess {
     root: String,
     fields: Vec<String>,
     mode: AccessMode,
-    span: Span,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -595,13 +594,26 @@ struct ExprInfo {
     borrowed: bool,
 }
 
+type Scopes = Vec<HashMap<String, Binding>>;
+
+#[derive(Clone)]
+struct Deferred {
+    depth: usize,
+    visible: HashSet<String>,
+    body: Vec<Stmt>,
+}
+
 struct FnChecker<'a> {
     file: String,
     sigs: &'a BTreeMap<String, FnSig>,
     methods: &'a BTreeMap<String, BTreeMap<String, FnSig>>,
     structs: &'a BTreeMap<String, StructDef>,
     ret_ty: Type,
-    scopes: Vec<HashMap<String, Binding>>,
+    scopes: Scopes,
+    pending: Vec<Deferred>,
+    loops: Vec<(Scopes, &'static str)>,
+    accesses: Vec<PathAccess>,
+    prior_args: Vec<std::ops::Range<usize>>,
     locks: Vec<PathKey>,
     diags: Vec<Diagnostic>,
 }
@@ -621,6 +633,10 @@ impl<'a> FnChecker<'a> {
             structs,
             ret_ty,
             scopes: vec![HashMap::new()],
+            pending: Vec::new(),
+            loops: Vec::new(),
+            accesses: Vec::new(),
+            prior_args: Vec::new(),
             locks: Vec::new(),
             diags: Vec::new(),
         }
@@ -698,13 +714,51 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    // Apply cleanups to the exit state, using lexical names from registration.
+    // Hide inner scopes and later declarations without losing outer mutations.
+    fn check_defers(&mut self, min_depth: usize) {
+        for i in (0..self.pending.len()).rev() {
+            let entry = &self.pending[i];
+            if entry.depth < min_depth {
+                break;
+            }
+            let Deferred {
+                depth,
+                visible,
+                body,
+            } = entry.clone();
+            let inner = self.scopes.split_off(depth);
+            let scope = &mut self.scopes[depth - 1];
+            let mut hidden = HashMap::new();
+            scope.retain(|name, binding| {
+                if visible.contains(name) {
+                    true
+                } else {
+                    hidden.insert(name.clone(), binding.clone());
+                    false
+                }
+            });
+            self.scopes.push(HashMap::new());
+            self.check_stmts(&body);
+            self.scopes.pop();
+            self.scopes[depth - 1].extend(hidden);
+            self.scopes.extend(inner);
+        }
+    }
+
     fn check_stmts(&mut self, stmts: &[Stmt]) -> Flow {
+        let start = self.pending.len();
         let mut acc = Flow::fall();
         let mut live = true;
         for stmt in stmts {
             if !live {
                 let saved = self.scopes.clone();
-                let _ = self.check_stmt(stmt);
+                let mark = self.pending.len();
+                self.check_stmt(stmt);
+                if self.pending.len() > mark {
+                    self.check_defers(self.scopes.len());
+                    self.pending.truncate(mark);
+                }
                 self.scopes = saved;
                 continue;
             }
@@ -717,6 +771,10 @@ impl<'a> FnChecker<'a> {
                 live = false;
             }
         }
+        if live {
+            self.check_defers(self.scopes.len());
+        }
+        self.pending.truncate(start);
         acc
     }
 
@@ -775,6 +833,7 @@ impl<'a> FnChecker<'a> {
             }
         };
         let ty = self.walk_type(&b.ty, fields, span)?;
+        self.record_access(root, fields, AccessMode::In, span);
         let disp = format_path(root, fields);
         if !b.initialized {
             self.err(
@@ -800,6 +859,16 @@ impl<'a> FnChecker<'a> {
             }
         };
         let ty = self.walk_type(&b.ty, fields, span)?;
+        self.record_access(
+            root,
+            fields,
+            if self.is_copy(&ty) {
+                AccessMode::In
+            } else {
+                AccessMode::Move
+            },
+            span,
+        );
         let disp = format_path(root, fields);
         if !b.initialized {
             self.err(
@@ -854,6 +923,7 @@ impl<'a> FnChecker<'a> {
             }
         };
         let ty = self.walk_type(&b.ty, fields, span)?;
+        self.record_access(root, fields, AccessMode::InOut, span);
         let disp = format_path(root, fields);
         if !b.initialized {
             self.err(
@@ -1170,6 +1240,7 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                 }
+                self.check_defers(1);
                 Flow {
                     falls: false,
                     continues: false,
@@ -1204,8 +1275,8 @@ impl<'a> FnChecker<'a> {
                 self.scopes.pop();
                 let after_else = self.scopes.clone();
 
-                let then_carries = then_flow.falls || then_flow.continues || then_flow.breaks;
-                let else_carries = else_flow.falls || else_flow.continues || else_flow.breaks;
+                let then_carries = then_flow.falls;
+                let else_carries = else_flow.falls;
 
                 self.scopes = before.clone();
                 for (depth, scope) in before.iter().enumerate() {
@@ -1259,6 +1330,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
             Stmt::While { cond, body, span } => {
+                let entry = self.scopes.clone();
                 if let Some(ci) = self.check_expr(cond, Ctx::Share) {
                     if ci.ty != Type::Bool {
                         self.err(
@@ -1269,11 +1341,15 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 let before = self.scopes.clone();
+                self.loops.push((entry, "while"));
                 self.scopes.push(HashMap::new());
                 let body_flow = self.check_stmts(body);
                 self.scopes.pop();
                 let after_body = self.scopes.clone();
-                self.loop_move_analysis(&before, &after_body, "while", *span);
+                let (entry, kind) = self.loops.pop().expect("loop");
+                if body_flow.falls {
+                    self.loop_move_analysis(&entry, &after_body, kind, *span);
+                }
                 self.merge_loop_state(&before, &after_body);
                 Flow {
                     falls: true,
@@ -1316,6 +1392,7 @@ impl<'a> FnChecker<'a> {
                 };
                 let _ = self.check_path_share(&p.root, &p.fields, p.span);
                 let before = self.scopes.clone();
+                self.loops.push((before.clone(), "for"));
                 self.locks.push(PathKey {
                     root: p.root.clone(),
                     fields: p.fields.clone(),
@@ -1336,7 +1413,10 @@ impl<'a> FnChecker<'a> {
                 self.scopes.pop();
                 self.locks.pop();
                 let after_body = self.scopes.clone();
-                self.loop_move_analysis(&before, &after_body, "for", *span);
+                let (entry, kind) = self.loops.pop().expect("loop");
+                if body_flow.falls {
+                    self.loop_move_analysis(&entry, &after_body, kind, *span);
+                }
                 self.merge_loop_state(&before, &after_body);
                 Flow {
                     falls: true,
@@ -1347,13 +1427,20 @@ impl<'a> FnChecker<'a> {
             }
             Stmt::Defer { body, span } => {
                 let _ = span;
-                self.scopes.push(HashMap::new());
-                let _ = self.check_stmts(body);
-                self.scopes.pop();
+                self.pending.push(Deferred {
+                    depth: self.scopes.len(),
+                    visible: self.scopes.last().expect("scope").keys().cloned().collect(),
+                    body: body.clone(),
+                });
                 Flow::fall()
             }
             Stmt::Break { span } | Stmt::Continue { span } => {
-                let _ = span;
+                // Check this edge before a later assignment on a different path
+                // can mask a move. Only scopes inside this loop unwind here.
+                if let Some((entry, kind)) = self.loops.last().cloned() {
+                    self.check_defers(entry.len() + 1);
+                    self.loop_move_analysis(&entry, &self.scopes.clone(), kind, *span);
+                }
                 Flow {
                     falls: false,
                     continues: matches!(stmt, Stmt::Continue { .. }),
@@ -1425,82 +1512,36 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    fn collect_expr_path_reads(expr: &Expr, out: &mut Vec<PathAccess>) {
-        if let Some(p) = expr_path(expr) {
-            out.push(PathAccess {
-                root: p.root,
-                fields: p.fields,
-                mode: AccessMode::In,
-                span: p.span,
-            });
+    // Nested calls share the enclosing call's access list. Compare each
+    // path with earlier arguments, using the mode from normal type checking.
+    fn record_access(&mut self, root: &str, fields: &[String], mode: AccessMode, span: Span) {
+        if self.prior_args.is_empty() {
             return;
         }
-        match expr {
-            Expr::Unary { expr, .. } => Self::collect_expr_path_reads(expr, out),
-            Expr::Binary { left, right, .. } => {
-                Self::collect_expr_path_reads(left, out);
-                Self::collect_expr_path_reads(right, out);
-            }
-            Expr::Call { args, .. } => {
-                for a in args {
-                    Self::collect_expr_path_reads(&a.expr, out);
-                }
-            }
-            Expr::MethodCall { receiver, args, .. } => {
-                Self::collect_expr_path_reads(receiver, out);
-                for a in args {
-                    Self::collect_expr_path_reads(&a.expr, out);
-                }
-            }
-            Expr::StructLit { fields, .. } => {
-                for (_, e, _) in fields {
-                    Self::collect_expr_path_reads(e, out);
-                }
-            }
-            Expr::Index { base, index, .. } => {
-                Self::collect_expr_path_reads(base, out);
-                Self::collect_expr_path_reads(index, out);
-            }
-            _ => {}
+        if let Some(other) = self
+            .prior_args
+            .iter()
+            .flat_map(|range| &self.accesses[range.clone()])
+            .find(|other| {
+                (mode.exclusive() || other.mode.exclusive())
+                    && paths_overlap(root, fields, &other.root, &other.fields)
+            })
+        {
+            self.err(
+                "E0202",
+                format!(
+                    "exclusivity violation: conflicting accesses to '{}' and '{}'",
+                    format_path(&other.root, &other.fields),
+                    format_path(root, fields)
+                ),
+                span,
+            );
         }
-    }
-
-    fn check_exclusivity(&mut self, accesses: &[PathAccess]) {
-        for i in 0..accesses.len() {
-            for j in (i + 1)..accesses.len() {
-                let a = &accesses[i];
-                let b = &accesses[j];
-                if paths_overlap(&a.root, &a.fields, &b.root, &b.fields)
-                    && (a.mode.exclusive() || b.mode.exclusive())
-                {
-                    let da = format_path(&a.root, &a.fields);
-                    let db = format_path(&b.root, &b.fields);
-                    self.err(
-                        "E0202",
-                        format!(
-                            "exclusivity violation: '{}' cannot be accessed while '{}' is borrowed mutably or moved",
-                            db, da
-                        ),
-                        b.span,
-                    );
-                    break;
-                }
-            }
-        }
-    }
-
-    fn effective_mode(&self, pm: ParamMode, pty: &Type) -> AccessMode {
-        match pm {
-            ParamMode::In => AccessMode::In,
-            ParamMode::InOut => AccessMode::InOut,
-            ParamMode::Sink => {
-                if self.is_copy(pty) {
-                    AccessMode::In
-                } else {
-                    AccessMode::Move
-                }
-            }
-        }
+        self.accesses.push(PathAccess {
+            root: root.to_owned(),
+            fields: fields.to_vec(),
+            mode,
+        });
     }
 
     fn check_call_args(
@@ -1509,7 +1550,6 @@ impl<'a> FnChecker<'a> {
         params: &[(ParamMode, Type)],
         args: &[CallArg],
         span: Span,
-        mut accesses: Vec<PathAccess>,
     ) -> bool {
         if args.len() != params.len() {
             self.err(
@@ -1525,20 +1565,7 @@ impl<'a> FnChecker<'a> {
             return false;
         }
         for (arg, (pm, pty)) in args.iter().zip(params.iter()) {
-            if let Some(p) = expr_path(&arg.expr) {
-                accesses.push(PathAccess {
-                    root: p.root,
-                    fields: p.fields,
-                    mode: self.effective_mode(*pm, pty),
-                    span: arg.span,
-                });
-            } else {
-                Self::collect_expr_path_reads(&arg.expr, &mut accesses);
-            }
-        }
-        self.check_exclusivity(&accesses);
-
-        for (arg, (pm, pty)) in args.iter().zip(params.iter()) {
+            self.prior_args.last_mut().expect("active call").end = self.accesses.len();
             match pm {
                 ParamMode::In => {
                     if arg.mode != ArgMode::In {
@@ -1659,6 +1686,8 @@ impl<'a> FnChecker<'a> {
                 }
             }
         }
+        // A path receiver is checked after the explicit arguments.
+        self.prior_args.last_mut().expect("active call").end = self.accesses.len();
         true
     }
 
@@ -1706,18 +1735,11 @@ impl<'a> FnChecker<'a> {
                             return None;
                         }
                     };
-                    let accesses = vec![PathAccess {
-                        root: p.root.clone(),
-                        fields: p.fields.clone(),
-                        mode: AccessMode::In,
-                        span: p.span,
-                    }];
                     let _ = self.check_call_args(
                         &format!("String.{}", method),
                         &sig.params,
                         args,
                         span,
-                        accesses,
                     );
                     let _ = self.check_path_share(&p.root, &p.fields, p.span);
                     Some(ExprInfo {
@@ -1734,19 +1756,8 @@ impl<'a> FnChecker<'a> {
                             } else {
                                 Type::Bool
                             };
-                            let accesses = vec![PathAccess {
-                                root: p.root.clone(),
-                                fields: p.fields.clone(),
-                                mode: AccessMode::In,
-                                span: p.span,
-                            }];
-                            let _ = self.check_call_args(
-                                &format!("Vec.{}", method),
-                                &[],
-                                args,
-                                span,
-                                accesses,
-                            );
+                            let _ =
+                                self.check_call_args(&format!("Vec.{}", method), &[], args, span);
                             let _ = self.check_path_share(&p.root, &p.fields, p.span);
                             Some(ExprInfo {
                                 ty: ret,
@@ -1755,14 +1766,7 @@ impl<'a> FnChecker<'a> {
                         }
                         "push" => {
                             let params = vec![(ParamMode::Sink, elem)];
-                            let accesses = vec![PathAccess {
-                                root: p.root.clone(),
-                                fields: p.fields.clone(),
-                                mode: AccessMode::InOut,
-                                span: p.span,
-                            }];
-                            let _ =
-                                self.check_call_args("Vec.push", &params, args, span, accesses);
+                            let _ = self.check_call_args("Vec.push", &params, args, span);
                             let _ = self.check_path_inout(&p.root, &p.fields, p.span);
                             Some(ExprInfo {
                                 ty: Type::Unit,
@@ -1792,31 +1796,9 @@ impl<'a> FnChecker<'a> {
                         }
                     };
                     let self_mode = sig.params.first().map(|p| p.0).unwrap_or(ParamMode::In);
-                    let access_mode = match self_mode {
-                        ParamMode::In => AccessMode::In,
-                        ParamMode::InOut => AccessMode::InOut,
-                        ParamMode::Sink => {
-                            if self.is_copy(&Type::Struct(s.clone())) {
-                                AccessMode::In
-                            } else {
-                                AccessMode::Move
-                            }
-                        }
-                    };
-                    let accesses = vec![PathAccess {
-                        root: p.root.clone(),
-                        fields: p.fields.clone(),
-                        mode: access_mode,
-                        span: p.span,
-                    }];
                     let arg_params = sig.params[1..].to_vec();
-                    let _ = self.check_call_args(
-                        &format!("{}.{}", s, method),
-                        &arg_params,
-                        args,
-                        span,
-                        accesses,
-                    );
+                    let _ =
+                        self.check_call_args(&format!("{}.{}", s, method), &arg_params, args, span);
                     match self_mode {
                         ParamMode::In => {
                             let _ = self.check_path_share(&p.root, &p.fields, p.span);
@@ -1857,63 +1839,50 @@ impl<'a> FnChecker<'a> {
                             return None;
                         }
                     };
-                    let mut accesses = Vec::new();
-                    Self::collect_expr_path_reads(receiver, &mut accesses);
                     let _ = self.check_call_args(
                         &format!("String.{}", method),
                         &sig.params,
                         args,
                         span,
-                        accesses,
                     );
                     Some(ExprInfo {
                         ty: sig.ret,
                         borrowed: false,
                     })
                 }
-                Type::Vec(_) => {
-                    match method {
-                        "len" | "is_empty" => {
-                            let ret = if method == "len" {
-                                Type::Int
-                            } else {
-                                Type::Bool
-                            };
-                            let mut accesses = Vec::new();
-                            Self::collect_expr_path_reads(receiver, &mut accesses);
-                            let _ = self.check_call_args(
-                                &format!("Vec.{}", method),
-                                &[],
-                                args,
-                                span,
-                                accesses,
-                            );
-                            Some(ExprInfo {
-                                ty: ret,
-                                borrowed: false,
-                            })
-                        }
-                        "push" => {
-                            self.err(
-                                "E0206",
-                                "Vec.push requires a mutable Vec variable or field receiver",
-                                span,
-                            );
-                            Some(ExprInfo {
-                                ty: Type::Unit,
-                                borrowed: false,
-                            })
-                        }
-                        _ => {
-                            self.err(
-                                "E0102",
-                                format!("unknown method '{}' on type 'Vec'", method),
-                                span,
-                            );
-                            None
-                        }
+                Type::Vec(_) => match method {
+                    "len" | "is_empty" => {
+                        let ret = if method == "len" {
+                            Type::Int
+                        } else {
+                            Type::Bool
+                        };
+                        let _ = self.check_call_args(&format!("Vec.{}", method), &[], args, span);
+                        Some(ExprInfo {
+                            ty: ret,
+                            borrowed: false,
+                        })
                     }
-                }
+                    "push" => {
+                        self.err(
+                            "E0206",
+                            "Vec.push requires a mutable Vec variable or field receiver",
+                            span,
+                        );
+                        Some(ExprInfo {
+                            ty: Type::Unit,
+                            borrowed: false,
+                        })
+                    }
+                    _ => {
+                        self.err(
+                            "E0102",
+                            format!("unknown method '{}' on type 'Vec'", method),
+                            span,
+                        );
+                        None
+                    }
+                },
                 Type::Struct(s) => {
                     let sig = match self.methods.get(&s).and_then(|m| m.get(method)) {
                         Some(sig) => sig.clone(),
@@ -1946,16 +1915,9 @@ impl<'a> FnChecker<'a> {
                         }
                         ParamMode::In => {}
                     }
-                    let mut accesses = Vec::new();
-                    Self::collect_expr_path_reads(receiver, &mut accesses);
                     let arg_params = sig.params[1..].to_vec();
-                    let _ = self.check_call_args(
-                        &format!("{}.{}", s, method),
-                        &arg_params,
-                        args,
-                        span,
-                        accesses,
-                    );
+                    let _ =
+                        self.check_call_args(&format!("{}.{}", s, method), &arg_params, args, span);
                     Some(ExprInfo {
                         ty: sig.ret,
                         borrowed: false,
@@ -1974,6 +1936,23 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_expr(&mut self, expr: &Expr, ctx: Ctx) -> Option<ExprInfo> {
+        if !matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
+            return self.check_expr_inner(expr, ctx);
+        }
+
+        // Each range covers completed arguments of one active call. Keep
+        // nested accesses for the parent, but never across independent calls.
+        let start = self.accesses.len();
+        self.prior_args.push(start..start);
+        let result = self.check_expr_inner(expr, ctx);
+        self.prior_args.pop();
+        if self.prior_args.is_empty() {
+            self.accesses.clear();
+        }
+        result
+    }
+
+    fn check_expr_inner(&mut self, expr: &Expr, ctx: Ctx) -> Option<ExprInfo> {
         match expr {
             Expr::IntLit(_) => Some(ExprInfo {
                 ty: Type::Int,
@@ -2246,7 +2225,7 @@ impl<'a> FnChecker<'a> {
                         return None;
                     }
                 };
-                let _ = self.check_call_args(callee, &sig.params, args, *span, Vec::new());
+                let _ = self.check_call_args(callee, &sig.params, args, *span);
                 Some(ExprInfo {
                     ty: sig.ret,
                     borrowed: false,
@@ -2258,11 +2237,7 @@ impl<'a> FnChecker<'a> {
                 args,
                 span,
             } => self.check_method_call(receiver, method, args, *span),
-            Expr::StructLit {
-                name,
-                fields,
-                span,
-            } => {
+            Expr::StructLit { name, fields, span } => {
                 let def = match self.structs.get(name) {
                     Some(d) => d.clone(),
                     None => {
