@@ -1229,6 +1229,10 @@ def is_plain_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def is_str_in(val: Any, allowed: set[str] | tuple[str, ...]) -> bool:
+    return isinstance(val, str) and val in allowed
+
+
 def resolve_confined_path(base_dir: Path, rel_str: Any, label: str) -> tuple[Path | None, str | None]:
     if not is_non_empty_str(rel_str):
         return None, f"{label} must be a non-empty relative path string"
@@ -1269,12 +1273,13 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
     if manifest.get("schema_version") != "verify-loom/v1":
         errors.append(f"manifest.schema_version must equal 'verify-loom/v1', got {manifest.get('schema_version')!r}")
 
-    if manifest.get("milestone") not in VALID_MILESTONES:
-        errors.append(f"manifest.milestone invalid: {manifest.get('milestone')!r}")
+    if not is_str_in(manifest.get("milestone"), VALID_MILESTONES):
+        errors.append(f"manifest.milestone must be a valid milestone string, got {manifest.get('milestone')!r}")
 
-    if manifest.get("status") not in ("PASS", "FAIL"):
+    if not is_str_in(manifest.get("status"), ("PASS", "FAIL")):
         errors.append(f"manifest.status must be 'PASS' or 'FAIL', got {manifest.get('status')!r}")
 
+    doc_obj: dict[str, Any] | None = None
     doc_path, doc_err = resolve_confined_path(run_dir_resolved, manifest.get("doctor_artifact"), "manifest.doctor_artifact")
     if doc_err:
         errors.append(doc_err)
@@ -1282,11 +1287,29 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
         errors.append(f"missing doctor artifact: {manifest.get('doctor_artifact')}")
     else:
         try:
-            doc_obj = json.loads(doc_path.read_text(encoding="utf-8"))
-            if not isinstance(doc_obj, dict):
+            parsed_doc = json.loads(doc_path.read_text(encoding="utf-8"))
+            if not isinstance(parsed_doc, dict):
                 errors.append("doctor artifact must be a JSON object")
+            else:
+                doc_obj = parsed_doc
         except json.JSONDecodeError as exc:
             errors.append(f"corrupt doctor artifact: {exc}")
+
+    if doc_obj is not None and manifest.get("status") == "PASS":
+        if doc_obj.get("ok") is not True:
+            errors.append(f"PASS manifest requires doctor.ok == true, got {doc_obj.get('ok')!r}")
+        if doc_obj.get("stale_binary") is not False:
+            errors.append(f"PASS manifest requires doctor.stale_binary == false, got {doc_obj.get('stale_binary')!r}")
+        if doc_obj.get("fingerprint_match") is not True:
+            errors.append(f"PASS manifest requires doctor.fingerprint_match == true, got {doc_obj.get('fingerprint_match')!r}")
+        chk_fp = doc_obj.get("checkout_source_fingerprint")
+        bin_fp = doc_obj.get("binary_source_fingerprint")
+        if not is_non_empty_str(chk_fp) or not is_non_empty_str(bin_fp) or chk_fp != bin_fp:
+            errors.append("PASS manifest requires matching non-empty doctor checkout_source_fingerprint and binary_source_fingerprint")
+        cc_doc = doc_obj.get("loomc_doctor", {})
+        c11_ok = isinstance(cc_doc, dict) and isinstance(cc_doc.get("c_compiler"), dict) and cc_doc["c_compiler"].get("c11_strict") is True
+        if not c11_ok:
+            errors.append("PASS manifest requires doctor.loomc_doctor.c_compiler.c11_strict == true")
 
     summary = manifest.get("summary")
     if not isinstance(summary, dict):
@@ -1322,11 +1345,11 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
             if not is_non_empty_str(c.get(req_str)):
                 errors.append(f"case {label} missing required non-empty string '{req_str}'")
 
-        if c.get("milestone") not in VALID_CASE_MILESTONES:
+        if not is_str_in(c.get("milestone"), VALID_CASE_MILESTONES):
             errors.append(f"case {label} has invalid milestone {c.get('milestone')!r}")
 
         st = c.get("status")
-        if st not in VALID_STATUSES:
+        if not is_str_in(st, VALID_STATUSES):
             errors.append(f"case {label} has invalid status {st!r}")
         else:
             key = {
@@ -1360,6 +1383,21 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                 errors.append(f"case {label}.observed_error_codes must be an array of strings")
         if "reason" in c and not isinstance(c["reason"], str):
             errors.append(f"case {label}.reason must be a string")
+
+        # PASS-case oracle consistency checks (R2-1)
+        if st == "PASS":
+            exp_ec = c.get("expected_exit_code")
+            if is_plain_int(exp_ec) and c.get("exit_code") != exp_ec:
+                errors.append(
+                    f"PASS case {label} exit_code ({c.get('exit_code')}) contradicts expected_exit_code ({exp_ec})"
+                )
+            exp_err = c.get("expected_error_code")
+            obs_errs = c.get("observed_error_codes")
+            if is_non_empty_str(exp_err):
+                if not isinstance(obs_errs, list) or exp_err not in obs_errs:
+                    errors.append(
+                        f"PASS case {label} expected_error_code ({exp_err!r}) missing from observed_error_codes ({obs_errs!r})"
+                    )
 
         ev_dir_path, ev_err = resolve_confined_path(run_dir_resolved, c.get("evidence_dir"), f"case {label}.evidence_dir")
         if ev_err:
@@ -1673,10 +1711,12 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         )
     )
 
+    healthy_doc_text = json.dumps(doctor_data, indent=2) + "\n"
+
     # 4. Missing artifact files must fail check-evidence
     corrupt_dir = scratch_dir / "corrupt_bundle"
     corrupt_dir.mkdir(parents=True, exist_ok=True)
-    (corrupt_dir / "doctor.json").write_text("{}\n", encoding="utf-8")
+    (corrupt_dir / "doctor.json").write_text(healthy_doc_text, encoding="utf-8")
     (corrupt_dir / "manifest.json").write_text(
         json.dumps(
             {
@@ -1728,7 +1768,7 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     # 5. Schema-incomplete case object (missing feature/entry_point/milestone/command/evidence_dir) must FAIL
     incomplete_dir = scratch_dir / "schema_incomplete_bundle"
     (incomplete_dir / "cases" / "only").mkdir(parents=True, exist_ok=True)
-    (incomplete_dir / "doctor.json").write_text("{}\n", encoding="utf-8")
+    (incomplete_dir / "doctor.json").write_text(healthy_doc_text, encoding="utf-8")
     for fname, body in [("cmd.txt", "x\n"), ("stdout.txt", "\n"), ("stderr.txt", "\n"), ("exit_code.txt", "0\n")]:
         (incomplete_dir / "cases" / "only" / fname).write_text(body, encoding="utf-8")
     (incomplete_dir / "manifest.json").write_text(
@@ -1779,7 +1819,7 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     outside_file.write_text("0\n", encoding="utf-8")
     escape_dir = scratch_dir / "path_escape_bundle"
     (escape_dir / "cases" / "esc").mkdir(parents=True, exist_ok=True)
-    (escape_dir / "doctor.json").write_text("{}\n", encoding="utf-8")
+    (escape_dir / "doctor.json").write_text(healthy_doc_text, encoding="utf-8")
     (escape_dir / "manifest.json").write_text(
         json.dumps(
             {
@@ -1882,6 +1922,122 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         )
     )
 
+    # Helper to construct a baseline valid PASS bundle in scratch for R2-1/R2-2/R2-3 tamper probes.
+    def write_valid_pass_bundle(target_dir: Path, case_exit: int = 102, expected_exit: int = 102, doc_payload: dict[str, Any] | None = None, milestone_val: Any = "m0") -> None:
+        cdir = target_dir / "cases" / "trap-case"
+        cdir.mkdir(parents=True, exist_ok=True)
+        (target_dir / "doctor.json").write_text(json.dumps(doc_payload if doc_payload is not None else doctor_data, indent=2) + "\n", encoding="utf-8")
+        (cdir / "cmd.txt").write_text("loomc run trap.lm\n", encoding="utf-8")
+        (cdir / "stdout.txt").write_text("\n", encoding="utf-8")
+        (cdir / "stderr.txt").write_text("loom: integer overflow\n", encoding="utf-8")
+        (cdir / "exit_code.txt").write_text(f"{case_exit}\n", encoding="utf-8")
+        (target_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "verify-loom/v1",
+                    "run_id": target_dir.name,
+                    "timestamp_utc": utc_now(),
+                    "git_commit": doctor_data["git"]["commit"],
+                    "loomc_version": doctor_data["loomc_version"] or "0.1.0-m0",
+                    "milestone": milestone_val,
+                    "status": "PASS",
+                    "doctor_artifact": "doctor.json",
+                    "summary": {"passed": 1, "failed": 0, "skipped_env": 0, "unmet_precondition": 0},
+                    "cases": [
+                        {
+                            "id": "trap-case",
+                            "feature": "c11-sanitizers-and-ub",
+                            "entry_point": "loomc run (overflow trap)",
+                            "milestone": "m0",
+                            "status": "PASS",
+                            "command": ["loomc", "run", "trap.lm"],
+                            "exit_code": case_exit,
+                            "expected_exit_code": expected_exit,
+                            "expected_error_code": None,
+                            "observed_error_codes": [],
+                            "reason": "tampered control",
+                            "evidence_dir": "cases/trap-case",
+                            "artifacts": {
+                                "cmd.txt": "cases/trap-case/cmd.txt",
+                                "stdout.txt": "cases/trap-case/stdout.txt",
+                                "stderr.txt": "cases/trap-case/stderr.txt",
+                                "exit_code.txt": "cases/trap-case/exit_code.txt",
+                            },
+                        }
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    # Verify unmodified control bundle passes before applying R2-1/R2-2/R2-3 mutations.
+    ctrl_dir = scratch_dir / "r2_valid_control"
+    write_valid_pass_bundle(ctrl_dir)
+    ctrl_ok, ctrl_errs = validate_evidence_dir(ctrl_dir)
+
+    # 9. PASS case contradicting expected_exit_code (both manifest and exit_code.txt set to 0 vs expected 102) must FAIL (R2-1)
+    contra_dir = scratch_dir / "r2_pass_exit_contradiction"
+    write_valid_pass_bundle(contra_dir, case_exit=0, expected_exit=102)
+    ok_contra, errs_contra = validate_evidence_dir(contra_dir)
+    caught_contra = ctrl_ok and (not ok_contra) and any("contradicts expected_exit_code" in e for e in errs_contra)
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-pass-exit-contradiction",
+            "self-check-negative (R2-1 PASS oracle contradiction)",
+            ["validate_evidence_dir", str(contra_dir)],
+            caught_contra,
+            f"evidence checker rejected PASS case with exit_code=0 vs expected_exit_code=102 ({errs_contra[0]})"
+            if caught_contra
+            else f"failed R2-1 control: ctrl_ok={ctrl_ok} ctrl_errs={ctrl_errs} ok_contra={ok_contra} errs={errs_contra}",
+            "\n".join(errs_contra) + "\n",
+        )
+    )
+
+    # 10. Failed/stale doctor report inside a PASS bundle must FAIL (R2-2)
+    bad_doc_dir = scratch_dir / "r2_failed_doctor_pass_bundle"
+    write_valid_pass_bundle(bad_doc_dir, doc_payload=stale_doc)
+    ok_bdoc, errs_bdoc = validate_evidence_dir(bad_doc_dir)
+    caught_bdoc = ctrl_ok and (not ok_bdoc) and len(errs_bdoc) >= 3
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-failed-doctor-in-pass-bundle",
+            "self-check-negative (R2-2 doctor prerequisite enforcement)",
+            ["validate_evidence_dir", str(bad_doc_dir)],
+            caught_bdoc,
+            f"evidence checker rejected PASS bundle carrying failed/stale doctor.json ({len(errs_bdoc)} errors)"
+            if caught_bdoc
+            else f"failed R2-2 control: ctrl_ok={ctrl_ok} ok_bdoc={ok_bdoc} errs={errs_bdoc}",
+            "\n".join(errs_bdoc) + "\n",
+        )
+    )
+
+    # 11. Unhashable enum value (list/dict milestone) must return structured error without TypeError traceback (R2-3)
+    unhash_dir = scratch_dir / "r2_unhashable_enum"
+    write_valid_pass_bundle(unhash_dir, milestone_val=["m0"])
+    try:
+        ok_unh, errs_unh = validate_evidence_dir(unhash_dir)
+        caught_unh = ctrl_ok and (not ok_unh) and any("manifest.milestone" in e for e in errs_unh)
+        unh_out = "\n".join(errs_unh) + "\n"
+    except Exception as exc:
+        caught_unh = False
+        unh_out = f"unhandled exception: {type(exc).__name__}: {exc}\n"
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-unhashable-enum-no-traceback",
+            "self-check-negative (R2-3 unhashable enum safety)",
+            ["validate_evidence_dir", str(unhash_dir)],
+            caught_unh,
+            "evidence checker rejected list-valued milestone cleanly without traceback"
+            if caught_unh
+            else f"failed R2-3 control: {unh_out.strip()}",
+            unh_out,
+        )
+    )
+
     manifest = build_manifest(run_id, doctor_data, "m0", meta_cases)
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print_summary(manifest, run_dir)
@@ -1948,7 +2104,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite.add_argument("--loomc", default=None)
     p_suite.set_defaults(func=cmd_run_suite)
 
-    p_neg = sub.add_parser("self-check-negative", help="Prove the verifier catches 8 injected failures")
+    p_neg = sub.add_parser("self-check-negative", help="Prove the verifier catches 11 injected failures")
     p_neg.add_argument("--run-id", default=None)
     p_neg.add_argument("--loomc", default=None)
     p_neg.set_defaults(func=cmd_self_check_negative)

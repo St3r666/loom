@@ -14,7 +14,7 @@ C11 sanitizers and UB verify that generated C11 compiles with zero warnings unde
 - `c11-no-silent-sanitizer-downgrade` verifies that forcing an unsupported `--sanitize` mode exits `2` with no binary created.
 - `c11-fuzz-deep-nesting` runs `loomc check` on `m0_fuzz_deep_nesting.lm` and verifies clean `E0002` exit `1` with zero crash/panic.
 - `c11-fuzz-invalid-utf8` runs `loomc check` on invalid UTF-8 bytes and verifies clean `E0001` exit `1` with zero crash/panic.
-- `c11-negative-control-meta` proves via `loom_verify.py self-check-negative` that the verifier catches 8 injected breaks (wrong stdout, missing error, wrong error code, corrupt evidence, schema-incomplete manifest, artifact path escape, omitted drop sabotage, and stale fingerprint with newer mtime).
+- `c11-negative-control-meta` proves via `loom_verify.py self-check-negative` that the verifier catches 11 injected breaks (wrong stdout, missing error, wrong error code, corrupt evidence, schema-incomplete manifest, artifact path escape, omitted drop sabotage, stale fingerprint with newer mtime, PASS exit-code contradiction, failed doctor in PASS bundle, and unhashable enum value without traceback).
 
 ## How to get to it (user POV)
 
@@ -39,7 +39,7 @@ Preconditions:
 - **No silent downgrade.** Pick one sanitizer reported `false` by `doctor.json` (if any exist) and run `loomc build --sanitize <unsupported> .cursor/skills/verify-loom/fixtures/m0_ok_basic.lm -o <scratch>/bad_san(.exe)`. Assert exit code `2` and no binary created.
 - **Deep nesting crash freedom.** Run `loomc check --format json .cursor/skills/verify-loom/fixtures/m0_fuzz_deep_nesting.lm`. Exit code is `1`, no crash/panic code, and JSON diagnostics contain `E0002`.
 - **Invalid UTF-8 crash freedom.** Write raw bytes `0xff 0xfe 0xfd` to `<scratch>/invalid_utf8.lm` and run `loomc check --format json <scratch>/invalid_utf8.lm`. Exit code is `1` and JSON diagnostics contain `E0001`.
-- **Negative-control meta-check.** Run `python .cursor/skills/verify-loom/scripts/loom_verify.py self-check-negative --run-id <run-id>-neg`. Exit code is `0` only if all 8 injected breaks fail the underlying check.
+- **Negative-control meta-check.** Run `python .cursor/skills/verify-loom/scripts/loom_verify.py self-check-negative --run-id <run-id>-neg`. Exit code is `0` only if all 11 injected breaks fail the underlying check cleanly without tracebacks.
 
 ## Gotchas
 

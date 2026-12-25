@@ -79,7 +79,7 @@ Run the full milestone suite (default `--milestone m0`):
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-suite --milestone m0 --run-id <run-id>
 ```
 
-Run the 8-probe negative-control meta-check to prove the verifier fails on broken oracles, schema-incomplete manifests, path-escaping artifacts, omitted drops, and newer-mtime stale binaries:
+Run the 11-probe negative-control meta-check to prove the verifier fails on broken oracles, schema-incomplete manifests, path-escaping artifacts, PASS oracle contradictions, failed doctor prerequisites, unhashable enum values, omitted drops, and newer-mtime stale binaries:
 
 ```powershell
 python .cursor/skills/verify-loom/scripts/loom_verify.py self-check-negative --run-id <run-id>-neg
@@ -113,7 +113,7 @@ Every run writes a self-contained proof bundle to `artifacts/verify-loom/<run-id
 6. **Determinism proof.** Run `loomc emit-c` twice from two distinct scratch directories and require identical SHA-256 digests.
 7. **No silent sanitizer downgrade.** When a sanitizer is unsupported on the host, verify that forcing `--sanitize <mode>` exits `2`, and record the gated sanitizer test as `SKIPPED_ENV`.
 8. **Crash-free compiler.** Exit code `101`, negative POSIX signals, Windows NTSTATUS crash codes (`>= 0xC0000000`), or `panicked at` in stderr fail immediately.
-9. **Schema and confinement validation.** After cleanup, validate the proof bundle strictly against `references/evidence-schema.json`, requiring every artifact path to be relative and confined inside `artifacts/verify-loom/<run-id>/`:
+9. **Schema, prerequisite, and confinement validation.** After cleanup, validate the proof bundle strictly against `references/evidence-schema.json`, requiring every artifact path to be relative and confined inside `artifacts/verify-loom/<run-id>/`, every `PASS` case to match its declared `expected_exit_code` and `expected_error_code`, and every `PASS` run's `doctor.json` to report `ok: true`, `stale_binary: false`, `fingerprint_match: true`, and `c11_strict: true`:
 
 ```powershell
 python .cursor/skills/verify-loom/scripts/loom_verify.py check-evidence artifacts/verify-loom/<run-id>
@@ -139,8 +139,8 @@ Run `cleanup <run-id>` after failed runs as well so temporary `.c`, `.obj`, and 
 | `doctor [--json] [--loomc <path>]` | Read-only check of git rev, source-fingerprint binary freshness, C11/sanitizer probes, and skill structure. | `0` healthy, `1` unhealthy or stale binary |
 | `run-feature <name> [--milestone ...] [--run-id <id>] [--loomc <path>]` | Run all cases in one mapped feature and write evidence to `artifacts/verify-loom/<run-id>/`. | `0` all cases PASS or SKIPPED_ENV, `1` any FAIL or UNMET_PRECONDITION |
 | `run-suite [--milestone m0\|m1\|m2\|m3\|m4\|all] [--run-id <id>]` | Run doctor plus all mapped features for the selected milestone. | `0` all executed cases PASS or SKIPPED_ENV, `1` any FAIL or UNMET_PRECONDITION |
-| `self-check-negative [--run-id <id>]` | Run 8 broken/sabotaged probes (oracle mismatch, schema tampering, path escape, stripped drop call, stale fingerprint with newer mtime) to prove the verifier fails loudly. | `0` verifier caught all 8 injected breaks, `1` verifier missed any break |
-| `check-evidence <run-dir>` | Validate `manifest.json` against the full `evidence-schema.json` contract, path confinement, referenced files, and zero compiler crashes. | `0` valid evidence bundle, `1` missing, escaping, or corrupt proof |
+| `self-check-negative [--run-id <id>]` | Run 11 broken/sabotaged probes (oracle mismatch, schema tampering, path escape, PASS exit contradiction, stale doctor in PASS bundle, unhashable enum type, stripped drop call, stale fingerprint with newer mtime) to prove the verifier fails loudly. | `0` verifier caught all 11 injected breaks, `1` verifier missed any break |
+| `check-evidence <run-dir>` | Validate `manifest.json` against the full `evidence-schema.json` contract, `PASS` oracle and doctor prerequisites, path confinement, referenced files, and zero compiler crashes. | `0` valid evidence bundle, `1` missing, contradictory, escaping, or corrupt proof |
 | `cleanup <run-id>` | Remove scratch temp directory for `<run-id>` and assert evidence bundle still exists. | `0` cleaned and evidence intact, `1` cleanup error or missing evidence |
 
 ## Maintenance
