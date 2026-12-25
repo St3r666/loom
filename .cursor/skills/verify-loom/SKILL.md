@@ -10,10 +10,10 @@ This skill verifies the Loom compiler (`loomc`) and the native binaries it compi
 ## Coverage and honesty contract
 
 - **Verified surface:** `loomc` CLI (`--version`, `doctor`, `check`, `emit-c`, `build`, `run`), emitted C11 source, and native compiled executables.
-- **Covered compiler paths:** `crates/loomc/build.rs`, `crates/loomc/Cargo.toml`, `crates/loomc/src/main.rs`, `ast.rs`, `lexer.rs`, `parser.rs`, `checker.rs`, `codegen.rs`, `toolchain.rs`, `specialize.rs`, and `docs/SPEC.md`.
-- **Active milestone:** `M2` (`loomc 0.3.0-m2` includes tagged unions, exhaustive match, Option, Result, propagation with cleanup and monomorphized generics alongside M0 and M1 features including `struct` values/methods, path-based field disjointness and exclusivity, borrow-escape rejection in fields/returns/borrowed fields, definite initialization, `defer` LIFO before owned drops, loop-condition temporary cleanup, `break`/`continue`, owned `String` with escapes/methods/`+`/`==`/`!=`/`println`, and `Vec[T]` with bounds traps, deterministic recursive reverse-field drops with `LOOM_TRACE_DROPS=1` tracing, checked UB-free integer arithmetic trapping with exit `102`, source-fingerprint build identity, and strict C11 native compilation).
-- **Precondition-gated milestones:** `M3` (implicit `interface`, `scope`/`spawn`/`chan`/`select`, TSan), `M4` (`fmt`, `test`, `extern "C"`, `Pool`/`Id`).
-- **Sync commit:** `321e2726371f70a52e4ab50e13a3e0e1442f7a1f` (update to the verified compiler commit SHA immediately after proving a change against the covered compiler paths).
+- **Covered compiler paths:** `crates/loomc/build.rs`, `crates/loomc/Cargo.toml`, `crates/loomc/src/main.rs`, `ast.rs`, `lexer.rs`, `parser.rs`, `checker.rs`, `codegen.rs`, `concurrency.rs`, `toolchain.rs`, `specialize.rs`, and `docs/SPEC.md`.
+- **Active milestone:** `M3` (`loomc 0.4.0-m3` includes implicit interfaces (`interface`, static `[T: Iface]` bounds, non-escaping fat-pointer dispatch, `E0303`) and structured concurrency (`scope`, `spawn`, `chan[T]`, `select`, `E0401`, TSan/ASan-checked C11 runtime) alongside M0 `CLI`/`BoxInt`, M1 structs/methods/drops/`defer`/`String`/`Vec[T]`, and M2 `enum`/`match`/`Option`/`Result`/`?`/generics, all lowering to strict C11 with source-fingerprint build identity).
+- **Precondition-gated milestones:** `M4` (`fmt`, `test`, `extern "C"`, `Pool`/`Id`).
+- **Sync commit:** `dd67b97a3ca365ade095bc74bc9dace5ff7d1246` (update to the verified compiler commit SHA immediately after proving a change against the covered compiler paths).
 
 Every verification case ends in one of four explicit statuses:
 
@@ -73,10 +73,10 @@ python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature types-and-e
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature c11-sanitizers-and-ub --run-id <run-id>
 ```
 
-Run the full milestone suite (defaults to the active compiler milestone reported by `doctor`, currently `m2`):
+Run the full milestone suite (defaults to the active compiler milestone reported by `doctor`, currently `m3`):
 
 ```powershell
-python .cursor/skills/verify-loom/scripts/loom_verify.py run-suite --milestone m2 --run-id <run-id>
+python .cursor/skills/verify-loom/scripts/loom_verify.py run-suite --milestone m3 --run-id <run-id>
 ```
 
 Run the 11-probe negative-control meta-check to prove the verifier fails on broken oracles, schema-incomplete manifests, path-escaping artifacts, PASS oracle contradictions, failed doctor prerequisites, unhashable enum values, omitted drops, and newer-mtime stale binaries:
@@ -108,7 +108,7 @@ Every run writes a self-contained proof bundle to `artifacts/verify-loom/<run-id
 1. **Real user path only.** Drive the compiled `loomc` binary on real `.lm` files. Do not call internal Rust functions or claim `cargo test` proves CLI or C11 behavior.
 2. **Action and resulting state.** For `build`, assert exit code `0`, output binary creation on disk, and execution of that built binary from a clean working directory.
 3. **Behavioral drop proof.** Prove deterministic `drop` order, owned return, reassignment drop, struct recursive reverse-field drops, `defer` ordering, per-iteration condition temporaries, `Vec` element/buffer drops, and zero-leak balance (`allocs == drops`, `live == 0`) with `LOOM_TRACE_DROPS=1` and exact ordered drop sequences (for example `m0_ok_drop_order_and_reinit.lm` and the `m1_ok_*` trace fixtures). Do not claim stdout alone proves drop behavior.
-4. **Negative-path proof.** For every MVS safety rejection (`E0002` loop control, `E0201`, `E0202`, `E0203`, `E0204`, `E0205`, `E0206`), assert exit code `1`, the exact code in `--format json`, positive `line`/`column` spans, and confirm `loomc build` creates no output binary on reject.
+4. **Negative-path proof.** For every MVS safety rejection (`E0002` loop control, `E0201`, `E0202`, `E0203`, `E0204`, `E0205`, `E0206`, `E0303`, `E0401`), assert exit code `1`, the exact code in `--format json`, positive `line`/`column` spans, and confirm `loomc build` creates no output binary on reject.
 5. **Runtime arithmetic and bounds safety proof.** Prove signed overflow (`INT64_MAX + 1`, `-INT64_MIN`), division by zero, and out-of-bounds `Vec` reads/writes trap deterministically with exit code `102` and the expected diagnostic on stderr (`loom: integer overflow`, `loom: division by zero`, `loom: index out of bounds`).
 6. **Determinism proof.** Run `loomc emit-c` twice from two distinct scratch directories and require identical SHA-256 digests.
 7. **No silent sanitizer downgrade.** When a sanitizer is unsupported on the host, verify that forcing `--sanitize <mode>` exits `2`, and record the gated sanitizer test as `SKIPPED_ENV`.

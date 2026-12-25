@@ -1,0 +1,25 @@
+fn receive(q: chan[BoxInt]) {
+    match q.recv() { Some(b) => { print_int(box_get(b)) }, None => { print_int(-1) } }
+    match q.recv() { Some(b) => { print_int(-1) }, None => { print_int(0) } }
+}
+fn main() {
+    let q = chan[BoxInt](1)
+    scope |s| {
+        s.spawn(|| {
+            let b = box_new(42)
+            q.send(move b)
+        })
+        s.spawn(|| { receive(q) })
+    }
+    let auxiliary = chan[int](1)
+    if true {
+        let sender: Sender[int] = auxiliary.sender()
+        sender.send(8)
+    }
+    match auxiliary.recv() { Some(v) => { print_int(v) }, None => { print_int(-1) } }
+    match auxiliary.recv() { Some(v) => { print_int(-1) }, None => { print_int(1) } }
+    let tx = q.sender()
+    tx.send(box_new(99))
+    let pending = chan[BoxInt](1)
+    pending.send(box_new(17))
+}

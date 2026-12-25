@@ -1,0 +1,2 @@
+fn bad(x: inout int) { scope |s| { s.spawn(|| { print_int(x) }) } }
+fn main() { var x = 42 bad(inout x) }

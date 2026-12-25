@@ -1,0 +1,31 @@
+fn main() {
+    let q = chan[BoxInt](7)
+    let sums = chan[int](2)
+    scope |s| {
+        s.spawn(|| {
+            var i = 0
+            while i < 1000 { q.send(box_new(1)) i = i + 1 }
+        })
+        s.spawn(|| {
+            var i = 0
+            while i < 1000 { q.send(box_new(2)) i = i + 1 }
+        })
+        s.spawn(|| {
+            var total = 0
+            while true {
+                match q.recv() { Some(v) => { total = total + box_get(v) }, None => { break } }
+            }
+            sums.send(total)
+        })
+        s.spawn(|| {
+            var total = 0
+            while true {
+                match q.recv() { Some(v) => { total = total + box_get(v) }, None => { break } }
+            }
+            sums.send(total)
+        })
+    }
+    let a = match sums.recv() { Some(v) => v, None => -1 }
+    let b = match sums.recv() { Some(v) => v, None => -1 }
+    print_int(a + b)
+}

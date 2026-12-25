@@ -1,0 +1,38 @@
+fn main() {
+    let a = chan[int](1)
+    let b = chan[int](1)
+    select { a.recv() => { print_int(-1) }, default => { print_int(0) } }
+    scope |s| {
+        s.spawn(|| { b.send(42) b.close() })
+        select {
+            x = a.recv() => { print_int(-1) },
+            y = b.recv() => { match y { Some(v) => { print_int(v) }, None => { print_int(-1) } } }
+        }
+        select { b.recv() => { print_int(1) }, default => { print_int(-1) } }
+    }
+    let closed = chan[int](1)
+    closed.close()
+    let live = chan[int](4)
+    scope |s| {
+        s.spawn(|| {
+            var i = 0
+            while i < 100 { live.send(i) i = i + 1 }
+            live.close()
+        })
+        var total = 0
+        while true {
+            select {
+                x = closed.recv() => {
+                    match x { Some(v) => { total = total + 1000 }, None => {} }
+                },
+                y = live.recv() => {
+                    match y {
+                        Some(v) => { total = total + 1 },
+                        None => { break }
+                    }
+                }
+            }
+        }
+        print_int(total)
+    }
+}

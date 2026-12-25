@@ -1,0 +1,9 @@
+interface Counter { fn get(self) -> int; fn add(inout self, delta: int) }
+struct Count { n: int }
+impl Count {
+ fn get(self) -> int { return self.n }
+ fn add(inout self, d: int) { self.n = self.n + d }
+}
+fn dynread(x: Counter) -> int { return x.get() }
+fn bump(x: inout Counter) { x.add(2) print_int(dynread(x)) }
+fn main() { var c = Count { n: 40 } print_int(dynread(c)) bump(inout c) print_int(c.get()) }

@@ -1,0 +1,3 @@
+interface Read { fn value(self) -> int }
+struct Bad { x: Read }
+fn main() {}

@@ -211,7 +211,19 @@ def check_skill_structure() -> dict[str, Any]:
         "m0_fail_immutable_inout.lm",
         "m0_fail_missing_call_marker.lm",
         "m0_fail_type_mismatch.lm",
-        "m0_fail_future_milestone_interface.lm",
+        "m0_fail_future_milestone_extern.lm",
+        "m3_chan.lm",
+        "m3_select.lm",
+        "m3_read.lm",
+        "m3_stress.lm",
+        "m3_static.lm",
+        "m3_dynamic.lm",
+        "m3_fail_missing.lm",
+        "m3_fail_mode.lm",
+        "m3_fail_escape.lm",
+        "m3_fail_move.lm",
+        "m3_fail_race.lm",
+        "m3_fail_var.lm",
         "m2_fail_binding.lm",
         "m2_fail_borrow.lm",
         "m2_fail_duplicate.lm",
@@ -339,7 +351,7 @@ def run_doctor_probe(loomc_override: str | None) -> dict[str, Any]:
     version_str = ""
     loomc_doc: dict[str, Any] = {
         "ok": False,
-        "milestone": "m2",
+        "milestone": "m3",
         "git_rev": "",
         "source_fingerprint": "",
         "c_compiler": {"found": False, "kind": "none", "path": "", "c11_strict": False},
@@ -556,7 +568,7 @@ def eval_negative_check(
     milestone: str = "m0",
 ) -> dict[str, Any]:
     cmd = [str(loomc), "check", "--format", "json", str(fixture)]
-    res = run_subprocess(cmd)
+    res = run_subprocess(cmd, timeout=15 if milestone == "m3" else DEFAULT_TIMEOUT_SEC)
     ev_dir, artifacts = write_case_evidence(run_dir, case_id, cmd, res)
     codes, diags, parse_err = parse_diag_codes(res["stdout"])
 
@@ -624,6 +636,115 @@ def make_gated_case(
     }
 
 
+def m3_native(loomc: Path, run_dir: Path, scratch: Path, cid: str, feature: str,
+              stem: str, stdout: str, allocations: int | None = None) -> dict[str, Any]:
+    """Execute the binary directly so a timeout kills the worker process too."""
+    fixture = FIXTURES_DIR / f"m3_{stem}.lm"
+    binary = scratch / (cid + exe_suffix())
+    source = scratch / (cid + ".c")
+    build = [str(loomc), "build", str(fixture), "-o", str(binary)]
+    built = run_subprocess(build, timeout=15)
+    cmd = [str(binary)]
+    res = run_subprocess(cmd, cwd=scratch, timeout=15, extra_env={"LOOM_TRACE_DROPS": "1"}) \
+        if built["exit_code"] == 0 and binary.is_file() else built
+    directory, files = write_case_evidence(run_dir, cid, cmd, res)
+    case = dict(id=cid, feature=feature, entry_point="loomc build and native execution",
+                milestone="m3", status="PASS", command=cmd, exit_code=res["exit_code"],
+                expected_exit_code=0, expected_error_code=None, observed_error_codes=[],
+                reason="native output matched within 15s", evidence_dir=directory, artifacts=files)
+    record_step(run_dir, case, "build", build, built)
+    if (built["exit_code"] or not binary.is_file() or has_compiler_panic(built)
+            or res["exit_code"] or res["timed_out"] or res["stdout"].strip() != stdout):
+        case.update(status="FAIL", reason=f"build, timeout or native output mismatch, expected {stdout!r}")
+        return case
+    if allocations is not None:
+        ok, reason = verify_drop_trace(res["stderr"], allocations)
+        case.update(status="PASS" if ok else "FAIL", reason=reason if not ok else f"{allocations} drops, live=0")
+    emit = [str(loomc), "emit-c", str(fixture), "-o", str(source)]
+    emitted = run_subprocess(emit, timeout=15)
+    record_step(run_dir, case, "emit", emit, emitted)
+    if emitted["exit_code"] or has_compiler_panic(emitted) or not source.is_file():
+        case.update(status="FAIL", reason="emit-c failed")
+        return case
+    data = source.read_bytes()
+    attach(run_dir, case, "emitted.c", data)
+    attach(run_dir, case, "emitted.sha256", hashlib.sha256(data).hexdigest().encode())
+    if stem == "static" and (b"loom_fn_LoomGen3_get_6_s_Item(" not in data or b"->vtable->" in data):
+        case.update(status="FAIL", reason="missing direct specialization")
+    if stem == "dynamic" and (not all(t in data for t in (
+            b"void *data;", b"const struct loom_vt_Counter *vtable;", b"->vtable->m_add(",
+            b"->vtable->m_get(")) or re.search(rb"\b(?:malloc|calloc|realloc)\s*\(", data)):
+        case.update(status="FAIL", reason="expected allocation-free fat pointer dispatch")
+    return case
+
+
+def m3_reject(loomc: Path, run_dir: Path, scratch: Path, cid: str,
+              feature: str, stem: str, code: str) -> dict[str, Any]:
+    fixture = FIXTURES_DIR / f"m3_fail_{stem}.lm"
+    case = eval_negative_check(loomc, run_dir, cid, feature, "loomc check --format json",
+                               fixture, code, milestone="m3")
+    binary = scratch / (cid + exe_suffix())
+    cmd = [str(loomc), "build", "--format", "json", str(fixture), "-o", str(binary)]
+    res = run_subprocess(cmd, timeout=15)
+    record_step(run_dir, case, "build", cmd, res)
+    if (res["exit_code"] != 1 or binary.exists() or has_compiler_panic(res)
+            or code not in parse_diag_codes(res["stdout"])[0]):
+        case.update(status="FAIL", reason="build did not reject cleanly")
+    return case
+
+
+def m3_sanitizers(case: dict[str, Any], run_dir: Path, scratch: Path,
+                  loomc: Path, sanitizers: dict[str, bool]) -> None:
+    if case["status"] != "PASS":
+        return
+
+    def step(label: str, command: list[str]) -> dict[str, Any]:
+        result = run_subprocess(command, cwd=scratch, timeout=15)
+        record_step(run_dir, case, label, command, result)
+        return result
+
+    windows = os.name == "nt"
+    wsl = ["wsl.exe", "-e"]
+    if windows:
+        if step("wsl-gcc", wsl + ["gcc", "--version"])["exit_code"] != 0:
+            case.update(status="SKIPPED_ENV", reason="WSL GCC unavailable, native stress passed")
+            return
+        (scratch / "probe.c").write_text("int main(void) { return 0; }\n", encoding="ascii")
+        probe = wsl + ["gcc", "-pthread", "-fsanitize=thread", "probe.c", "-o", "probe-tsan"]
+        if step("wsl-tsan-link", probe)["exit_code"] != 0:
+            case.update(status="SKIPPED_ENV", reason="WSL GCC cannot link TSan")
+            return
+    elif not sanitizers.get("thread"):
+        case.update(status="SKIPPED_ENV", reason="doctor reports sanitizers.thread=false")
+        return
+
+    for mode in ("thread", "address"):
+        if windows:
+            build = wsl + ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic-errors",
+                           "-pthread", "-no-pie", "-g", "-fno-omit-frame-pointer", f"-fsanitize={mode}",
+                           case["id"] + ".c", "-o", "stress-" + mode]
+            # WSL kernels with high mmap entropy break TSan unless ASLR is disabled.
+            if mode == "thread":
+                run = wsl + ["sh", "-c", "timeout -k 1 13 setarch $(uname -m) -R ./stress-thread"]
+            else:
+                run = wsl + ["timeout", "-k", "1", "13", "./stress-" + mode]
+        else:
+            binary = scratch / ("stress-" + mode)
+            build = [str(loomc), "build", "--sanitize", mode, str(FIXTURES_DIR / "m3_stress.lm"),
+                     "-o", str(binary)]
+            run = [str(binary)]
+        result = step(mode + "-build", build)
+        if result["exit_code"] or has_compiler_panic(result):
+            case.update(status="FAIL", reason=f"{mode} sanitizer build failed")
+            return
+        result = step(mode + "-run", run)
+        if (result["exit_code"] or result["timed_out"] or result["stdout"].strip() != "3000"
+                or re.search(r"Sanitizer|runtime error:|WARNING:", result["stderr"])):
+            case.update(status="FAIL", reason=f"{mode} sanitizer stress failed")
+            return
+    case["reason"] += ", TSan and ASan clean"
+
+
 def run_feature_cases(
     feature: str,
     milestone_filter: str,
@@ -652,7 +773,7 @@ def run_feature_cases(
             short_fp = checkout_fp[:16]
             ok = (
                 res["exit_code"] == 0
-                and ver_out.startswith("loomc 0.3.0-m2 (rev ")
+                and ver_out.startswith("loomc 0.4.0-m3 (rev ")
                 and f"fp {short_fp})" in ver_out
             )
             cases.append({
@@ -683,7 +804,7 @@ def run_feature_cases(
                     san = d.get("sanitizers", {})
                     has_keys = all(isinstance(san.get(k), bool) for k in ("address", "undefined", "thread", "rtc"))
                     fp_ok = d.get("source_fingerprint") == checkout_fp and bool(d.get("git_rev"))
-                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys and fp_ok and d.get("milestone") == "m2"
+                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys and fp_ok and d.get("milestone") == "m3"
                     reason = "doctor JSON healthy with C11 strict probe and matching fingerprint" if ok else f"doctor mismatch: {d}"
                 except json.JSONDecodeError as exc:
                     reason = f"doctor JSON parse error: {exc}"
@@ -1205,7 +1326,7 @@ def run_feature_cases(
                     "types-honest-milestone-gate",
                     feature,
                     "loomc check --format json (E0501)",
-                    FIXTURES_DIR / "m0_fail_future_milestone_interface.lm",
+                    FIXTURES_DIR / "m0_fail_future_milestone_extern.lm",
                     "E0501",
                 )
             )
@@ -1275,25 +1396,35 @@ def run_feature_cases(
                     if res["exit_code"] != 1 or binary.exists() or has_compiler_panic(res):
                         case.update(status="FAIL", reason="build did not reject cleanly")
 
+        if include("m3"):
+            for label, stem, output in (
+                ("static-bound", "static", "42\n42"), ("fat-pointer", "dynamic", "40\n42\n42"),
+            ):
+                cases.append(m3_native(loomc, run_dir, scratch_dir, "types-m3-" + label,
+                                       feature, stem, output))
+            for stem, code in (("missing", "E0303"), ("mode", "E0303"), ("escape", "E0203")):
+                cases.append(m3_reject(loomc, run_dir, scratch_dir, "types-m3-reject-" + stem,
+                                       feature, stem, code))
+
     elif feature == "concurrency-and-races":
         if include("m3"):
-            for cid in (
-                "conc-m3-chan-ownership",
-                "conc-m3-scope-read-borrow",
-                "conc-m3-reject-race-capture",
-                "conc-m3-select-and-close",
-                "conc-m3-tsan-stress",
+            for label, stem, stdout, count in (
+                ("chan-ownership", "chan", "42\n0\n8\n1", 3),
+                ("scope-read-borrow", "read", "joined\n1", 1),
+                ("select-and-close", "select", "0\n42\n1\n100", None),
+                ("tsan-stress", "stress", "3000", 2000),
             ):
-                cases.append(
-                    make_gated_case(
-                        run_dir,
-                        cid,
-                        feature,
-                        f"loomc check/run ({cid})",
-                        "m3",
-                        f"active compiler milestone is {active_m}; M3 scope/spawn/chan/select not yet implemented",
-                    )
-                )
+                case = m3_native(loomc, run_dir, scratch_dir, "conc-m3-" + label,
+                                 feature, stem, stdout, count)
+                if stem == "stress":
+                    m3_sanitizers(case, run_dir, scratch_dir, loomc, sanitizers)
+                cases.append(case)
+            for label, stem, code in (
+                ("reject-race-capture", "race", "E0401"), ("reject-var", "var", "E0401"),
+                ("reject-after-send", "move", "E0201"),
+            ):
+                cases.append(m3_reject(loomc, run_dir, scratch_dir, "conc-m3-" + label,
+                                       feature, stem, code))
 
     elif feature == "c11-sanitizers-and-ub":
         if include("m0"):
@@ -1801,7 +1932,7 @@ def make_stale_fingerprint_shim(scratch: Path, doctor_data: dict[str, Any]) -> P
         py_helper.write_text(
             "import sys\n"
             "if '--version' in sys.argv:\n"
-            "    print('loomc 0.3.0-m2 (rev fake, fp 0000000000000000)')\n"
+            "    print('loomc 0.4.0-m3 (rev fake, fp 0000000000000000)')\n"
             "elif 'doctor' in sys.argv:\n"
             f"    print({doc_json!r})\n",
             encoding="utf-8",
@@ -1814,7 +1945,7 @@ def make_stale_fingerprint_shim(scratch: Path, doctor_data: dict[str, Any]) -> P
             f"#!{sys.executable}\n"
             "import sys\n"
             "if '--version' in sys.argv:\n"
-            "    print('loomc 0.3.0-m2 (rev fake, fp 0000000000000000)')\n"
+            "    print('loomc 0.4.0-m3 (rev fake, fp 0000000000000000)')\n"
             "elif 'doctor' in sys.argv:\n"
             f"    print({doc_json!r})\n",
             encoding="utf-8",
@@ -2261,7 +2392,7 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
                     "run_id": target_dir.name,
                     "timestamp_utc": utc_now(),
                     "git_commit": doctor_data["git"]["commit"],
-                    "loomc_version": doctor_data["loomc_version"] or "0.3.0-m2",
+                    "loomc_version": doctor_data["loomc_version"] or "0.4.0-m3",
                     "milestone": milestone_val,
                     "status": "PASS",
                     "doctor_artifact": "doctor.json",

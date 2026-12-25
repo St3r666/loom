@@ -1,0 +1,10 @@
+fn main() {
+    let q = chan[BoxInt](1)
+    scope |s| {
+        s.spawn(|| {
+            let b = box_new(1)
+            q.send(move b)
+            print_int(box_get(b))
+        })
+    }
+}

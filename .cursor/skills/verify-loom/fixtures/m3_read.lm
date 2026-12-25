@@ -1,0 +1,5 @@
+fn show(x: in String) {
+    scope |s| { s.spawn(|| { println(x) }) }
+    print_int(1)
+}
+fn main() { let msg = "joined" show(msg) }

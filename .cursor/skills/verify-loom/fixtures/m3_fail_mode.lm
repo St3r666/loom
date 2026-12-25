@@ -1,0 +1,5 @@
+interface Read { fn value(self) -> int }
+struct Item { n: int }
+impl Item { fn value(inout self) -> int { return self.n } }
+fn get(x: Read) -> int { return x.value() }
+fn main() { print_int(get(Item { n: 42 })) }
