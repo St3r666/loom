@@ -1,0 +1,1 @@
+fn main() { var b = box_new(3) while true { if true { let x = b continue } b = box_new(4) } print_int(box_get(b)) }

@@ -1,0 +1,6 @@
+fn read(a: int, b: int) { print_int(a + b) }
+fn take(b: sink BoxInt) -> int { return box_get(b) }
+fn main() {
+    let b = box_new(3)
+    read(box_get(b), take(move b))
+}

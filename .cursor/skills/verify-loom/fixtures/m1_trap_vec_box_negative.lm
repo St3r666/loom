@@ -1,0 +1,1 @@
+fn main() { var v = Vec[BoxInt].new() v.push(box_new(2)) print_int(box_get(v[-1])) }

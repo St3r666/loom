@@ -1,0 +1,9 @@
+struct Point { x: int }
+impl Point {
+    fn show(self, n: int) { print_int(self.x + n) }
+}
+fn change(p: inout Point) -> int { p.x = 2 return p.x }
+fn main() {
+    var p = Point { x: 1 }
+    p.show(change(inout p))
+}

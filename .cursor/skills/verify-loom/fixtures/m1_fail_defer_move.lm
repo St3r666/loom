@@ -1,0 +1,1 @@
+fn main() { let b = box_new(9) defer print_int(box_get(b)) let other = b }

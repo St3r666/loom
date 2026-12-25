@@ -1,0 +1,1 @@
+fn take(b: sink BoxInt) -> bool { return box_get(b) == 1 } fn main() { let b = box_new(1) while take(move b) { } }

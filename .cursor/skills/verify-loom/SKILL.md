@@ -13,7 +13,7 @@ This skill verifies the Loom compiler (`loomc`) and the native binaries it compi
 - **Covered compiler paths:** `crates/loomc/build.rs`, `crates/loomc/Cargo.toml`, `crates/loomc/src/main.rs`, `ast.rs`, `lexer.rs`, `parser.rs`, `checker.rs`, `codegen.rs`, `toolchain.rs`, and `docs/SPEC.md`.
 - **Active milestone:** `M1` (`loomc 0.2.0-m1`: M0 bootstrap plus `struct` values/methods, path-based field disjointness and exclusivity, borrow-escape rejection in fields/returns/borrowed fields, definite initialization, `defer` LIFO before owned drops, loop-condition temporary cleanup, `break`/`continue`, owned `String` with escapes/methods/`+`/`==`/`!=`/`println`, and `Vec[T]` with bounds traps, deterministic recursive reverse-field drops with `LOOM_TRACE_DROPS=1` tracing, checked UB-free integer arithmetic trapping with exit `102`, source-fingerprint build identity, and strict C11 native compilation).
 - **Precondition-gated milestones:** `M2` (`enum`, exhaustive `match`, `Option`, `Result`, `?`, `[T]` generics), `M3` (implicit `interface`, `scope`/`spawn`/`chan`/`select`, TSan), `M4` (`fmt`, `test`, `extern "C"`, `Pool`/`Id`).
-- **Sync commit:** `30be060` (update to the verified compiler commit SHA immediately after proving a change against the covered compiler paths).
+- **Sync commit:** `05dd870cb7b05cd9b285c449b63832d29991580f` (update to the verified compiler commit SHA immediately after proving a change against the covered compiler paths).
 
 Every verification case ends in one of four explicit statuses:
 

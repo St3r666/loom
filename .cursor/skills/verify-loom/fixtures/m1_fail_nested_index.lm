@@ -1,0 +1,7 @@
+fn read(a: int, b: int) { print_int(a + b) }
+fn change(v: inout Vec[int]) -> int { v.push(2) return 0 }
+fn main() {
+    var v = Vec[int].new()
+    v.push(1)
+    read(v[0], change(inout v))
+}

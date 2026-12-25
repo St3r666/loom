@@ -1,0 +1,1 @@
+fn main() { var b: BoxInt defer b = box_new(7) print_int(box_get(b)) }
