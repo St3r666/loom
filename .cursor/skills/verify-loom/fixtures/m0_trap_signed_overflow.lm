@@ -1,0 +1,6 @@
+fn main() -> int {
+    let big = box_new(9223372036854775807)
+    let overflowed = box_get(big) + 1
+    print_int(overflowed)
+    return 0
+}

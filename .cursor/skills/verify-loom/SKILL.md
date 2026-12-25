@@ -1,6 +1,6 @@
 ---
 name: verify-loom
-description: "Drive and verify the Loom compiler (loomc) and compiled C11 native binaries end to end: toolchain doctor, CLI contract, compile-time MVS memory safety, deterministic C11 emission, strict C11 build, sanitizer gates, crash freedom, and evidence preservation. Use before claiming any Loom compiler, spec, or runtime change works."
+description: "Drive and verify the Loom compiler (loomc) and compiled C11 native binaries end to end: toolchain doctor, source-fingerprint freshness, CLI contract, compile-time MVS memory safety, behavioral drop-order tracing, checked arithmetic traps, deterministic C11 emission, strict C11 build, sanitizer gates, crash freedom, and evidence preservation. Use before claiming any Loom compiler, spec, or runtime change works."
 ---
 
 # Verify Loom
@@ -10,15 +10,15 @@ This skill verifies the Loom compiler (`loomc`) and the native binaries it compi
 ## Coverage and honesty contract
 
 - **Verified surface:** `loomc` CLI (`--version`, `doctor`, `check`, `emit-c`, `build`, `run`), emitted C11 source, and native compiled executables.
-- **Covered compiler paths:** `crates/loomc/src/main.rs`, `ast.rs`, `lexer.rs`, `parser.rs`, `checker.rs`, `codegen.rs`, `toolchain.rs`, and `docs/SPEC.md`.
-- **Active milestone:** `M0` (bootstrap compiler with `int`, `bool`, owned heap `BoxInt`, `in`/`inout`/`sink`, move tracking, Law of Exclusivity, deterministic `drop`, and strict C11 native compilation).
+- **Covered compiler paths:** `crates/loomc/build.rs`, `crates/loomc/Cargo.toml`, `crates/loomc/src/main.rs`, `ast.rs`, `lexer.rs`, `parser.rs`, `checker.rs`, `codegen.rs`, `toolchain.rs`, and `docs/SPEC.md`.
+- **Active milestone:** `M0` (bootstrap compiler with `int`, `bool`, owned heap `BoxInt`, `in`/`inout`/`sink`, move tracking, Law of Exclusivity, deterministic `drop` with `LOOM_TRACE_DROPS=1` tracing, checked UB-free integer arithmetic trapping with exit `102`, source-fingerprint build identity, and strict C11 native compilation).
 - **Precondition-gated milestones:** `M1` (structs, field disjointness, borrow-escape in composites, `defer`, `Vec`, `String`), `M2` (`enum`, exhaustive `match`, `Option`, `Result`, `?`, `[T]` generics), `M3` (implicit `interface`, `scope`/`spawn`/`chan`/`select`, TSan), `M4` (`fmt`, `test`, `extern "C"`, `Pool`/`Id`).
-- **Sync commit:** `928b085` (update to the verified HEAD SHA immediately after proving a change against the covered compiler paths).
+- **Sync commit:** `7cde219` (update to the verified compiler commit SHA immediately after proving a change against the covered compiler paths).
 
 Every verification case ends in one of four explicit statuses:
 
 1. `PASS`: the real `loomc` binary or compiled executable ran and matched its expected oracle.
-2. `FAIL`: the observed output, exit code, diagnostic code, determinism hash, or artifact integrity broke the contract, or `loomc` panicked (exit code `101`).
+2. `FAIL`: the observed output, exit code, diagnostic code, drop trace, trap message, determinism hash, or artifact integrity broke the contract, or `loomc` crashed/panicked (exit code `101`, negative POSIX signal, or Windows NTSTATUS `>= 0xC0000000`).
 3. `SKIPPED_ENV`: the host lacks an external toolchain capability (for example `ASan`, `UBSan`, or `TSan` runtime libraries). Never report `SKIPPED_ENV` as `PASS`.
 4. `UNMET_PRECONDITION`: the mapped feature belongs to a milestone not yet implemented in `loomc`, or lacks a required fixture precondition. Never weaken a journey to turn `UNMET_PRECONDITION` into `PASS`.
 
@@ -39,7 +39,7 @@ cargo build --bin loomc
 python .cursor/skills/verify-loom/scripts/loom_verify.py doctor
 ```
 
-A build is ready only when `doctor` exits `0` and reports `"ok": true`, `"stale_binary": false`, and `"c11_strict": true`.
+A build is ready only when `doctor` exits `0` and reports `"ok": true`, `"stale_binary": false`, `"fingerprint_match": true`, and `"c11_strict": true`.
 
 ## Doctor
 
@@ -52,23 +52,24 @@ python .cursor/skills/verify-loom/scripts/loom_verify.py doctor --json
 `doctor` verifies five conditions without mutating repository files:
 
 - Git HEAD commit and working tree cleanliness.
-- `loomc` binary existence, `--version`, and binary freshness against `crates/loomc/src/*.rs`.
+- `loomc` binary existence, `--version` (including `rev` and short `fp`), and **content-based freshness**: computes the canonical LF-normalized SHA-256 over `crates/loomc/Cargo.toml`, `crates/loomc/build.rs`, and `crates/loomc/src/*.rs` and requires an exact match against `source_fingerprint` embedded in `loomc doctor --json` (an mtime check alone is rejected).
 - `loomc doctor --json` real C11 probe (`c11_strict`) and per-sanitizer compile-and-run probes (`address`, `undefined`, `thread`, `rtc`).
-- Skill structural integrity: every feature linked from `features/README.md`, every fixture under `fixtures/`, and `references/evidence-schema.json` exist and parse cleanly.
+- Skill structural integrity: frontmatter in `SKILL.md`, every feature linked from `features/README.md` and `SKILL.md`, exact 4-H2 feature contract, all fixtures under `fixtures/`, and `references/evidence-schema.json`.
 - Writable scratch root (`LOOM_VERIFY_SCRATCH_ROOT` or OS temp dir) and evidence root (`artifacts/verify-loom/`).
 
-If `stale_binary` is `true`, rebuild with `cargo build --bin loomc` before trusting any test result.
+If `stale_binary` is `true` or `fingerprint_match` is `false`, rebuild with `cargo build --bin loomc` before trusting any test result.
 
 ## Drive
 
 Drive Loom through `scripts/loom_verify.py`, which invokes the real `loomc` subprocess and records every command, stdout, stderr, exit code, and emitted C11 artifact.
 
-Run one mapped feature:
+Run one mapped feature (defaults to the active compiler milestone reported by `doctor`; features with zero cases in the active milestone run their gated cases and exit `1` with `UNMET_PRECONDITION`):
 
 ```powershell
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature cli-and-doctor --run-id <run-id>
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature compile-and-run --run-id <run-id>
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature memory-safety-mvs --run-id <run-id>
+python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature types-and-errors --run-id <run-id>
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature c11-sanitizers-and-ub --run-id <run-id>
 ```
 
@@ -78,7 +79,7 @@ Run the full milestone suite (default `--milestone m0`):
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-suite --milestone m0 --run-id <run-id>
 ```
 
-Run the negative-control meta-check to prove the verifier fails when an invariant breaks:
+Run the 8-probe negative-control meta-check to prove the verifier fails on broken oracles, schema-incomplete manifests, path-escaping artifacts, omitted drops, and newer-mtime stale binaries:
 
 ```powershell
 python .cursor/skills/verify-loom/scripts/loom_verify.py self-check-negative --run-id <run-id>-neg
@@ -97,7 +98,7 @@ Inspect `features/README.md` for the complete list of mapped features, sub-featu
 
 Every run writes a self-contained proof bundle to `artifacts/verify-loom/<run-id>/`:
 
-- `manifest.json`: run metadata, git commit, `loomc` version, summary counts (`passed`, `failed`, `skipped_env`, `unmet_precondition`), and per-case records matching `references/evidence-schema.json`.
+- `manifest.json`: run metadata, git commit, `loomc` version, summary counts (`passed`, `failed`, `skipped_env`, `unmet_precondition`), and per-case records conforming strictly to `references/evidence-schema.json`.
 - `doctor.json`: exact snapshot of `doctor --json` taken at run start.
 - `cases/<case-id>/cmd.txt`, `stdout.txt`, `stderr.txt`, `exit_code.txt`: verbatim subprocess transcript for each step.
 - `cases/<case-id>/emitted.c` and `emitted.sha256`: deterministic C11 output for compile and determinism cases.
@@ -105,12 +106,14 @@ Every run writes a self-contained proof bundle to `artifacts/verify-loom/<run-id
 ### Proof standards
 
 1. **Real user path only.** Drive the compiled `loomc` binary on real `.lm` files. Do not call internal Rust functions or claim `cargo test` proves CLI or C11 behavior.
-2. **Action and resulting state.** For `build`, assert both exit code `0`, output binary creation on disk, and execution of that built binary from a clean working directory.
-3. **Negative-path proof.** For every MVS safety rejection (`E0201`, `E0202`, `E0203`, `E0205`, `E0206`), assert exit code `1`, the exact code in `--format json`, non-zero `line`/`column` spans, and confirm `loomc build` creates no output binary.
-4. **Determinism proof.** Run `loomc emit-c` twice from two distinct scratch directories and require identical SHA-256 digests.
-5. **No silent sanitizer downgrade.** When a sanitizer is unsupported on the host, verify that forcing `--sanitize <mode>` exits `2`, and record the gated sanitizer test as `SKIPPED_ENV`.
-6. **Panic-free compiler.** Exit code `101` or `panicked at` in stderr fails the case immediately, even on malformed or deeply nested inputs.
-7. **Evidence validation.** After cleanup, validate the proof bundle:
+2. **Action and resulting state.** For `build`, assert exit code `0`, output binary creation on disk, and execution of that built binary from a clean working directory.
+3. **Behavioral drop proof.** Prove deterministic `drop` order, owned return, reassignment drop, and zero-leak balance (`allocs == drops`, `live == 0`) by running `m0_ok_drop_order_and_reinit.lm` with `LOOM_TRACE_DROPS=1` and asserting the exact ordered drop sequence. Do not claim stdout alone proves drop behavior.
+4. **Negative-path proof.** For every MVS safety rejection (`E0201`, `E0202`, `E0203`, `E0205`, `E0206`), assert exit code `1`, the exact code in `--format json`, positive `line`/`column` spans, and confirm `loomc build` creates no output binary.
+5. **Runtime arithmetic safety proof.** Prove signed overflow (`INT64_MAX + 1`, `-INT64_MIN`) and division by zero obtained through runtime loads trap deterministically with exit code `102` and a diagnostic on stderr.
+6. **Determinism proof.** Run `loomc emit-c` twice from two distinct scratch directories and require identical SHA-256 digests.
+7. **No silent sanitizer downgrade.** When a sanitizer is unsupported on the host, verify that forcing `--sanitize <mode>` exits `2`, and record the gated sanitizer test as `SKIPPED_ENV`.
+8. **Crash-free compiler.** Exit code `101`, negative POSIX signals, Windows NTSTATUS crash codes (`>= 0xC0000000`), or `panicked at` in stderr fail immediately.
+9. **Schema and confinement validation.** After cleanup, validate the proof bundle strictly against `references/evidence-schema.json`, requiring every artifact path to be relative and confined inside `artifacts/verify-loom/<run-id>/`:
 
 ```powershell
 python .cursor/skills/verify-loom/scripts/loom_verify.py check-evidence artifacts/verify-loom/<run-id>
@@ -133,13 +136,13 @@ Run `cleanup <run-id>` after failed runs as well so temporary `.c`, `.obj`, and 
 
 | Subcommand | Purpose | Exit codes |
 | :--- | :--- | :--- |
-| `doctor [--json] [--loomc <path>]` | Read-only check of git rev, Rust, `loomc` freshness, C11/sanitizer probes, and skill structure. | `0` healthy, `1` unhealthy or stale binary |
-| `run-feature <name> [--run-id <id>] [--loomc <path>]` | Run all cases in one mapped feature and write evidence to `artifacts/verify-loom/<run-id>/`. | `0` all cases PASS or SKIPPED_ENV, `1` any FAIL or UNMET_PRECONDITION |
+| `doctor [--json] [--loomc <path>]` | Read-only check of git rev, source-fingerprint binary freshness, C11/sanitizer probes, and skill structure. | `0` healthy, `1` unhealthy or stale binary |
+| `run-feature <name> [--milestone ...] [--run-id <id>] [--loomc <path>]` | Run all cases in one mapped feature and write evidence to `artifacts/verify-loom/<run-id>/`. | `0` all cases PASS or SKIPPED_ENV, `1` any FAIL or UNMET_PRECONDITION |
 | `run-suite [--milestone m0\|m1\|m2\|m3\|m4\|all] [--run-id <id>]` | Run doctor plus all mapped features for the selected milestone. | `0` all executed cases PASS or SKIPPED_ENV, `1` any FAIL or UNMET_PRECONDITION |
-| `self-check-negative [--run-id <id>]` | Run intentional broken cases to prove the verifier detects regressions and exits non-zero internally. | `0` verifier caught all injected breaks, `1` verifier missed a break |
-| `check-evidence <run-dir>` | Validate `manifest.json` structure, referenced case files, and zero compiler panics. | `0` valid evidence bundle, `1` missing or corrupt proof |
+| `self-check-negative [--run-id <id>]` | Run 8 broken/sabotaged probes (oracle mismatch, schema tampering, path escape, stripped drop call, stale fingerprint with newer mtime) to prove the verifier fails loudly. | `0` verifier caught all 8 injected breaks, `1` verifier missed any break |
+| `check-evidence <run-dir>` | Validate `manifest.json` against the full `evidence-schema.json` contract, path confinement, referenced files, and zero compiler crashes. | `0` valid evidence bundle, `1` missing, escaping, or corrupt proof |
 | `cleanup <run-id>` | Remove scratch temp directory for `<run-id>` and assert evidence bundle still exists. | `0` cleaned and evidence intact, `1` cleanup error or missing evidence |
 
 ## Maintenance
 
-When implementing `M1`–`M4` features or changing `docs/SPEC.md` or `crates/loomc/src/`, run `/maintain-verification-skill` (and `/maintain-formal-verification-skill` for new safety invariants) to promote gated journeys from `UNMET_PRECONDITION` to active fixtures, re-prove end-to-end, and advance `Sync commit` to the verified HEAD SHA.
+When implementing `M1`–`M4` features or changing `docs/SPEC.md` or `crates/loomc/`, run `/maintain-verification-skill` (and `/maintain-formal-verification-skill` for new safety invariants) to promote gated journeys from `UNMET_PRECONDITION` to active fixtures, re-prove end-to-end, and advance `Sync commit` to the verified compiler commit SHA.

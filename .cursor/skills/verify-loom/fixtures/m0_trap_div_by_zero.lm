@@ -1,0 +1,7 @@
+fn main() -> int {
+    let num = box_new(10)
+    let den = box_new(0)
+    let q = box_get(num) / box_get(den)
+    print_int(q)
+    return 0
+}

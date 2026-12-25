@@ -1,0 +1,6 @@
+fn main() -> int {
+    let min_val = box_new(-9223372036854775807 - 1)
+    let neg = -box_get(min_val)
+    print_int(neg)
+    return 0
+}

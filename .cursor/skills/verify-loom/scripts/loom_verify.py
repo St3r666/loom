@@ -2,8 +2,9 @@
 """Executable verification harness for the Loom compiler (loomc).
 
 Uses Python 3 standard library only. Drives the compiled loomc binary as an
-external process, captures verifiable transcripts and emitted C11 artifacts,
-validates evidence integrity, and preserves proof bundles across cleanup.
+external process, verifies content-based build freshness, enforces behavioral
+drop-order and checked-arithmetic oracles, validates full evidence schema and
+path confinement, and preserves proof bundles across cleanup.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,8 @@ REFERENCES_DIR = SKILL_DIR / "references"
 ARTIFACTS_ROOT = REPO_ROOT / "artifacts" / "verify-loom"
 
 MILESTONE_ORDER = {"m0": 0, "m1": 1, "m2": 2, "m3": 3, "m4": 4}
+VALID_MILESTONES = {"m0", "m1", "m2", "m3", "m4", "all"}
+VALID_CASE_MILESTONES = {"m0", "m1", "m2", "m3", "m4"}
 VALID_STATUSES = {"PASS", "FAIL", "SKIPPED_ENV", "UNMET_PRECONDITION"}
 DEFAULT_TIMEOUT_SEC = 30
 REQUIRED_FEATURE_H2 = [
@@ -39,6 +43,9 @@ REQUIRED_FEATURE_H2 = [
     "Gotchas",
 ]
 SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+DROP_LINE_RE = re.compile(r"^\[loom-trace\] drop #(\d+) val=(-?\d+)$")
+ALLOC_LINE_RE = re.compile(r"^\[loom-trace\] alloc #(\d+) val=(-?\d+)$")
+SUMMARY_LINE_RE = re.compile(r"^\[loom-trace\] summary allocs=(\d+) drops=(\d+) live=(-?\d+)$")
 
 
 def utc_now() -> str:
@@ -74,6 +81,34 @@ def resolve_loomc(override: str | None) -> Path:
     return REPO_ROOT / "target" / "debug" / f"loomc{exe_suffix()}"
 
 
+def compute_checkout_source_fingerprint() -> str:
+    """Compute canonical LF-normalized SHA-256 matching crates/loomc/build.rs."""
+    crate_dir = REPO_ROOT / "crates" / "loomc"
+    inputs: list[tuple[str, Path]] = []
+    for rel, path in [
+        ("crates/loomc/Cargo.toml", crate_dir / "Cargo.toml"),
+        ("crates/loomc/build.rs", crate_dir / "build.rs"),
+    ]:
+        if path.is_file():
+            inputs.append((rel, path))
+
+    src_dir = crate_dir / "src"
+    if src_dir.is_dir():
+        for p in sorted(src_dir.glob("*.rs")):
+            inputs.append((f"crates/loomc/src/{p.name}", p))
+
+    inputs.sort(key=lambda item: item[0])
+    h = hashlib.sha256()
+    for rel, path in inputs:
+        raw = path.read_bytes().replace(b"\r\n", b"\n")
+        h.update(b"FILE ")
+        h.update(rel.encode("utf-8"))
+        h.update(b"\n")
+        h.update(raw)
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 def git_info() -> dict[str, Any]:
     commit = "UNCOMMITTED"
     dirty = True
@@ -101,14 +136,15 @@ def git_info() -> dict[str, Any]:
     return {"commit": commit, "dirty": dirty}
 
 
-def check_stale_binary(loomc_path: Path) -> bool:
+def check_mtime_stale(loomc_path: Path) -> bool:
     if not loomc_path.is_file():
         return True
     bin_mtime = loomc_path.stat().st_mtime
-    watch_paths = list((REPO_ROOT / "crates" / "loomc" / "src").glob("*.rs"))
-    cargo_toml = REPO_ROOT / "crates" / "loomc" / "Cargo.toml"
-    if cargo_toml.is_file():
-        watch_paths.append(cargo_toml)
+    crate_dir = REPO_ROOT / "crates" / "loomc"
+    watch_paths = list((crate_dir / "src").glob("*.rs"))
+    for extra in (crate_dir / "Cargo.toml", crate_dir / "build.rs"):
+        if extra.is_file():
+            watch_paths.append(extra)
     for src in watch_paths:
         if src.stat().st_mtime > bin_mtime:
             return True
@@ -164,8 +200,10 @@ def check_skill_structure() -> dict[str, Any]:
     required_fixtures = [
         "m0_ok_basic.lm",
         "m0_ok_borrow_and_move.lm",
+        "m0_ok_drop_order_and_reinit.lm",
         "m0_ok_nonzero_exit.lm",
         "m0_fail_use_after_move.lm",
+        "m0_fail_branch_partial_move.lm",
         "m0_fail_loop_move.lm",
         "m0_fail_exclusivity_inout_inout.lm",
         "m0_fail_exclusivity_in_inout.lm",
@@ -175,6 +213,9 @@ def check_skill_structure() -> dict[str, Any]:
         "m0_fail_type_mismatch.lm",
         "m0_fail_future_milestone_struct.lm",
         "m0_fuzz_deep_nesting.lm",
+        "m0_trap_signed_overflow.lm",
+        "m0_trap_div_by_zero.lm",
+        "m0_trap_int_min_neg.lm",
     ]
     for fx in required_fixtures:
         if not (FIXTURES_DIR / fx).is_file():
@@ -187,11 +228,16 @@ def run_subprocess(
     cmd: list[str],
     cwd: Path | None = None,
     timeout: int = DEFAULT_TIMEOUT_SEC,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     try:
         proc = subprocess.run(
             cmd,
             cwd=cwd or REPO_ROOT,
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -226,13 +272,16 @@ def run_doctor_probe(loomc_override: str | None) -> dict[str, Any]:
     loomc_path = resolve_loomc(loomc_override)
     ginfo = git_info()
     structure = check_skill_structure()
+    checkout_fp = compute_checkout_source_fingerprint()
 
     loomc_exists = loomc_path.is_file()
-    stale = check_stale_binary(loomc_path) if loomc_exists else True
+    mtime_stale = check_mtime_stale(loomc_path) if loomc_exists else True
     version_str = ""
     loomc_doc: dict[str, Any] = {
         "ok": False,
         "milestone": "m0",
+        "git_rev": "",
+        "source_fingerprint": "",
         "c_compiler": {"found": False, "kind": "none", "path": "", "c11_strict": False},
         "sanitizers": {"address": False, "undefined": False, "thread": False, "rtc": False},
     }
@@ -248,8 +297,13 @@ def run_doctor_probe(loomc_override: str | None) -> dict[str, Any]:
             except json.JSONDecodeError:
                 loomc_doc["parse_error"] = dr["stdout"].strip()
 
+    binary_fp = str(loomc_doc.get("source_fingerprint", ""))
+    fp_match = bool(binary_fp) and binary_fp == checkout_fp
+    stale = (not fp_match) or mtime_stale
+
     ok = (
         loomc_exists
+        and fp_match
         and not stale
         and bool(loomc_doc.get("ok"))
         and bool(loomc_doc.get("c_compiler", {}).get("c11_strict"))
@@ -262,6 +316,10 @@ def run_doctor_probe(loomc_override: str | None) -> dict[str, Any]:
         "git": ginfo,
         "loomc_path": str(loomc_path),
         "loomc_exists": loomc_exists,
+        "mtime_stale": mtime_stale,
+        "checkout_source_fingerprint": checkout_fp,
+        "binary_source_fingerprint": binary_fp,
+        "fingerprint_match": fp_match,
         "stale_binary": stale,
         "loomc_version": version_str,
         "active_milestone": str(loomc_doc.get("milestone", "m0")),
@@ -299,7 +357,7 @@ def write_case_evidence(
 
 
 def is_crash_exit_code(code: Any) -> bool:
-    if not isinstance(code, int):
+    if isinstance(code, bool) or not isinstance(code, int):
         return False
     return code == 101 or code < 0 or code >= 0xC0000000
 
@@ -323,6 +381,45 @@ def parse_diag_codes(stdout: str) -> tuple[list[str], list[dict[str, Any]], str 
     return codes, diags, None
 
 
+def verify_drop_trace(
+    stderr: str,
+    expected_allocs: int,
+    expected_drop_order: list[int] | None = None,
+) -> tuple[bool, str]:
+    alloc_ids: list[int] = []
+    drop_ids: list[int] = []
+    summary: tuple[int, int, int] | None = None
+
+    for raw in stderr.splitlines():
+        line = raw.strip()
+        m_alloc = ALLOC_LINE_RE.match(line)
+        if m_alloc:
+            alloc_ids.append(int(m_alloc.group(1)))
+            continue
+        m_drop = DROP_LINE_RE.match(line)
+        if m_drop:
+            drop_ids.append(int(m_drop.group(1)))
+            continue
+        m_sum = SUMMARY_LINE_RE.match(line)
+        if m_sum:
+            summary = (int(m_sum.group(1)), int(m_sum.group(2)), int(m_sum.group(3)))
+
+    if summary is None:
+        return False, "missing [loom-trace] summary line on stderr"
+    allocs, drops, live = summary
+    if live != 0 or allocs != drops:
+        return False, f"allocation/drop imbalance: allocs={allocs} drops={drops} live={live}"
+    if allocs != expected_allocs:
+        return False, f"expected {expected_allocs} allocations, observed {allocs}"
+    if len(drop_ids) != len(set(drop_ids)):
+        return False, f"duplicate drop ID detected in {drop_ids}"
+    if set(alloc_ids) != set(drop_ids):
+        return False, f"dropped IDs {drop_ids} do not match allocated IDs {alloc_ids}"
+    if expected_drop_order is not None and drop_ids != expected_drop_order:
+        return False, f"expected drop order {expected_drop_order}, observed {drop_ids}"
+    return True, f"drop trace verified: order={drop_ids}, allocs={allocs}, drops={drops}, live=0"
+
+
 def eval_positive_run(
     loomc: Path,
     run_dir: Path,
@@ -333,21 +430,30 @@ def eval_positive_run(
     expected_stdout: str,
     expected_exit: int = 0,
     extra_args: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+    expected_stderr_substr: str | None = None,
+    drop_expect: tuple[int, list[int] | None] | None = None,
 ) -> dict[str, Any]:
     cmd = [str(loomc), "run"] + (extra_args or []) + [str(fixture)]
-    res = run_subprocess(cmd)
+    res = run_subprocess(cmd, extra_env=extra_env)
     ev_dir, artifacts = write_case_evidence(run_dir, case_id, cmd, res)
 
     if has_compiler_panic(res):
-        status, reason = "FAIL", "compiler panicked during run"
+        status, reason = "FAIL", "compiler crashed or panicked during run"
     elif res["timed_out"]:
         status, reason = "FAIL", "process timed out"
     elif res["exit_code"] != expected_exit:
         status, reason = "FAIL", f"expected exit code {expected_exit}, got {res['exit_code']}"
     elif res["stdout"].strip() != expected_stdout.strip():
         status, reason = "FAIL", f"expected stdout {expected_stdout!r}, got {res['stdout'].strip()!r}"
+    elif expected_stderr_substr and expected_stderr_substr not in res["stderr"]:
+        status, reason = "FAIL", f"stderr missing expected {expected_stderr_substr!r}"
+    elif drop_expect is not None:
+        d_ok, d_reason = verify_drop_trace(res["stderr"], drop_expect[0], drop_expect[1])
+        status = "PASS" if d_ok else "FAIL"
+        reason = d_reason
     else:
-        status, reason = "PASS", "compiled and executed with matching stdout and exit code"
+        status, reason = "PASS", "compiled and executed with matching stdout, stderr, and exit code"
 
     return {
         "id": case_id,
@@ -381,7 +487,7 @@ def eval_negative_check(
     codes, diags, parse_err = parse_diag_codes(res["stdout"])
 
     if has_compiler_panic(res):
-        status, reason = "FAIL", "compiler panicked on negative input"
+        status, reason = "FAIL", "compiler crashed or panicked on negative input"
     elif res["exit_code"] != 1:
         status, reason = "FAIL", f"expected exit code 1, got {res['exit_code']}"
     elif parse_err:
@@ -455,6 +561,7 @@ def run_feature_cases(
     cases: list[dict[str, Any]] = []
     active_m = doctor_data.get("active_milestone", "m0")
     sanitizers = doctor_data.get("loomc_doctor", {}).get("sanitizers", {})
+    checkout_fp = doctor_data.get("checkout_source_fingerprint", "")
 
     def include(case_m: str) -> bool:
         if milestone_filter == "all":
@@ -467,7 +574,13 @@ def run_feature_cases(
             cmd = [str(loomc), "--version"]
             res = run_subprocess(cmd)
             ev, art = write_case_evidence(run_dir, "cli-version", cmd, res)
-            ok = res["exit_code"] == 0 and res["stdout"].strip().startswith("loomc 0.1.0-m0")
+            ver_out = res["stdout"].strip()
+            short_fp = checkout_fp[:16]
+            ok = (
+                res["exit_code"] == 0
+                and ver_out.startswith("loomc 0.1.0-m0 (rev ")
+                and f"fp {short_fp})" in ver_out
+            )
             cases.append({
                 "id": "cli-version",
                 "feature": feature,
@@ -479,7 +592,7 @@ def run_feature_cases(
                 "expected_exit_code": 0,
                 "expected_error_code": None,
                 "observed_error_codes": [],
-                "reason": "printed version" if ok else f"unexpected version output: {res['stdout']!r}",
+                "reason": f"printed version with matching fp {short_fp}" if ok else f"unexpected version output: {ver_out!r}",
                 "evidence_dir": ev,
                 "artifacts": art,
             })
@@ -495,8 +608,9 @@ def run_feature_cases(
                     d = json.loads(res["stdout"].strip())
                     san = d.get("sanitizers", {})
                     has_keys = all(isinstance(san.get(k), bool) for k in ("address", "undefined", "thread", "rtc"))
-                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys
-                    reason = "doctor JSON healthy with C11 strict probe" if ok else f"doctor fields unhealthy: {d}"
+                    fp_ok = d.get("source_fingerprint") == checkout_fp and bool(d.get("git_rev"))
+                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys and fp_ok
+                    reason = "doctor JSON healthy with C11 strict probe and matching fingerprint" if ok else f"doctor mismatch: {d}"
                 except json.JSONDecodeError as exc:
                     reason = f"doctor JSON parse error: {exc}"
             else:
@@ -584,7 +698,6 @@ def run_feature_cases(
 
     elif feature == "compile-and-run":
         if include("m0"):
-            # compile-check-valid
             fx_basic = FIXTURES_DIR / "m0_ok_basic.lm"
             cmd = [str(loomc), "check", "--format", "json", str(fx_basic)]
             res = run_subprocess(cmd)
@@ -607,7 +720,6 @@ def run_feature_cases(
                 "artifacts": art,
             })
 
-            # compile-emit-c-deterministic
             fx_box = FIXTURES_DIR / "m0_ok_borrow_and_move.lm"
             c1 = scratch_dir / "det1" / "out.c"
             c2 = scratch_dir / "det2" / "out.c"
@@ -652,7 +764,6 @@ def run_feature_cases(
                 "artifacts": art,
             })
 
-            # compile-build-and-exec
             out_bin = scratch_dir / f"basic_bin{exe_suffix()}"
             bcmd = [str(loomc), "build", str(fx_basic), "-o", str(out_bin)]
             bres = run_subprocess(bcmd)
@@ -687,7 +798,6 @@ def run_feature_cases(
                 "artifacts": art,
             })
 
-            # compile-run-direct
             cases.append(
                 eval_positive_run(
                     loomc,
@@ -700,8 +810,6 @@ def run_feature_cases(
                     expected_exit=0,
                 )
             )
-
-            # compile-run-exit-code
             cases.append(
                 eval_positive_run(
                     loomc,
@@ -723,14 +831,31 @@ def run_feature_cases(
                     run_dir,
                     "mvs-valid-lifecycle",
                     feature,
-                    "loomc run (MVS borrow/inout/move/reinit)",
+                    "LOOM_TRACE_DROPS=1 loomc run (MVS borrow/inout/move/reinit)",
                     FIXTURES_DIR / "m0_ok_borrow_and_move.lm",
                     expected_stdout="42",
                     expected_exit=0,
+                    extra_env={"LOOM_TRACE_DROPS": "1"},
+                    drop_expect=(2, [1, 2]),
+                )
+            )
+            cases.append(
+                eval_positive_run(
+                    loomc,
+                    run_dir,
+                    "mvs-drop-order-and-leak-balance",
+                    feature,
+                    "LOOM_TRACE_DROPS=1 loomc run (exact LIFO drop order & owned return)",
+                    FIXTURES_DIR / "m0_ok_drop_order_and_reinit.lm",
+                    expected_stdout="50\n130",
+                    expected_exit=0,
+                    extra_env={"LOOM_TRACE_DROPS": "1"},
+                    drop_expect=(6, [2, 1, 5, 6, 3, 4]),
                 )
             )
             neg_matrix = [
                 ("mvs-reject-use-after-move", "m0_fail_use_after_move.lm", "E0201"),
+                ("mvs-reject-branch-partial-move", "m0_fail_branch_partial_move.lm", "E0201"),
                 ("mvs-reject-loop-move", "m0_fail_loop_move.lm", "E0201"),
                 ("mvs-reject-exclusivity-inout-inout", "m0_fail_exclusivity_inout_inout.lm", "E0202"),
                 ("mvs-reject-exclusivity-in-inout", "m0_fail_exclusivity_in_inout.lm", "E0202"),
@@ -751,7 +876,6 @@ def run_feature_cases(
                     )
                 )
 
-            # mvs-no-binary-on-reject
             rej_bin = scratch_dir / f"rejected_mvs{exe_suffix()}"
             cmd = [
                 str(loomc),
@@ -854,10 +978,9 @@ def run_feature_cases(
 
     elif feature == "c11-sanitizers-and-ub":
         if include("m0"):
-            fx_box = FIXTURES_DIR / "m0_ok_borrow_and_move.lm"
-            # Strict C11 build
+            fx_drop = FIXTURES_DIR / "m0_ok_drop_order_and_reinit.lm"
             strict_bin = scratch_dir / f"strict_box{exe_suffix()}"
-            bcmd = [str(loomc), "build", str(fx_box), "-o", str(strict_bin)]
+            bcmd = [str(loomc), "build", str(fx_drop), "-o", str(strict_bin)]
             bres = run_subprocess(bcmd)
             if bres["exit_code"] == 0 and strict_bin.is_file():
                 eres = run_subprocess([str(strict_bin)], cwd=scratch_dir)
@@ -867,8 +990,8 @@ def run_feature_cases(
                     "stderr": bres["stderr"] + eres["stderr"],
                     "timed_out": eres["timed_out"],
                 }
-                ok = eres["exit_code"] == 0 and eres["stdout"].strip() == "42"
-                reason = "strict C11 build passed with zero warnings and output 42" if ok else "strict binary mismatch"
+                ok = eres["exit_code"] == 0 and eres["stdout"].strip() == "50\n130"
+                reason = "strict C11 build passed with zero warnings and output 50/130" if ok else "strict binary mismatch"
             else:
                 combined = bres
                 ok = False
@@ -890,25 +1013,73 @@ def run_feature_cases(
                 "artifacts": art,
             })
 
+            # Runtime UB-free checked arithmetic traps
+            cases.append(
+                eval_positive_run(
+                    loomc,
+                    run_dir,
+                    "c11-trap-signed-overflow",
+                    feature,
+                    "loomc run (runtime INT64_MAX + 1 trap)",
+                    FIXTURES_DIR / "m0_trap_signed_overflow.lm",
+                    expected_stdout="",
+                    expected_exit=102,
+                    expected_stderr_substr="loom: integer overflow",
+                )
+            )
+            cases.append(
+                eval_positive_run(
+                    loomc,
+                    run_dir,
+                    "c11-trap-div-by-zero",
+                    feature,
+                    "loomc run (runtime 10 / 0 trap)",
+                    FIXTURES_DIR / "m0_trap_div_by_zero.lm",
+                    expected_stdout="",
+                    expected_exit=102,
+                    expected_stderr_substr="loom: division by zero",
+                )
+            )
+            cases.append(
+                eval_positive_run(
+                    loomc,
+                    run_dir,
+                    "c11-trap-int-min-neg",
+                    feature,
+                    "loomc run (runtime -INT64_MIN trap)",
+                    FIXTURES_DIR / "m0_trap_int_min_neg.lm",
+                    expected_stdout="",
+                    expected_exit=102,
+                    expected_stderr_substr="loom: integer overflow",
+                )
+            )
+
             # Capability-aware sanitizer checks: address, undefined, rtc
             for san_mode in ("address", "undefined", "rtc"):
                 cid = f"c11-sanitize-{san_mode}"
                 if sanitizers.get(san_mode):
-                    cases.append(
-                        eval_positive_run(
-                            loomc,
-                            run_dir,
-                            cid,
-                            feature,
-                            f"loomc run --sanitize {san_mode}",
-                            fx_box,
-                            expected_stdout="42",
-                            expected_exit=0,
-                            extra_args=["--sanitize", san_mode],
-                        )
+                    case = eval_positive_run(
+                        loomc,
+                        run_dir,
+                        cid,
+                        feature,
+                        f"loomc run --sanitize {san_mode}",
+                        fx_drop,
+                        expected_stdout="50\n130",
+                        expected_exit=0,
+                        extra_args=["--sanitize", san_mode],
+                        extra_env={"LOOM_TRACE_DROPS": "1"},
+                        drop_expect=(6, [2, 1, 5, 6, 3, 4]),
                     )
+                    if san_mode == "undefined" and case["status"] == "PASS":
+                        # Also verify runtime overflow fixture traps cleanly under UBSan with zero UBSan UB error.
+                        ub_probe = run_subprocess([str(loomc), "run", "--sanitize", "undefined", str(FIXTURES_DIR / "m0_trap_signed_overflow.lm")])
+                        if ub_probe["exit_code"] != 102 or "runtime error:" in ub_probe["stderr"]:
+                            case["status"] = "FAIL"
+                            case["reason"] = f"UBSan overflow probe failed: exit={ub_probe['exit_code']} stderr={ub_probe['stderr']!r}"
+                    cases.append(case)
                 else:
-                    cmd = [str(loomc), "run", "--sanitize", san_mode, str(fx_box)]
+                    cmd = [str(loomc), "run", "--sanitize", san_mode, str(fx_drop)]
                     skip_res = {
                         "exit_code": None,
                         "stdout": "",
@@ -986,7 +1157,6 @@ def run_feature_cases(
                     "artifacts": art,
                 })
 
-            # Crash-freedom: deep nesting
             cases.append(
                 eval_negative_check(
                     loomc,
@@ -999,7 +1169,6 @@ def run_feature_cases(
                 )
             )
 
-            # Crash-freedom: invalid UTF-8 bytes
             bad_utf8 = scratch_dir / "invalid_utf8.lm"
             bad_utf8.parent.mkdir(parents=True, exist_ok=True)
             bad_utf8.write_bytes(b"\xff\xfe\xfd\x00fn main() {}")
@@ -1052,56 +1221,113 @@ def build_manifest(
     }
 
 
+def is_non_empty_str(val: Any) -> bool:
+    return isinstance(val, str) and len(val) > 0
+
+
+def is_plain_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def resolve_confined_path(base_dir: Path, rel_str: Any, label: str) -> tuple[Path | None, str | None]:
+    if not is_non_empty_str(rel_str):
+        return None, f"{label} must be a non-empty relative path string"
+    if rel_str.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", rel_str):
+        return None, f"{label} ({rel_str!r}) must be relative, not absolute"
+    rel_path = Path(rel_str)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return None, f"{label} ({rel_str!r}) escapes bundle via absolute path or '..'"
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / rel_path).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError:
+        return None, f"{label} ({rel_str!r}) resolves outside bundle root {base_resolved}"
+    return candidate, None
+
+
 def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
     errors: list[str] = []
-    manifest_path = run_dir / "manifest.json"
+    run_dir_resolved = run_dir.resolve()
+    manifest_path = run_dir_resolved / "manifest.json"
     if not manifest_path.is_file():
-        return False, [f"missing manifest.json in {run_dir}"]
+        return False, [f"missing manifest.json in {run_dir_resolved}"]
 
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         return False, [f"corrupt manifest.json: {exc}"]
 
-    required_top = [
-        "schema_version",
-        "run_id",
-        "timestamp_utc",
-        "git_commit",
-        "loomc_version",
-        "milestone",
-        "status",
-        "summary",
-        "cases",
-    ]
-    for k in required_top:
-        if k not in manifest:
-            errors.append(f"manifest missing required key '{k}'")
+    if not isinstance(manifest, dict):
+        return False, ["manifest root must be a JSON object"]
+
+    # Top-level schema checks matching references/evidence-schema.json
+    for k in ("run_id", "timestamp_utc", "git_commit", "loomc_version", "doctor_artifact"):
+        if not is_non_empty_str(manifest.get(k)):
+            errors.append(f"manifest.{k} must be a non-empty string")
 
     if manifest.get("schema_version") != "verify-loom/v1":
-        errors.append(f"unexpected schema_version: {manifest.get('schema_version')!r}")
+        errors.append(f"manifest.schema_version must equal 'verify-loom/v1', got {manifest.get('schema_version')!r}")
 
-    doc_rel = manifest.get("doctor_artifact", "doctor.json")
-    doc_path = run_dir / doc_rel
-    if not doc_path.is_file():
-        errors.append(f"missing doctor artifact: {doc_rel}")
+    if manifest.get("milestone") not in VALID_MILESTONES:
+        errors.append(f"manifest.milestone invalid: {manifest.get('milestone')!r}")
+
+    if manifest.get("status") not in ("PASS", "FAIL"):
+        errors.append(f"manifest.status must be 'PASS' or 'FAIL', got {manifest.get('status')!r}")
+
+    doc_path, doc_err = resolve_confined_path(run_dir_resolved, manifest.get("doctor_artifact"), "manifest.doctor_artifact")
+    if doc_err:
+        errors.append(doc_err)
+    elif doc_path is None or not doc_path.is_file():
+        errors.append(f"missing doctor artifact: {manifest.get('doctor_artifact')}")
     else:
         try:
-            json.loads(doc_path.read_text(encoding="utf-8"))
+            doc_obj = json.loads(doc_path.read_text(encoding="utf-8"))
+            if not isinstance(doc_obj, dict):
+                errors.append("doctor artifact must be a JSON object")
         except json.JSONDecodeError as exc:
             errors.append(f"corrupt doctor artifact: {exc}")
 
-    cases = manifest.get("cases", [])
-    if not isinstance(cases, list) or not cases:
-        errors.append("manifest cases must be a non-empty list")
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict):
+        errors.append("manifest.summary must be an object")
+        summary = {}
+    else:
+        for sk in ("passed", "failed", "skipped_env", "unmet_precondition"):
+            sv = summary.get(sk)
+            if not is_plain_int(sv) or sv < 0:
+                errors.append(f"manifest.summary.{sk} must be a non-negative integer")
+
+    cases = manifest.get("cases")
+    if not isinstance(cases, list) or len(cases) == 0:
+        errors.append("manifest.cases must be a non-empty array")
         cases = []
 
     counted = {"passed": 0, "failed": 0, "skipped_env": 0, "unmet_precondition": 0}
-    for c in cases:
-        cid = c.get("id", "<unknown>")
+    seen_ids: set[str] = set()
+    for idx, c in enumerate(cases):
+        if not isinstance(c, dict):
+            errors.append(f"cases[{idx}] must be an object")
+            continue
+        cid = c.get("id")
+        label = cid if is_non_empty_str(cid) else f"cases[{idx}]"
+        if not is_non_empty_str(cid):
+            errors.append(f"{label}.id must be a non-empty string")
+        elif cid in seen_ids:
+            errors.append(f"duplicate case id {cid!r}")
+        else:
+            seen_ids.add(cid)
+
+        for req_str in ("feature", "entry_point"):
+            if not is_non_empty_str(c.get(req_str)):
+                errors.append(f"case {label} missing required non-empty string '{req_str}'")
+
+        if c.get("milestone") not in VALID_CASE_MILESTONES:
+            errors.append(f"case {label} has invalid milestone {c.get('milestone')!r}")
+
         st = c.get("status")
         if st not in VALID_STATUSES:
-            errors.append(f"case {cid} has invalid status {st!r}")
+            errors.append(f"case {label} has invalid status {st!r}")
         else:
             key = {
                 "PASS": "passed",
@@ -1111,33 +1337,137 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
             }[st]
             counted[key] += 1
 
-        if is_crash_exit_code(c.get("exit_code")):
-            errors.append(f"case {cid} recorded compiler crash/panic exit code {c.get('exit_code')}")
+        cmd_val = c.get("command")
+        if not isinstance(cmd_val, list) or len(cmd_val) == 0 or not all(is_non_empty_str(x) for x in cmd_val):
+            errors.append(f"case {label}.command must be a non-empty array of strings")
 
-        artifacts = c.get("artifacts", {})
+        if "exit_code" not in c:
+            errors.append(f"case {label} missing required 'exit_code'")
+        else:
+            ec = c["exit_code"]
+            if ec is not None and not is_plain_int(ec):
+                errors.append(f"case {label}.exit_code must be integer or null")
+            elif is_crash_exit_code(ec):
+                errors.append(f"case {label} recorded compiler crash/panic exit code {ec}")
+
+        if "expected_exit_code" in c and c["expected_exit_code"] is not None and not is_plain_int(c["expected_exit_code"]):
+            errors.append(f"case {label}.expected_exit_code must be integer or null")
+        if "expected_error_code" in c and c["expected_error_code"] is not None and not isinstance(c["expected_error_code"], str):
+            errors.append(f"case {label}.expected_error_code must be string or null")
+        if "observed_error_codes" in c:
+            oec = c["observed_error_codes"]
+            if not isinstance(oec, list) or not all(isinstance(x, str) for x in oec):
+                errors.append(f"case {label}.observed_error_codes must be an array of strings")
+        if "reason" in c and not isinstance(c["reason"], str):
+            errors.append(f"case {label}.reason must be a string")
+
+        ev_dir_path, ev_err = resolve_confined_path(run_dir_resolved, c.get("evidence_dir"), f"case {label}.evidence_dir")
+        if ev_err:
+            errors.append(ev_err)
+        elif ev_dir_path is None or not ev_dir_path.is_dir():
+            errors.append(f"case {label} evidence_dir does not exist: {c.get('evidence_dir')!r}")
+
+        artifacts = c.get("artifacts")
+        if not isinstance(artifacts, dict):
+            errors.append(f"case {label}.artifacts must be an object")
+            continue
         for req_f in ("cmd.txt", "stdout.txt", "stderr.txt", "exit_code.txt"):
             if req_f not in artifacts:
-                errors.append(f"case {cid} missing artifact key {req_f}")
+                errors.append(f"case {label} missing required artifact key '{req_f}'")
         for aname, rel in artifacts.items():
-            ap = run_dir / rel
+            ap, aerr = resolve_confined_path(run_dir_resolved, rel, f"case {label}.artifacts[{aname!r}]")
+            if aerr:
+                errors.append(aerr)
+                continue
+            assert ap is not None
+            if ev_dir_path is not None and ev_dir_path.is_dir():
+                try:
+                    ap.relative_to(ev_dir_path)
+                except ValueError:
+                    errors.append(f"case {label}.artifacts[{aname!r}] ({rel!r}) lies outside evidence_dir {c.get('evidence_dir')!r}")
             if not ap.is_file():
-                errors.append(f"case {cid} missing artifact file {rel}")
-            elif aname == "stderr.txt":
+                errors.append(f"case {label} missing artifact file {rel}")
+                continue
+            if aname == "stderr.txt":
                 err_text = ap.read_text(encoding="utf-8", errors="replace").lower()
                 if "panicked at" in err_text:
-                    errors.append(f"case {cid} stderr contains Rust panic output")
-            elif aname == "exit_code.txt":
+                    errors.append(f"case {label} stderr contains Rust panic output")
+            elif aname == "exit_code.txt" and "exit_code" in c:
                 raw_ec = ap.read_text(encoding="utf-8").strip()
                 expected_str = str(c.get("exit_code"))
                 if raw_ec != expected_str:
-                    errors.append(f"case {cid} exit_code.txt ({raw_ec}) != manifest exit_code ({expected_str})")
+                    errors.append(f"case {label} exit_code.txt ({raw_ec}) != manifest exit_code ({expected_str})")
 
-    summary = manifest.get("summary", {})
     for k, v in counted.items():
         if summary.get(k) != v:
             errors.append(f"summary.{k} ({summary.get(k)}) != counted cases ({v})")
 
+    expected_status = (
+        "PASS"
+        if counted["failed"] == 0 and counted["unmet_precondition"] == 0 and counted["passed"] > 0
+        else "FAIL"
+    )
+    if manifest.get("status") != expected_status:
+        errors.append(f"manifest.status ({manifest.get('status')!r}) inconsistent with case counts (expected {expected_status!r})")
+
     return len(errors) == 0, errors
+
+
+def compile_raw_c_for_self_check(doctor_data: dict[str, Any], c_path: Path, out_bin: Path, scratch: Path) -> bool:
+    cc = doctor_data.get("loomc_doctor", {}).get("c_compiler", {})
+    kind = cc.get("kind")
+    cc_path = cc.get("path", "")
+    if kind == "msvc-cl" and cc_path:
+        bat = scratch / "sabotage_build.cmd"
+        obj = scratch / "sabotage.obj"
+        bat.write_text(
+            f'@echo off\r\ncall "{cc_path}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\n'
+            f'cl /nologo /std:c11 /W4 /WX /O2 "/Fe:{out_bin}" "/Fo:{obj}" "{c_path}"\r\n',
+            encoding="utf-8",
+        )
+        res = run_subprocess(["cmd", "/C", str(bat)])
+        return res["exit_code"] == 0 and out_bin.is_file()
+    if cc_path:
+        parts = cc_path.split() + ["-std=c11", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(out_bin)]
+        res = run_subprocess(parts)
+        return res["exit_code"] == 0 and out_bin.is_file()
+    return False
+
+
+def make_stale_fingerprint_shim(scratch: Path, doctor_data: dict[str, Any]) -> Path:
+    fake_doc = dict(doctor_data["loomc_doctor"])
+    fake_doc["source_fingerprint"] = "0" * 48 + "deadbeefcafebabe"
+    doc_json = json.dumps(fake_doc)
+
+    if os.name == "nt":
+        py_helper = scratch / "fake_loomc_impl.py"
+        py_helper.write_text(
+            "import sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('loomc 0.1.0-m0 (rev fake, fp 0000000000000000)')\n"
+            "elif 'doctor' in sys.argv:\n"
+            f"    print({doc_json!r})\n",
+            encoding="utf-8",
+        )
+        shim = scratch / "fake_loomc.cmd"
+        shim.write_text(f'@echo off\r\n"{sys.executable}" "{py_helper}" %*\r\n', encoding="utf-8")
+    else:
+        shim = scratch / "fake_loomc"
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('loomc 0.1.0-m0 (rev fake, fp 0000000000000000)')\n"
+            "elif 'doctor' in sys.argv:\n"
+            f"    print({doc_json!r})\n",
+            encoding="utf-8",
+        )
+        shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
+
+    # Set mtime strictly in the future so an mtime-only check would falsely pass.
+    future = dt.datetime.now(dt.timezone.utc).timestamp() + 3600.0
+    os.utime(shim, (future, future))
+    return shim
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1147,8 +1477,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         print(f"verify-loom doctor: {'OK' if data['ok'] else 'FAILED'}")
         print(f"  git: {data['git']['commit']} (dirty={data['git']['dirty']})")
-        print(f"  loomc: {data['loomc_path']} (exists={data['loomc_exists']}, stale={data['stale_binary']})")
+        print(
+            f"  loomc: {data['loomc_path']} (exists={data['loomc_exists']}, "
+            f"stale={data['stale_binary']}, fingerprint_match={data['fingerprint_match']})"
+        )
         print(f"  version: {data['loomc_version'] or 'n/a'} (milestone={data['active_milestone']})")
+        print(f"  checkout_fp: {data['checkout_source_fingerprint'][:16]}  binary_fp: {data['binary_source_fingerprint'][:16] or 'none'}")
         cc = data["loomc_doctor"].get("c_compiler", {})
         san = data["loomc_doctor"].get("sanitizers", {})
         print(f"  c_compiler: {cc.get('kind')} ({cc.get('path')}) c11_strict={cc.get('c11_strict')}")
@@ -1228,6 +1562,39 @@ def cmd_run_suite(args: argparse.Namespace) -> int:
     return 0 if manifest["status"] == "PASS" else 1
 
 
+def record_meta_case(
+    run_dir: Path,
+    case_id: str,
+    entry_point: str,
+    cmd: list[str],
+    caught: bool,
+    detail: str,
+    stdout_payload: str,
+    observed_codes: list[str] | None = None,
+) -> dict[str, Any]:
+    ev, art = write_case_evidence(
+        run_dir,
+        case_id,
+        cmd,
+        {"exit_code": 0 if caught else 1, "stdout": stdout_payload, "stderr": ""},
+    )
+    return {
+        "id": case_id,
+        "feature": "c11-sanitizers-and-ub",
+        "entry_point": entry_point,
+        "milestone": "m0",
+        "status": "PASS" if caught else "FAIL",
+        "command": cmd,
+        "exit_code": 0 if caught else 1,
+        "expected_exit_code": 0,
+        "expected_error_code": None,
+        "observed_error_codes": observed_codes or [],
+        "reason": detail,
+        "evidence_dir": ev,
+        "artifacts": art,
+    }
+
+
 def cmd_self_check_negative(args: argparse.Namespace) -> int:
     run_id, run_dir, scratch_dir, loomc, doctor_data = prepare_run(args.run_id, args.loomc)
     if not doctor_data["ok"]:
@@ -1238,7 +1605,7 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     probe_dir.mkdir(parents=True, exist_ok=True)
     meta_cases: list[dict[str, Any]] = []
 
-    # Probe 1: wrong stdout oracle must FAIL
+    # 1. Wrong stdout oracle must FAIL
     p1 = eval_positive_run(
         loomc,
         probe_dir,
@@ -1249,30 +1616,19 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         expected_stdout="999999",
         expected_exit=0,
     )
-    caught1 = p1["status"] == "FAIL"
-    ev1, art1 = write_case_evidence(
-        run_dir,
-        "meta-catch-wrong-stdout",
-        p1["command"],
-        {"exit_code": 0 if caught1 else 1, "stdout": json.dumps(p1, indent=2), "stderr": ""},
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-wrong-stdout",
+            "self-check-negative (stdout oracle)",
+            p1["command"],
+            p1["status"] == "FAIL",
+            f"verifier caught injected stdout mismatch ({p1['reason']})" if p1["status"] == "FAIL" else "verifier missed stdout mismatch",
+            json.dumps(p1, indent=2),
+        )
     )
-    meta_cases.append({
-        "id": "meta-catch-wrong-stdout",
-        "feature": "c11-sanitizers-and-ub",
-        "entry_point": "self-check-negative (stdout oracle)",
-        "milestone": "m0",
-        "status": "PASS" if caught1 else "FAIL",
-        "command": p1["command"],
-        "exit_code": 0 if caught1 else 1,
-        "expected_exit_code": 0,
-        "expected_error_code": None,
-        "observed_error_codes": [],
-        "reason": f"verifier caught injected stdout mismatch ({p1['reason']})" if caught1 else "verifier missed stdout mismatch",
-        "evidence_dir": ev1,
-        "artifacts": art1,
-    })
 
-    # Probe 2: expecting E0201 on a valid file must FAIL
+    # 2. Expecting E0201 on valid file must FAIL
     p2 = eval_negative_check(
         loomc,
         probe_dir,
@@ -1282,30 +1638,19 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         FIXTURES_DIR / "m0_ok_basic.lm",
         "E0201",
     )
-    caught2 = p2["status"] == "FAIL"
-    ev2, art2 = write_case_evidence(
-        run_dir,
-        "meta-catch-missing-diagnostic",
-        p2["command"],
-        {"exit_code": 0 if caught2 else 1, "stdout": json.dumps(p2, indent=2), "stderr": ""},
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-missing-diagnostic",
+            "self-check-negative (missing error)",
+            p2["command"],
+            p2["status"] == "FAIL",
+            f"verifier caught valid file passing where E0201 expected ({p2['reason']})" if p2["status"] == "FAIL" else "verifier missed missing error",
+            json.dumps(p2, indent=2),
+        )
     )
-    meta_cases.append({
-        "id": "meta-catch-missing-diagnostic",
-        "feature": "c11-sanitizers-and-ub",
-        "entry_point": "self-check-negative (missing error)",
-        "milestone": "m0",
-        "status": "PASS" if caught2 else "FAIL",
-        "command": p2["command"],
-        "exit_code": 0 if caught2 else 1,
-        "expected_exit_code": 0,
-        "expected_error_code": None,
-        "observed_error_codes": [],
-        "reason": f"verifier caught valid file passing where E0201 expected ({p2['reason']})" if caught2 else "verifier missed missing error",
-        "evidence_dir": ev2,
-        "artifacts": art2,
-    })
 
-    # Probe 3: expecting E0201 on an E0101 file must FAIL (cannot pass on wrong error code)
+    # 3. Expecting E0201 on E0101 file must FAIL
     p3 = eval_negative_check(
         loomc,
         probe_dir,
@@ -1315,30 +1660,20 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         FIXTURES_DIR / "m0_fail_type_mismatch.lm",
         "E0201",
     )
-    caught3 = p3["status"] == "FAIL"
-    ev3, art3 = write_case_evidence(
-        run_dir,
-        "meta-catch-wrong-error-code",
-        p3["command"],
-        {"exit_code": 0 if caught3 else 1, "stdout": json.dumps(p3, indent=2), "stderr": ""},
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-wrong-error-code",
+            "self-check-negative (error code mismatch)",
+            p3["command"],
+            p3["status"] == "FAIL",
+            f"verifier rejected E0101 when E0201 expected ({p3['reason']})" if p3["status"] == "FAIL" else "verifier accepted wrong error code",
+            json.dumps(p3, indent=2),
+            p3["observed_error_codes"],
+        )
     )
-    meta_cases.append({
-        "id": "meta-catch-wrong-error-code",
-        "feature": "c11-sanitizers-and-ub",
-        "entry_point": "self-check-negative (error code mismatch)",
-        "milestone": "m0",
-        "status": "PASS" if caught3 else "FAIL",
-        "command": p3["command"],
-        "exit_code": 0 if caught3 else 1,
-        "expected_exit_code": 0,
-        "expected_error_code": None,
-        "observed_error_codes": p3["observed_error_codes"],
-        "reason": f"verifier rejected E0101 when E0201 expected ({p3['reason']})" if caught3 else "verifier accepted wrong error code",
-        "evidence_dir": ev3,
-        "artifacts": art3,
-    })
 
-    # Probe 4: corrupt evidence bundle missing stdout.txt must be caught by check-evidence
+    # 4. Missing artifact files must fail check-evidence
     corrupt_dir = scratch_dir / "corrupt_bundle"
     corrupt_dir.mkdir(parents=True, exist_ok=True)
     (corrupt_dir / "doctor.json").write_text("{}\n", encoding="utf-8")
@@ -1377,29 +1712,175 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         ),
         encoding="utf-8",
     )
-    ok_corrupt, corrupt_errs = validate_evidence_dir(corrupt_dir)
-    caught4 = not ok_corrupt and len(corrupt_errs) > 0
-    ev4, art4 = write_case_evidence(
-        run_dir,
-        "meta-catch-corrupt-evidence",
-        ["validate_evidence_dir", str(corrupt_dir)],
-        {"exit_code": 0 if caught4 else 1, "stdout": "\n".join(corrupt_errs) + "\n", "stderr": ""},
+    ok_c, errs_c = validate_evidence_dir(corrupt_dir)
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-corrupt-evidence",
+            "self-check-negative (missing artifact files)",
+            ["validate_evidence_dir", str(corrupt_dir)],
+            not ok_c and len(errs_c) > 0,
+            f"evidence checker caught {len(errs_c)} missing file errors" if not ok_c else "evidence checker missed corrupt bundle",
+            "\n".join(errs_c) + "\n",
+        )
     )
-    meta_cases.append({
-        "id": "meta-catch-corrupt-evidence",
-        "feature": "c11-sanitizers-and-ub",
-        "entry_point": "self-check-negative (evidence integrity)",
-        "milestone": "m0",
-        "status": "PASS" if caught4 else "FAIL",
-        "command": ["validate_evidence_dir", str(corrupt_dir)],
-        "exit_code": 0 if caught4 else 1,
-        "expected_exit_code": 0,
-        "expected_error_code": None,
-        "observed_error_codes": [],
-        "reason": f"evidence checker caught {len(corrupt_errs)} missing files" if caught4 else "evidence checker missed corrupt bundle",
-        "evidence_dir": ev4,
-        "artifacts": art4,
-    })
+
+    # 5. Schema-incomplete case object (missing feature/entry_point/milestone/command/evidence_dir) must FAIL
+    incomplete_dir = scratch_dir / "schema_incomplete_bundle"
+    (incomplete_dir / "cases" / "only").mkdir(parents=True, exist_ok=True)
+    (incomplete_dir / "doctor.json").write_text("{}\n", encoding="utf-8")
+    for fname, body in [("cmd.txt", "x\n"), ("stdout.txt", "\n"), ("stderr.txt", "\n"), ("exit_code.txt", "0\n")]:
+        (incomplete_dir / "cases" / "only" / fname).write_text(body, encoding="utf-8")
+    (incomplete_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "verify-loom/v1",
+                "run_id": "incomplete",
+                "timestamp_utc": utc_now(),
+                "git_commit": "test",
+                "loomc_version": "0.1.0-m0",
+                "milestone": "m0",
+                "status": "PASS",
+                "doctor_artifact": "doctor.json",
+                "summary": {"passed": 1, "failed": 0, "skipped_env": 0, "unmet_precondition": 0},
+                "cases": [
+                    {
+                        "id": "only",
+                        "status": "PASS",
+                        "exit_code": 0,
+                        "artifacts": {
+                            "cmd.txt": "cases/only/cmd.txt",
+                            "stdout.txt": "cases/only/stdout.txt",
+                            "stderr.txt": "cases/only/stderr.txt",
+                            "exit_code.txt": "cases/only/exit_code.txt",
+                        },
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    ok_inc, errs_inc = validate_evidence_dir(incomplete_dir)
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-schema-incomplete-bundle",
+            "self-check-negative (R1-1 schema completeness)",
+            ["validate_evidence_dir", str(incomplete_dir)],
+            not ok_inc and len(errs_inc) >= 5,
+            f"evidence checker rejected schema-incomplete case with {len(errs_inc)} errors" if not ok_inc else "evidence checker accepted incomplete schema",
+            "\n".join(errs_inc) + "\n",
+        )
+    )
+
+    # 6. Artifact path escaping outside bundle (both absolute path and '..') must FAIL
+    outside_file = scratch_dir / "outside_secret.txt"
+    outside_file.write_text("0\n", encoding="utf-8")
+    escape_dir = scratch_dir / "path_escape_bundle"
+    (escape_dir / "cases" / "esc").mkdir(parents=True, exist_ok=True)
+    (escape_dir / "doctor.json").write_text("{}\n", encoding="utf-8")
+    (escape_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "verify-loom/v1",
+                "run_id": "escape",
+                "timestamp_utc": utc_now(),
+                "git_commit": "test",
+                "loomc_version": "0.1.0-m0",
+                "milestone": "m0",
+                "status": "PASS",
+                "doctor_artifact": "doctor.json",
+                "summary": {"passed": 1, "failed": 0, "skipped_env": 0, "unmet_precondition": 0},
+                "cases": [
+                    {
+                        "id": "esc",
+                        "feature": "cli-and-doctor",
+                        "entry_point": "esc",
+                        "milestone": "m0",
+                        "status": "PASS",
+                        "command": ["esc"],
+                        "exit_code": 0,
+                        "evidence_dir": "cases/esc",
+                        "artifacts": {
+                            "cmd.txt": str(outside_file.resolve()),
+                            "stdout.txt": "../outside_secret.txt",
+                            "stderr.txt": "../outside_secret.txt",
+                            "exit_code.txt": str(outside_file.resolve()),
+                        },
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    ok_esc, errs_esc = validate_evidence_dir(escape_dir)
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-artifact-path-escape",
+            "self-check-negative (R1-1 path confinement)",
+            ["validate_evidence_dir", str(escape_dir)],
+            not ok_esc and len(errs_esc) >= 4,
+            f"evidence checker blocked external/escaping artifact paths ({len(errs_esc)} errors)" if not ok_esc else "evidence checker allowed path escape",
+            "\n".join(errs_esc) + "\n",
+        )
+    )
+
+    # 7. Stripping one drop call from emitted C must FAIL the behavioral drop oracle (R1-3)
+    sabotage_dir = scratch_dir / "drop_sabotage"
+    sabotage_dir.mkdir(parents=True, exist_ok=True)
+    sab_c = sabotage_dir / "sabotaged.c"
+    emit_res = run_subprocess([str(loomc), "emit-c", str(FIXTURES_DIR / "m0_ok_drop_order_and_reinit.lm"), "-o", str(sab_c)])
+    sab_caught = False
+    sab_detail = "failed to run drop sabotage probe"
+    sab_stdout = ""
+    if emit_res["exit_code"] == 0 and sab_c.is_file():
+        c_src = sab_c.read_text(encoding="utf-8")
+        needle = "loom_box_int_drop(&loom_v_c);"
+        if needle in c_src:
+            sab_c.write_text(c_src.replace(needle, "/* sabotaged missing drop */", 1), encoding="utf-8")
+            sab_bin = sabotage_dir / f"sabotaged{exe_suffix()}"
+            if compile_raw_c_for_self_check(doctor_data, sab_c, sab_bin, sabotage_dir):
+                run_res = run_subprocess([str(sab_bin)], cwd=sabotage_dir, extra_env={"LOOM_TRACE_DROPS": "1"})
+                drop_ok, drop_msg = verify_drop_trace(run_res["stderr"], 6, [2, 1, 5, 6, 3, 4])
+                sab_caught = (run_res["exit_code"] == 0) and (not drop_ok)
+                sab_detail = f"drop oracle caught sabotaged missing drop ({drop_msg})" if sab_caught else f"drop oracle missed missing drop: {drop_msg}"
+                sab_stdout = f"stdout:\n{run_res['stdout']}\nstderr:\n{run_res['stderr']}\noracle: {drop_msg}\n"
+            else:
+                sab_detail = "failed to compile sabotaged C file"
+        else:
+            sab_detail = f"expected needle {needle!r} not found in emitted C"
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-missing-drop-sabotage",
+            "self-check-negative (R1-3 drop oracle sensitivity)",
+            ["sabotage-emitted-c", str(sab_c)],
+            sab_caught,
+            sab_detail,
+            sab_stdout,
+        )
+    )
+
+    # 8. Newer-mtime binary with mismatched source_fingerprint must FAIL doctor (R1-4)
+    stale_shim = make_stale_fingerprint_shim(scratch_dir, doctor_data)
+    stale_doc = run_doctor_probe(str(stale_shim))
+    caught_stale = (not stale_doc["ok"]) and (not stale_doc["fingerprint_match"]) and stale_doc["stale_binary"] and (not stale_doc["mtime_stale"])
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-stale-fingerprint-newer-mtime",
+            "self-check-negative (R1-4 content-based freshness)",
+            ["run_doctor_probe", str(stale_shim)],
+            caught_stale,
+            "doctor rejected newer-mtime binary with mismatched source_fingerprint"
+            if caught_stale
+            else f"doctor failed to reject mismatched fingerprint: ok={stale_doc['ok']} mtime_stale={stale_doc['mtime_stale']} fp_match={stale_doc['fingerprint_match']}",
+            json.dumps(stale_doc, indent=2),
+        )
+    )
 
     manifest = build_manifest(run_id, doctor_data, "m0", meta_cases)
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -1442,7 +1923,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="loom_verify.py", description="Loom end-to-end verification runner")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Read-only check of toolchain, loomc freshness, and skill integrity")
+    p_doc = sub.add_parser("doctor", help="Read-only check of toolchain, source-fingerprint freshness, and skill integrity")
     p_doc.add_argument("--json", action="store_true", help="Emit JSON output")
     p_doc.add_argument("--loomc", default=None, help="Explicit path to loomc binary")
     p_doc.set_defaults(func=cmd_doctor)
@@ -1467,12 +1948,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite.add_argument("--loomc", default=None)
     p_suite.set_defaults(func=cmd_run_suite)
 
-    p_neg = sub.add_parser("self-check-negative", help="Prove the verifier catches injected failures")
+    p_neg = sub.add_parser("self-check-negative", help="Prove the verifier catches 8 injected failures")
     p_neg.add_argument("--run-id", default=None)
     p_neg.add_argument("--loomc", default=None)
     p_neg.set_defaults(func=cmd_self_check_negative)
 
-    p_chk = sub.add_parser("check-evidence", help="Validate an evidence directory against schema and files")
+    p_chk = sub.add_parser("check-evidence", help="Validate an evidence directory against schema, confinement, and files")
     p_chk.add_argument("run_dir", help="Path to artifacts/verify-loom/<run-id>")
     p_chk.set_defaults(func=cmd_check_evidence)
 

@@ -1,0 +1,23 @@
+fn make_box(v: int) -> BoxInt {
+    let created = box_new(v)
+    return created
+}
+
+fn consume(b: sink BoxInt) -> int {
+    return box_get(b)
+}
+
+fn main() -> int {
+    var a = box_new(10)
+    let b = box_new(20)
+    let c = box_new(30)
+    let consumed = consume(move b)
+    a = box_new(40)
+    if consumed == 20 {
+        let inner = box_new(50)
+        print_int(box_get(inner))
+    }
+    let ret = make_box(60)
+    print_int(box_get(a) + box_get(c) + box_get(ret))
+    return 0
+}
