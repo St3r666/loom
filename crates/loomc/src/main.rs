@@ -14,6 +14,8 @@ use ast::{diagnostics_to_json, json_escape, Diagnostic};
 use toolchain::{compile_c11, discover_c_compiler, make_scratch_dir, probe_capabilities, SanitizeMode};
 
 const VERSION: &str = "0.1.0-m0";
+const GIT_REV: &str = env!("LOOM_GIT_REV");
+const SRC_FINGERPRINT: &str = env!("LOOM_SRC_FINGERPRINT");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -30,7 +32,8 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "--version" | "-V" | "version" => {
-            println!("loomc {}", VERSION);
+            let short_fp = &SRC_FINGERPRINT[..SRC_FINGERPRINT.len().min(16)];
+            println!("loomc {} (rev {}, fp {})", VERSION, GIT_REV, short_fp);
             ExitCode::SUCCESS
         }
         "--help" | "-h" | "help" => {
@@ -115,8 +118,10 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     if json {
         println!(
-            "{{\"version\":\"{}\",\"milestone\":\"m0\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
+            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m0\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
             json_escape(VERSION),
+            json_escape(GIT_REV),
+            json_escape(SRC_FINGERPRINT),
             json_escape(&exe),
             healthy,
             cc.is_some(),
@@ -129,7 +134,8 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
             probes.rtc
         );
     } else {
-        println!("loomc: {} ({})", VERSION, exe);
+        let short_fp = &SRC_FINGERPRINT[..SRC_FINGERPRINT.len().min(16)];
+        println!("loomc: {} (rev {}, fp {}, exe={})", VERSION, GIT_REV, short_fp, exe);
         println!(
             "c_compiler: {} ({}) c11_strict={}",
             cc_kind,

@@ -30,7 +30,9 @@ Every value has a single owner. Values are either `Copy` (`int`, `bool`, fixed-w
 3. **Immutability by default.** `let` bindings cannot be reassigned or passed as `inout`. `var` bindings allow reassignment and `inout` borrows.
 4. **Deterministic cleanup.** Owned values run `drop` in reverse declaration order at scope exit, on `return`, on `?` early return, and before reassignment. Moved bindings are not dropped by the caller.
 5. **No null pointers.** Absence is represented by `Option[T]`.
-6. **Bounds safety.** Slice and vector indexing checks bounds at runtime and traps with a non-zero exit code on out-of-bounds access.
+6. **Bounds safety.** Slice and vector indexing checks bounds at runtime and traps with exit code `102` on out-of-bounds access.
+7. **Checked integer arithmetic (zero C11 UB).** Signed 64-bit `+`, `-`, `*`, `/`, `%`, and unary `-` perform overflow and divide-by-zero checks in strictly conforming C11 before executing the operation. Overflow (`INT64_MAX + 1`, `INT64_MIN / -1`, `-INT64_MIN`) prints `loom: integer overflow` to stderr and exits `102`. Division or remainder by zero prints `loom: division by zero` to stderr and exits `102`.
+8. **Observable drop tracing.** Setting `LOOM_TRACE_DROPS=1` in the runtime environment causes owned heap allocations (`BoxInt` in M0) to emit `[loom-trace] alloc #<id> val=<v>`, `[loom-trace] drop #<id> val=<v>`, and an `atexit` `[loom-trace] summary allocs=<A> drops=<D> live=<L>` line to stderr without altering stdout.
 
 ## 3. CLI contract (`loomc`)
 
@@ -38,16 +40,16 @@ All commands operate on UTF-8 `.lm` source files.
 
 | Command | Purpose | Exit codes |
 | :--- | :--- | :--- |
-| `loomc --version` | Print compiler version and build revision. | `0` |
-| `loomc doctor [--json]` | Read-only environment check for `loomc`, C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
+| `loomc --version` | Print compiler version, embedded git revision, and source fingerprint (`loomc <ver> (rev <rev>, fp <16-hex>)`). | `0` |
+| `loomc doctor [--json]` | Read-only environment check for `loomc` (including `git_rev` and 64-hex `source_fingerprint`), C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
 | `loomc check [--format text\|json] <file.lm>` | Lex, parse, typecheck, and run MVS ownership and exclusivity analysis. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc emit-c [--format text\|json] <file.lm> [-o <out.c>]` | Check and emit deterministic C11 source to `-o` or stdout. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc build [--format text\|json] [--cc <path>] [--sanitize <mode>] <file.lm> -o <out_bin>` | Check, emit C11, compile with strict C11 flags into `<out_bin>`, and clean temp files. | `0` built, `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
-| `loomc run [--format text\|json] [--cc <path>] [--sanitize <mode>] <file.lm> [-- <args...>]` | Build in a disposable temp directory, run the binary forwarding stdout and stderr, clean temp files, and return the program's exit code. | Program exit code on run, `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
+| `loomc run [--format text\|json] [--cc <path>] [--sanitize <mode>] <file.lm> [-- <args...>]` | Build in a disposable temp directory, run the binary forwarding stdout and stderr, clean temp files, and return the program's exit code. | Program exit code on run (`102` on Loom runtime trap), `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
 
 `--sanitize <mode>` accepts `none`, `address`, `undefined`, `thread`, or `rtc`. If the host C compiler does not support the requested sanitizer mode, `loomc build` and `loomc run` exit `2` with an explicit diagnostic and never silently downgrade to `none`.
 
-Exit code `101` indicates an unhandled Rust panic and is always a compiler bug.
+Exit code `101` indicates an unhandled Rust compiler panic and is always a compiler bug. Exit code `102` indicates a defined Loom runtime safety trap (integer overflow, division by zero, null box access, out-of-bounds access, or out-of-memory).
 
 ## 4. Diagnostic format
 
