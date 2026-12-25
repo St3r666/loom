@@ -1,0 +1,303 @@
+// kv_cli.lm - a small persistent key-value store.
+//
+// Each key lives in its own file named "<prefix>.<key>.val". A non-empty file
+// is a live value. An empty file is a tombstone, so deleting a key does not
+// need unlink. The zero-argument demo writes under "target/", which git
+// ignores.
+//
+// Usage:
+//   loomc run examples/kv_cli.lm
+//   loomc run examples/kv_cli.lm -- <store-prefix>
+//   loomc run examples/kv_cli.lm -- <store-prefix> set <key> <value>
+//   loomc run examples/kv_cli.lm -- <store-prefix> get <key>
+//   loomc run examples/kv_cli.lm -- <store-prefix> del <key>
+//   loomc run examples/kv_cli.lm -- <store-prefix> has <key>
+//   loomc run examples/kv_cli.lm -- <store-prefix> seed
+
+enum Command {
+    Set,
+    Get,
+    Del,
+    Has,
+    Seed,
+    Help,
+    Unknown,
+}
+
+struct Record {
+    key: String,
+    value: String,
+}
+
+impl Record {
+    fn label(self) -> String {
+        return self.key + " = " + self.value
+    }
+}
+
+fn parse_command(word: String) -> Command {
+    if word == "set" {
+        return Command.Set
+    }
+    if word == "get" {
+        return Command.Get
+    }
+    if word == "del" {
+        return Command.Del
+    }
+    if word == "has" {
+        return Command.Has
+    }
+    if word == "seed" {
+        return Command.Seed
+    }
+    if word == "help" {
+        return Command.Help
+    }
+    return Command.Unknown
+}
+
+fn key_path(prefix: String, key: String) -> String {
+    return prefix + "." + key + ".val"
+}
+
+fn save(prefix: String, key: String, value: String) -> Result[bool, String] {
+    if key.is_empty() {
+        return Err("empty key")
+    }
+    if value.is_empty() {
+        return Err("empty value")
+    }
+    let path = key_path(prefix, key)
+    file_write(path, value)?
+    return Ok(true)
+}
+
+fn load(prefix: String, key: String) -> Result[String, String] {
+    if key.is_empty() {
+        return Err("empty key")
+    }
+    let path = key_path(prefix, key)
+    let content = file_read(path)?
+    return Ok(content)
+}
+
+fn erase(prefix: String, key: String) -> Result[bool, String] {
+    if key.is_empty() {
+        return Err("empty key")
+    }
+    let path = key_path(prefix, key)
+    file_write(path, "")?
+    return Ok(true)
+}
+
+fn exists(prefix: String, key: String) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    let path = key_path(prefix, key)
+    match file_read(path) {
+        Ok(text) => { return !text.is_empty() },
+        Err(_) => { return false },
+    }
+}
+
+fn print_usage() {
+    println("usage:")
+    println("  loomc run examples/kv_cli.lm")
+    println("  loomc run examples/kv_cli.lm -- <store-prefix>")
+    println("  loomc run examples/kv_cli.lm -- <store-prefix> set <key> <value>")
+    println("  loomc run examples/kv_cli.lm -- <store-prefix> get <key>")
+    println("  loomc run examples/kv_cli.lm -- <store-prefix> del <key>")
+    println("  loomc run examples/kv_cli.lm -- <store-prefix> has <key>")
+    println("  loomc run examples/kv_cli.lm -- <store-prefix> seed")
+}
+
+fn seed_store(prefix: String) -> Result[bool, String] {
+    var store: Map[String, String] = Map[String, String].new()
+    var r1 = Record { key: "host", value: "localhost" }
+    var r2 = Record { key: "port", value: "8080" }
+    var r3 = Record { key: "mode", value: "readonly" }
+    save(prefix, r1.key, r1.value)?
+    save(prefix, r2.key, r2.value)?
+    save(prefix, r3.key, r3.value)?
+    store.set(move r1.key, move r1.value)
+    store.set(move r2.key, move r2.value)
+    store.set(move r3.key, move r3.value)
+    let row = Record { key: "host", value: "localhost" }
+    println(row.label())
+    assert(store.len() == 3)
+    assert(store.contains("mode"))
+    let line = "seeded " + int_to_string(store.len()) + " entries"
+    println(line)
+    return Ok(true)
+}
+
+fn run_demo(prefix: String) -> Result[bool, String] {
+    defer { println("[kv] demo finished") }
+    var cache: Map[String, String] = Map[String, String].new()
+    assert(cache.is_empty())
+    assert(cache.len() == 0)
+
+    let k1 = "alpha"
+    let v1 = "one"
+    save(prefix, k1, v1)?
+    cache.set(move k1, move v1)
+    let k2 = "beta"
+    let v2 = "two"
+    save(prefix, k2, v2)?
+    cache.set(move k2, move v2)
+
+    let stored_line = "stored " + int_to_string(cache.len()) + " entries"
+    println(stored_line)
+    assert(cache.len() == 2)
+    assert(!cache.is_empty())
+
+    let probe = "alpha"
+    assert(cache.contains(probe))
+    match cache.get(probe) {
+        Some(hit) => {
+            assert(hit == "one")
+            println("cached: " + hit)
+        },
+        None => { return Err("alpha missing from map") },
+    }
+
+    let loaded = load(prefix, probe)?
+    assert(loaded == "one")
+    println("file roundtrip ok")
+
+    match cache.remove(probe) {
+        Some(old) => { println("removed: " + old) },
+        None => { return Err("alpha remove missed") },
+    }
+    assert(!cache.contains(probe))
+    assert(cache.len() == 1)
+
+    erase(prefix, probe)?
+    if exists(prefix, probe) {
+        return Err("tombstone still readable")
+    }
+    println("disk delete ok")
+
+    match cache.get(probe) {
+        Some(_) => { return Err("removed key still cached") },
+        None => { println("alpha is gone") },
+    }
+    match cache.remove(probe) {
+        Some(_) => { return Err("alpha removed twice") },
+        None => { println("second remove: None") },
+    }
+
+    let beta_key = "beta"
+    assert(cache.contains(beta_key))
+    match cache.get(beta_key) {
+        Some(hit) => {
+            assert(hit == "two")
+            println("beta = " + hit)
+        },
+        None => { return Err("beta missing from map") },
+    }
+    let persisted = load(prefix, beta_key)?
+    assert(persisted == "two")
+    println("persisted beta = " + persisted)
+    match cache.remove(beta_key) {
+        Some(last) => { assert(last == "two") },
+        None => { return Err("beta remove missed") },
+    }
+    assert(cache.is_empty())
+    assert(cache.len() == 0)
+    return Ok(true)
+}
+
+fn run_demo_exit(prefix: String) -> int {
+    defer { println("[kv] done") }
+    match run_demo(prefix) {
+        Ok(_) => { return 0 },
+        Err(message) => {
+            println("error: " + message)
+            return 1
+        },
+    }
+}
+
+fn run_cli(prefix: String, command: String) -> Result[bool, String] {
+    match parse_command(command) {
+        Command.Set => {
+            if args_len() < 4 {
+                return Err("usage: <prefix> set <key> <value>")
+            }
+            let key = args_get(2)
+            let value = args_get(3)
+            save(prefix, key, value)?
+            println("ok")
+            return Ok(true)
+        },
+        Command.Get => {
+            if args_len() < 3 {
+                return Err("usage: <prefix> get <key>")
+            }
+            let key = args_get(2)
+            match load(prefix, key) {
+                Ok(value) => {
+                    if value.is_empty() {
+                        println("(missing)")
+                    } else {
+                        println(value)
+                    }
+                },
+                Err(_) => { println("(missing)") },
+            }
+            return Ok(true)
+        },
+        Command.Del => {
+            if args_len() < 3 {
+                return Err("usage: <prefix> del <key>")
+            }
+            let key = args_get(2)
+            erase(prefix, key)?
+            println("deleted")
+            return Ok(true)
+        },
+        Command.Has => {
+            if args_len() < 3 {
+                return Err("usage: <prefix> has <key>")
+            }
+            let key = args_get(2)
+            if exists(prefix, key) {
+                println("true")
+            } else {
+                println("false")
+            }
+            return Ok(true)
+        },
+        Command.Seed => {
+            seed_store(prefix)?
+            return Ok(true)
+        },
+        Command.Help => {
+            print_usage()
+            return Ok(true)
+        },
+        Command.Unknown => { return Err("unknown command, try help") },
+    }
+}
+
+fn main() -> int {
+    if args_len() == 0 {
+        return run_demo_exit("target/kv_demo_store")
+    }
+    let prefix = args_get(0)
+    if args_len() == 1 {
+        return run_demo_exit(prefix)
+    }
+    let command = args_get(1)
+    match run_cli(prefix, command) {
+        Ok(_) => { return 0 },
+        Err(message) => {
+            println("error: " + message)
+            print_usage()
+            return 2
+        },
+    }
+}

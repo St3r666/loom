@@ -1,0 +1,21 @@
+// ffi_demo.lm - call a strict C11 helper through extern "C".
+//
+// Build and run from the repository root:
+//   loomc run --link-c examples/ffi_helper.c examples/ffi_demo.lm
+//   loomc build --link-c examples/ffi_helper.c examples/ffi_demo.lm -o ffi_demo
+
+extern "C" {
+    fn loom_c_weighted_sum(a: int, b: int) -> int
+}
+
+fn main() -> int {
+    let first = loom_c_weighted_sum(4, 7)
+    assert(first == 47)
+    print_int(first)
+
+    let second = loom_c_weighted_sum(-2, 3)
+    assert(second == 9)
+    print_int(second)
+
+    return 0
+}

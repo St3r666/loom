@@ -1,0 +1,118 @@
+// Loom concurrent producer-filter-aggregator pipeline.
+//
+// Data flow:
+//   producers --BoxInt--> raw --filters (interface dispatch)--> scaled --\
+//                                                                        }--> aggregator
+//   label producer --String--> tags -----------------------------------/
+//
+// The aggregator sums transformed values (the sum is order-independent) and
+// collects labels from one FIFO producer, so stdout is deterministic.
+
+interface Transform {
+    fn apply(self, x: int) -> int
+}
+
+struct Doubler {
+    factor: int,
+}
+
+impl Doubler {
+    fn apply(self, x: int) -> int {
+        return x * self.factor
+    }
+}
+
+struct Shift {
+    delta: int,
+}
+
+impl Shift {
+    fn apply(self, x: int) -> int {
+        return x + self.delta
+    }
+}
+
+// Static interface bound: monomorphized to a direct call.
+fn apply_bound[T: Transform](t: T, x: int) -> int {
+    return t.apply(x)
+}
+
+// Dynamic interface value: stack-allocated fat pointer with vtable dispatch.
+fn apply_dynamic(t: Transform, x: int) -> int {
+    return t.apply(x)
+}
+
+fn produce(out: chan[BoxInt], base: int, count: int) {
+    var i = 0
+    while i < count {
+        out.send(box_new(i * 10 + base))
+        i = i + 1
+    }
+}
+
+fn filter(raw: chan[BoxInt], scaled: chan[BoxInt]) {
+    let doubler = Doubler { factor: 2 }
+    let shift = Shift { delta: 3 }
+    while true {
+        match raw.recv() {
+            Some(item) => {
+                let v = box_get(item)
+                let value = apply_bound(shift, apply_dynamic(doubler, v))
+                scaled.send(box_new(value))
+            },
+            None => { break },
+        }
+    }
+}
+
+fn emit_labels(tags: chan[String]) {
+    let a = "pipeline: alpha"
+    let b = "pipeline: beta"
+    let c = "pipeline: gamma"
+    tags.send(move a)
+    tags.send(move b)
+    tags.send(move c)
+}
+
+fn aggregate(scaled: chan[BoxInt], tags: chan[String]) {
+    var total = 0
+    var scaled_done = false
+    var tags_done = false
+    var names = Vec[String].new()
+    while !(scaled_done && tags_done) {
+        select {
+            x = scaled.recv() => {
+                match x {
+                    Some(item) => { total = total + box_get(item) },
+                    None => { scaled_done = true },
+                }
+            },
+            y = tags.recv() => {
+                match y {
+                    Some(tag) => { names.push(move tag) },
+                    None => { tags_done = true },
+                }
+            }
+        }
+    }
+    for name in names {
+        println(name)
+    }
+    print_int(total)
+}
+
+fn main() -> int {
+    let raw = chan[BoxInt](8)
+    let scaled = chan[BoxInt](8)
+    let tags = chan[String](4)
+    scope |s| {
+        s.spawn(|| { produce(raw, 0, 4) })
+        s.spawn(|| { produce(raw, 1, 4) })
+        s.spawn(|| { filter(raw, scaled) })
+        s.spawn(|| { filter(raw, scaled) })
+        s.spawn(|| { emit_labels(tags) })
+        s.spawn(|| { aggregate(scaled, tags) })
+    }
+    println("pipeline: done")
+    return 0
+}
