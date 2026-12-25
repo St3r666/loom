@@ -170,6 +170,7 @@ pub struct StructDecl {
 
 #[derive(Debug, Clone)]
 pub struct MethodDecl {
+    pub signature: bool,
     pub struct_name: String,
     pub func: Func,
     pub span: Span,
@@ -177,6 +178,8 @@ pub struct MethodDecl {
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub interfaces: std::collections::BTreeSet<String>,
+    pub obligations: Vec<(Type, String, Span)>,
     // Explicit type applications shared by type and expression syntax.
     pub applications: std::collections::BTreeMap<String, (String, Vec<Type>)>,
     pub functions: Vec<Func>,
@@ -186,6 +189,7 @@ pub struct Program {
 
 #[derive(Debug, Clone)]
 pub struct Func {
+    pub bounds: Vec<(String, String)>,
     pub generics: Vec<String>,
     pub name: String,
     pub params: Vec<Param>,

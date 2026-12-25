@@ -54,6 +54,7 @@ struct VecOps {
 
 #[derive(Default)]
 struct Usage {
+    tables: BTreeSet<(String, String)>,
     box_ops: BoxOps,
     str_ops: StrOps,
     vec_ops: BTreeMap<Type, VecOps>,
@@ -242,6 +243,75 @@ fn push_ref(refs: &mut Vec<String>, name: &str) {
     }
 }
 
+// Erase only the receiver. Adapters keep C function pointer types compatible.
+fn emit_interfaces(program: &Program, usage: &Usage, out: &mut String) {
+    for n in &program.interfaces {
+        let methods: Vec<_> = program
+            .methods
+            .iter()
+            .filter(|m| m.struct_name == *n)
+            .map(|m| &m.func)
+            .collect();
+        let params = |f: &Func| {
+            let mut tail = f.clone();
+            tail.params.remove(0);
+            let mut args = "void *data".to_string();
+            if !tail.params.is_empty() {
+                let header = fn_header(&tail, "");
+                args.push_str(", ");
+                args.push_str(header.split_once('(').unwrap().1.trim_end_matches(')'));
+            }
+            args
+        };
+        out.push_str(&format!("struct loom_vt_{n} {{\n"));
+        if methods.is_empty() {
+            out.push_str("    unsigned char empty;\n");
+        }
+        for f in &methods {
+            out.push_str(&format!(
+                "    {} (*m_{})({});\n",
+                c_type(&f.ret),
+                f.name,
+                params(f)
+            ));
+        }
+        out.push_str("};\n");
+        for (interface, t) in &usage.tables {
+            if interface != n {
+                continue;
+            }
+            let table = format!("loom_table_{}_{n}_{t}", n.len());
+            let mut entries = vec![];
+            for (index, f) in methods.iter().enumerate() {
+                let adapter = format!("{table}_slot_{index}");
+                let mut args = vec![format!("(loom_s_{t} *)data")];
+                args.extend(
+                    f.params
+                        .iter()
+                        .skip(1)
+                        .map(|p| format!("loom_p_{}", p.name)),
+                );
+                let ret = if f.ret == Type::Unit { "" } else { "return " };
+                out.push_str(&format!(
+                    "static {} {adapter}({}) {{ {ret}loom_m_{t}_{}({}); }}\n",
+                    c_type(&f.ret),
+                    params(f),
+                    f.name,
+                    args.join(", ")
+                ));
+                entries.push(adapter);
+            }
+            if entries.is_empty() {
+                entries.push("0".into());
+            }
+            out.push_str(&format!(
+                "static const struct loom_vt_{n} {table} = {{ {} }};\n",
+                entries.join(", ")
+            ));
+        }
+    }
+}
+
 pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     let arith = collect_arith_usage(program);
     let mut usage = Usage::default();
@@ -261,6 +331,9 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
         user_fns.push(UserFn { header, body });
     }
     for md in &program.methods {
+        if md.signature {
+            continue;
+        }
         let c_name = format!("loom_m_{}_{}", md.struct_name, md.func.name);
         let header = fn_header(&md.func, &c_name);
         let body = {
@@ -597,7 +670,14 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     for name in &info.struct_order {
         if let Some(def) = info.structs.get(name) {
             out.push_str(&format!("struct loom_s_{} {{\n", name));
-            if def.variants.is_empty() {
+            if def.interface {
+                out.push_str(&format!(
+                    "    void *data;\n    const struct loom_vt_{name} *vtable;\n"
+                ));
+            } else if def.variants.is_empty() {
+                if def.fields.is_empty() {
+                    out.push_str("    unsigned char empty;\n");
+                }
                 for (fname, fty) in &def.fields {
                     out.push_str(&format!("    {} f_{};\n", c_type(fty), fname));
                 }
@@ -835,6 +915,7 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     if !user_fns.is_empty() {
         out.push('\n');
     }
+    emit_interfaces(program, &usage, &mut out);
     for uf in &user_fns {
         out.push_str(&uf.body);
         out.push('\n');
@@ -1631,6 +1712,21 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn lower_call_arg(&mut self, arg: &'a CallArg, mode: ParamMode, ty: &Type) -> String {
+        if let Type::Struct(n) = ty {
+            if self.info.structs[n].interface {
+                let (place, actual) = self.lower_expr(&arg.expr, Want::Share);
+                if actual == *ty {
+                    return format!("&({place})");
+                }
+                let tmp = self.next_tmp();
+                self.usage.tables.insert((n.clone(), actual.to_string()));
+                self.push_line(&format!(
+                    "loom_s_{n} {tmp} = {{ (void *)&({place}), &loom_table_{}_{n}_{actual} }};",
+                    n.len()
+                ));
+                return format!("&{tmp}");
+            }
+        }
         match mode {
             ParamMode::In => {
                 let (code, _) = self.lower_expr(&arg.expr, Want::Share);
@@ -1968,12 +2064,14 @@ impl<'a, 'b> Emitter<'a, 'b> {
                         for (arg, (pmode, pty)) in args.iter().zip(sig.params.iter().skip(1)) {
                             c_args.push(self.lower_call_arg(arg, *pmode, pty));
                         }
-                        let raw = format!(
-                            "loom_m_{}_{}({})",
-                            s,
-                            method,
-                            c_args.join(", ")
-                        );
+                        if self.info.structs[&s].interface {
+                            let recv = c_args[0].clone();
+                            c_args[0] = format!("({recv})->data");
+                            let raw =
+                                format!("({recv})->vtable->m_{method}({})", c_args.join(", "));
+                            return self.finish_owned(&sig.ret, raw, want);
+                        }
+                        let raw = format!("loom_m_{}_{}({})", s, method, c_args.join(", "));
                         self.finish_owned(&sig.ret, raw, want)
                     }
                     _ => ("0".to_string(), Type::Int),

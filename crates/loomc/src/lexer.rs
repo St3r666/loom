@@ -22,6 +22,7 @@ pub enum TokenKind {
     Break,
     Continue,
     Struct,
+    Interface,
     Impl,
     SelfKw,
     True,
@@ -190,9 +191,8 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 "Vec" => TokenKind::TyVec,
                 "enum" => TokenKind::Enum,
                 "match" => TokenKind::Match,
-                "interface" | "scope" | "spawn" | "chan" | "select" | "extern" => {
-                    TokenKind::FutureKw(word)
-                }
+                "interface" => TokenKind::Interface,
+                "scope" | "spawn" | "chan" | "select" | "extern" => TokenKind::FutureKw(word),
                 _ => TokenKind::Ident(word),
             };
             tokens.push(Token { kind, span });

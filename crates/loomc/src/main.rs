@@ -624,6 +624,45 @@ mod tests {
     }
 
     #[test]
+    fn interface_dispatch_and_bounds() {
+        let c = check_str(
+            r#"interface Counter { fn get(self) -> int; fn add(inout self, delta: int) }
+struct Count { n: int }
+impl Count {
+ fn get(self) -> int { return self.n }
+ fn add(inout self, d: int) { self.n = self.n + d }
+}
+fn read[T: Counter](x: T) -> int { return x.get() }
+fn dynread(x: Counter) -> int { return x.get() }
+fn bump(x: inout Counter) { x.add(2) print_int(dynread(x)) }
+fn main() { var c = Count { n: 40 } print_int(read(c)) bump(inout c) print_int(c.get()) }
+"#,
+        )
+        .unwrap();
+        assert!(c.contains("->vtable->m_get"));
+        assert!(c.contains("loom_m_Count_get"));
+        assert!(!c.contains("malloc("));
+    }
+
+    #[test]
+    fn interface_errors() {
+        let prefix =
+            "interface I { fn f(inout self) } struct S { n: int } impl S { fn f(self) {} } ";
+        for (src, code) in [
+            ("fn use_i(x: I) {} fn main(){use_i(S{n:1})}", "E0303"),
+            ("fn g[T:I](x:T) {} fn main(){g(S{n:1})}", "E0303"),
+            ("struct Bad { x:I } fn main(){}", "E0203"),
+            ("fn leak(x:I)->I{return x} fn main(){}", "E0203"),
+            ("fn leak(x:I){let y=x} fn main(){}", "E0203"),
+        ] {
+            assert_eq!(
+                check_str(&format!("{prefix}{src}")).unwrap_err()[0].code,
+                code
+            );
+        }
+    }
+
+    #[test]
     fn valid_borrow_inout_and_move() {
         let src = r#"
 fn read_b(b: BoxInt) -> int {

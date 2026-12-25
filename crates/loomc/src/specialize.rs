@@ -51,6 +51,8 @@ pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
     src.structs
         .push(prelude("Result", &["T", "E"], "Ok", "Err"));
     let out = Program {
+        interfaces: src.interfaces.clone(),
+        obligations: vec![],
         functions: vec![],
         structs: vec![],
         methods: vec![],
@@ -137,6 +139,14 @@ impl Lower<'_> {
             }
         }
         for m in &self.src.methods {
+            if self
+                .src
+                .interfaces
+                .contains(&self.application(&m.struct_name).0)
+                != m.signature
+            {
+                return Err(self.err(m.span, "interface cannot have an impl"));
+            }
             let (owner, args) = self.application(&m.struct_name);
             if !names.contains(&owner) {
                 return Err(Diagnostic::new(
@@ -156,6 +166,16 @@ impl Lower<'_> {
         }
         names.clear();
         for f in self.src.functions.clone() {
+            for (_, bound) in &f.bounds {
+                if !self.src.interfaces.contains(bound) {
+                    return Err(Diagnostic::new(
+                        "E0303",
+                        format!("unknown interface {bound}"),
+                        self.file,
+                        f.span,
+                    ));
+                }
+            }
             if !names.insert(f.name.clone()) {
                 return Err(Diagnostic::new(
                     "E0103",
@@ -182,6 +202,7 @@ impl Lower<'_> {
             self.stmts(&mut cx, &mut f.body)?;
             if let Some(struct_name) = owner {
                 self.out.methods.push(MethodDecl {
+                    signature: self.src.interfaces.contains(&struct_name),
                     struct_name,
                     span: f.span,
                     func: f,
@@ -263,6 +284,7 @@ impl Lower<'_> {
         d.name = name.clone();
         for f in &mut d.fields {
             f.ty = self.resolve(&f.ty, &env, f.span)?;
+            self.value_type(&f.ty, f.span)?;
         }
         if !d.variants.is_empty() {
             d.fields.push(FieldDecl {
@@ -273,6 +295,7 @@ impl Lower<'_> {
             for (i, v) in d.variants.iter_mut().enumerate() {
                 for (j, t) in v.payload.iter_mut().enumerate() {
                     *t = self.resolve(t, &env, v.span)?;
+                    self.value_type(t, v.span)?;
                     d.fields.push(FieldDecl {
                         name: payload(i + 1, j),
                         ty: t.clone(),
@@ -296,8 +319,21 @@ impl Lower<'_> {
         self.depth -= 1;
         Ok(named(&name))
     }
+    fn value_type(&self, t: &Type, span: Span) -> Checked<()> {
+        match t {
+            Type::Struct(n) if self.src.interfaces.contains(n) => Err(Diagnostic::new(
+                "E0203",
+                "interface borrow cannot escape",
+                self.file,
+                span,
+            )),
+            Type::Vec(e) => self.value_type(e, span),
+            _ => Ok(()),
+        }
+    }
     fn check_args(&self, args: &[Type], span: Span) -> Checked<()> {
         for a in args {
+            self.value_type(a, span)?;
             match a {
                 Type::Vec(t) if !matches!(**t, Type::Vec(_)) => {
                     self.check_args(std::slice::from_ref(t), span)?
@@ -328,6 +364,11 @@ impl Lower<'_> {
             })
             .collect::<Checked<Vec<_>>>()?;
         self.check_args(&args, f.span)?;
+        for (param, bound) in &f.bounds {
+            self.out
+                .obligations
+                .push((env[param].clone(), bound.clone(), f.span));
+        }
         if owner.is_none() {
             f.name = mangle(&f.name, &args)
         }
@@ -353,7 +394,13 @@ impl Lower<'_> {
                 self.resolve(&p.ty, &env, p.span)?
             };
         }
+        for p in &f.params {
+            if p.mode == ParamMode::Sink || matches!(p.ty, Type::Vec(_)) {
+                self.value_type(&p.ty, p.span)?;
+            }
+        }
         f.ret = self.resolve(&f.ret, &env, f.span)?;
+        self.value_type(&f.ret, f.span)?;
         let ret = f.ret.clone();
         self.signatures.insert(key, f.clone());
         self.queue.push_back((owner, f, env));
@@ -456,6 +503,10 @@ impl Lower<'_> {
                     } else {
                         Type::Unit
                     };
+                    self.value_type(&actual, *span)?;
+                    if let Some(t) = ty {
+                        self.value_type(t, *span)?;
+                    }
                     cx.locals.insert(name.clone(), ty.clone().unwrap_or(actual));
                 }
                 Stmt::Assign { target, value, .. } => {
@@ -600,6 +651,7 @@ impl Lower<'_> {
             Expr::Ident(n, _) => cx.locals.get(n).cloned().unwrap_or(Type::Unit),
             Expr::VecNew { elem, span } => {
                 *elem = self.resolve(elem, &cx.subst, *span)?;
+                self.value_type(elem, *span)?;
                 Type::Vec(Box::new(elem.clone()))
             }
             Expr::Unary { expr, .. } => self.expr(cx, expr, None)?,
@@ -713,6 +765,7 @@ impl Lower<'_> {
                 let Some(d) = self.decl(&n).cloned() else {
                     return Err(Diagnostic::new("E0102", "unknown struct", self.file, *span));
                 };
+                self.value_type(&named(&n), *span)?;
                 if !d.variants.is_empty() {
                     return Err(self.err(*span, "construct enum with a variant"));
                 }

@@ -13,6 +13,7 @@ pub struct FnSig {
 
 #[derive(Debug, Clone)]
 pub struct StructDef {
+    pub interface: bool,
     pub variants: Vec<crate::ast::Variant>,
     pub fields: Vec<(String, Type)>,
     pub span: Span,
@@ -191,6 +192,36 @@ fn validate_type(
     }
 }
 
+type Methods = BTreeMap<String, BTreeMap<String, FnSig>>;
+
+fn satisfies(
+    methods: &Methods,
+    structs: &BTreeMap<String, StructDef>,
+    actual: &Type,
+    interface: &str,
+) -> bool {
+    let Type::Struct(n) = actual else {
+        return false;
+    };
+    if !structs
+        .get(n)
+        .is_some_and(|d| !d.interface && d.variants.is_empty())
+    {
+        return false;
+    }
+    methods
+        .get(interface)
+        .into_iter()
+        .flatten()
+        .all(|(name, required)| {
+            methods.get(n).and_then(|m| m.get(name)).is_some_and(|f| {
+                f.ret == required.ret
+                    && f.params[0].0 == required.params[0].0
+                    && f.params[1..] == required.params[1..]
+            })
+        })
+}
+
 pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut sigs: BTreeMap<String, FnSig> = BTreeMap::new();
@@ -261,6 +292,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         structs.insert(
             decl.name.clone(),
             StructDef {
+                interface: program.interfaces.contains(&decl.name),
                 variants: decl.variants.clone(),
                 fields,
                 span: decl.span,
@@ -396,6 +428,16 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         }
     }
 
+    for (ty, interface, span) in &program.obligations {
+        if !satisfies(&methods, &structs, ty, interface) {
+            diags.push(Diagnostic::new(
+                "E0303",
+                format!("{ty} does not satisfy {interface}"),
+                file,
+                *span,
+            ));
+        }
+    }
     // Entry point check.
     match sigs.get("main") {
         None => {
@@ -437,13 +479,10 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         diags.extend(checker.diags);
     }
     for md in &program.methods {
-        let mut checker = FnChecker::new(
-            file,
-            &sigs,
-            &methods,
-            &structs,
-            md.func.ret.clone(),
-        );
+        if md.signature {
+            continue;
+        }
+        let mut checker = FnChecker::new(file, &sigs, &methods, &structs, md.func.ret.clone());
         checker.check_func(&md.func);
         diags.extend(checker.diags);
     }
@@ -1569,6 +1608,25 @@ impl<'a> FnChecker<'a> {
         });
     }
 
+    fn check_argument_type(&mut self, expected: &Type, actual: &Type, span: Span) {
+        if expected == actual {
+            return;
+        }
+        if let Type::Struct(n) = expected {
+            if self.structs.get(n).is_some_and(|d| d.interface) {
+                if !satisfies(self.methods, self.structs, actual, n) {
+                    self.err("E0303", format!("{actual} does not satisfy {n}"), span);
+                }
+                return;
+            }
+        }
+        self.err(
+            "E0101",
+            format!("argument type mismatch: expected '{expected}', got '{actual}'"),
+            span,
+        );
+    }
+
     fn check_call_args(
         &mut self,
         label: &str,
@@ -1601,16 +1659,7 @@ impl<'a> FnChecker<'a> {
                         );
                     }
                     if let Some(actual) = self.check_expr(&arg.expr, Ctx::Share) {
-                        if actual.ty != *pty {
-                            self.err(
-                                "E0101",
-                                format!(
-                                    "argument type mismatch: expected '{}', got '{}'",
-                                    pty, actual.ty
-                                ),
-                                arg.span,
-                            );
-                        }
+                        self.check_argument_type(pty, &actual.ty, arg.span);
                     }
                 }
                 ParamMode::InOut => {
@@ -1623,16 +1672,7 @@ impl<'a> FnChecker<'a> {
                     }
                     if let Some(p) = expr_path(&arg.expr) {
                         if let Some(actual) = self.check_path_inout(&p.root, &p.fields, p.span) {
-                            if actual != *pty {
-                                self.err(
-                                    "E0101",
-                                    format!(
-                                        "argument type mismatch: expected '{}', got '{}'",
-                                        pty, actual
-                                    ),
-                                    arg.span,
-                                );
-                            }
+                            self.check_argument_type(pty, &actual, arg.span);
                         }
                     } else {
                         self.err(

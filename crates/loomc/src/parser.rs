@@ -91,6 +91,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_program(&mut self) -> Program {
+        let mut interfaces = std::collections::BTreeSet::new();
         let mut functions = Vec::new();
         let mut structs = Vec::new();
         let mut methods = Vec::new();
@@ -101,7 +102,7 @@ impl<'a> Parser<'a> {
             }
             match &self.peek().kind {
                 TokenKind::Fn => {
-                    if let Some(func) = self.parse_func_decl(None) {
+                    if let Some(func) = self.parse_func_decl(None, false) {
                         functions.push(func);
                     } else {
                         self.sync_top_level();
@@ -122,7 +123,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenKind::Impl => {
-                    self.parse_impl_decl(&mut methods);
+                    self.parse_impl_decl(&mut methods, None);
+                }
+                TokenKind::Interface => {
+                    self.parse_impl_decl(&mut methods, Some((&mut interfaces, &mut structs)));
                 }
                 TokenKind::FutureKw(kw) => {
                     let kw = kw.clone();
@@ -148,6 +152,8 @@ impl<'a> Parser<'a> {
             }
         }
         Program {
+            interfaces,
+            obligations: vec![],
             applications: std::mem::take(&mut self.applications),
             functions,
             structs,
@@ -212,8 +218,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_impl_decl(&mut self, methods: &mut Vec<MethodDecl>) {
-        self.expect(TokenKind::Impl, "'impl'");
+    fn parse_impl_decl(
+        &mut self,
+        methods: &mut Vec<MethodDecl>,
+        declaration: Option<(
+            &mut std::collections::BTreeSet<String>,
+            &mut Vec<StructDecl>,
+        )>,
+    ) {
+        let signature = declaration.is_some();
+        let span = self.advance().span;
         let Some(generics) = self.generics() else {
             return;
         };
@@ -229,6 +243,19 @@ impl<'a> Parser<'a> {
                 return;
             }
         };
+        if let Some((names, structs)) = declaration {
+            if !generics.is_empty() {
+                self.err("E0101", "interfaces cannot be generic", span);
+            }
+            names.insert(struct_name.clone());
+            structs.push(StructDecl {
+                name: struct_name.clone(),
+                fields: vec![],
+                variants: vec![],
+                generics: vec![],
+                span,
+            });
+        }
         let Some(struct_name) = self.application(struct_name) else {
             return;
         };
@@ -243,12 +270,13 @@ impl<'a> Parser<'a> {
             }
             if matches!(self.peek().kind, TokenKind::Fn) {
                 let mspan = self.peek().span;
-                if let Some(mut func) = self.parse_func_decl(Some(&struct_name)) {
+                if let Some(mut func) = self.parse_func_decl(Some(&struct_name), signature) {
                     if !func.generics.is_empty() {
                         self.err("E0101", "put method type parameters on impl", mspan);
                     }
                     func.generics = generics.clone();
                     methods.push(MethodDecl {
+                        signature,
                         struct_name: struct_name.clone(),
                         func,
                         span: mspan,
@@ -289,11 +317,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_func_decl(&mut self, method_owner: Option<&str>) -> Option<Func> {
+    fn parse_func_decl(&mut self, method_owner: Option<&str>, signature: bool) -> Option<Func> {
         let span = self.peek().span;
         self.expect(TokenKind::Fn, "'fn'");
         let name = self.parse_ident("expected function name")?;
-        let generics = self.generics()?;
+        let mut bounds = vec![];
+        let generics = self.generic_params(Some(&mut bounds))?;
         if !self.expect(TokenKind::LParen, "'('") {
             return None;
         }
@@ -388,11 +417,16 @@ impl<'a> Parser<'a> {
         let saved_defer = self.defer_depth;
         self.loop_depth = 0;
         self.defer_depth = 0;
-        let body_res = self.parse_block();
+        let body_res = if signature {
+            Some(vec![])
+        } else {
+            self.parse_block()
+        };
         self.loop_depth = saved_loop;
         self.defer_depth = saved_defer;
         let body = body_res?;
         Some(Func {
+            bounds,
             generics,
             name,
             params,
@@ -1013,6 +1047,12 @@ impl<'a> Parser<'a> {
     }
 
     fn generics(&mut self) -> Option<Vec<String>> {
+        self.generic_params(None)
+    }
+    fn generic_params(
+        &mut self,
+        mut bounds: Option<&mut Vec<(String, String)>>,
+    ) -> Option<Vec<String>> {
         let mut names = vec![];
         if self.peek().kind == TokenKind::LBracket {
             self.advance();
@@ -1020,6 +1060,15 @@ impl<'a> Parser<'a> {
                 let name = self.parse_ident("expected type parameter")?;
                 if names.contains(&name) {
                     self.err("E0103", "duplicate type parameter", self.peek().span);
+                }
+                if self.peek().kind == TokenKind::Colon {
+                    self.advance();
+                    let bound = self.parse_ident("expected interface bound")?;
+                    if let Some(b) = &mut bounds {
+                        b.push((name.clone(), bound));
+                    } else {
+                        self.err("E0101", "bounds require a function", self.peek().span);
+                    }
                 }
                 names.push(name);
                 if self.peek().kind != TokenKind::Comma {
