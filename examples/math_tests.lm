@@ -1,0 +1,90 @@
+// math_tests.lm - run with: loomc test examples/math_tests.lm
+//
+// A test file needs no main function. Each test "..." block is its own entry
+// point, and assert(cond) stops the run with a failure when cond is false.
+
+fn abs(v: int) -> int {
+    if v < 0 {
+        return -v
+    }
+    return v
+}
+
+fn add(a: int, b: int) -> int {
+    return a + b
+}
+
+fn fib(n: int) -> int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn gcd(a: int, b: int) -> int {
+    var x = a
+    var y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+struct Point {
+    x: int,
+    y: int,
+}
+
+impl Point {
+    fn manhattan(self) -> int {
+        return abs(self.x) + abs(self.y)
+    }
+}
+
+test "addition" {
+    assert(add(2, 3) == 5)
+    assert(add(-4, 4) == 0)
+    assert(add(0, 0) == 0)
+}
+
+test "fibonacci sequence" {
+    assert(fib(0) == 0)
+    assert(fib(1) == 1)
+    assert(fib(10) == 55)
+    assert(fib(15) == 610)
+}
+
+test "gcd of positive integers" {
+    assert(gcd(48, 18) == 6)
+    assert(gcd(17, 5) == 1)
+    assert(gcd(12, 12) == 12)
+}
+
+test "string equality and length" {
+    let word = "loom"
+    assert(word.len() == 4)
+    assert(word == "loom")
+    assert(word != "rust")
+    let empty = ""
+    assert(empty.is_empty())
+}
+
+test "vec push, index and length" {
+    var squares = Vec[int].new()
+    squares.push(1)
+    squares.push(4)
+    squares.push(9)
+    assert(squares.len() == 3)
+    assert(squares[0] == 1)
+    assert(squares[1] == 4)
+    assert(squares[2] == 9)
+}
+
+test "struct method" {
+    let p = Point { x: -3, y: 4 }
+    assert(p.manhattan() == 7)
+    let origin = Point { x: 0, y: 0 }
+    assert(origin.manhattan() == 0)
+}
