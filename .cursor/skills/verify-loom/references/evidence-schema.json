@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Loom Verification Run Manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "timestamp_utc",
+    "git_commit",
+    "loomc_version",
+    "milestone",
+    "status",
+    "summary",
+    "cases"
+  ],
+  "properties": {
+    "schema_version": { "const": "verify-loom/v1" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "timestamp_utc": { "type": "string", "minLength": 1 },
+    "git_commit": { "type": "string", "minLength": 1 },
+    "loomc_version": { "type": "string", "minLength": 1 },
+    "milestone": { "enum": ["m0", "m1", "m2", "m3", "m4", "all"] },
+    "status": { "enum": ["PASS", "FAIL"] },
+    "doctor_artifact": { "type": "string" },
+    "summary": {
+      "type": "object",
+      "required": ["passed", "failed", "skipped_env", "unmet_precondition"],
+      "properties": {
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "skipped_env": { "type": "integer", "minimum": 0 },
+        "unmet_precondition": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "feature",
+          "entry_point",
+          "milestone",
+          "status",
+          "command",
+          "exit_code",
+          "evidence_dir"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "feature": { "type": "string" },
+          "entry_point": { "type": "string" },
+          "milestone": { "type": "string" },
+          "status": {
+            "enum": ["PASS", "FAIL", "SKIPPED_ENV", "UNMET_PRECONDITION"]
+          },
+          "command": { "type": "array", "items": { "type": "string" } },
+          "exit_code": { "type": ["integer", "null"] },
+          "expected_exit_code": { "type": ["integer", "null"] },
+          "expected_error_code": { "type": ["string", "null"] },
+          "observed_error_codes": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "reason": { "type": "string" },
+          "evidence_dir": { "type": "string" },
+          "artifacts": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

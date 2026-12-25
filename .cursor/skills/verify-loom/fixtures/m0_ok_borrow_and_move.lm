@@ -1,0 +1,23 @@
+fn read_box(b: BoxInt) -> int {
+    return box_get(b)
+}
+
+fn add_box(b: inout BoxInt, delta: int) {
+    let cur = box_get(b)
+    box_set(inout b, cur + delta)
+}
+
+fn consume_box(b: sink BoxInt) -> int {
+    return box_get(b)
+}
+
+fn main() -> int {
+    var b = box_new(10)
+    let first = read_box(b)
+    add_box(inout b, 11)
+    let second = consume_box(move b)
+    // Re-initialize after move and trigger deterministic drop on scope exit.
+    b = box_new(first + second + 11)
+    print_int(box_get(b))
+    return 0
+}

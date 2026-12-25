@@ -1,0 +1,12 @@
+fn consume(b: sink BoxInt) -> int {
+    return box_get(b)
+}
+
+fn steal(borrowed: BoxInt) -> int {
+    return consume(move borrowed)
+}
+
+fn main() -> int {
+    let b = box_new(7)
+    return steal(b)
+}

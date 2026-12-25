@@ -1,0 +1,10 @@
+fn consume(b: sink BoxInt) -> int {
+    return box_get(b)
+}
+
+fn main() -> int {
+    let b = box_new(1)
+    let a = consume(move b)
+    let c = box_get(b)
+    return a + c
+}

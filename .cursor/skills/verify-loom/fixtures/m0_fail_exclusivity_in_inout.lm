@@ -1,0 +1,10 @@
+fn mix(a: BoxInt, b: inout BoxInt) {
+    let v = box_get(a)
+    box_set(inout b, v + 1)
+}
+
+fn main() -> int {
+    var x = box_new(1)
+    mix(x, inout x)
+    return 0
+}

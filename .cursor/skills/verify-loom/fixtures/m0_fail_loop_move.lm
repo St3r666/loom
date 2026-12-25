@@ -1,0 +1,14 @@
+fn consume(b: sink BoxInt) -> int {
+    return box_get(b)
+}
+
+fn main() -> int {
+    var i = 0
+    let b = box_new(5)
+    while i < 2 {
+        let v = consume(move b)
+        print_int(v)
+        i = i + 1
+    }
+    return 0
+}

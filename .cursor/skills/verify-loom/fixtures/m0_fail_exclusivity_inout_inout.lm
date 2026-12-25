@@ -1,0 +1,10 @@
+fn both(a: inout BoxInt, b: inout BoxInt) {
+    box_set(inout a, 1)
+    box_set(inout b, 2)
+}
+
+fn main() -> int {
+    var x = box_new(0)
+    both(inout x, inout x)
+    return 0
+}
