@@ -1,0 +1,937 @@
+//! Instantiate templates before MVS. Lower matches and propagation to scoped
+//! lets, branches and returns so all control-flow edges use the same checker.
+use crate::ast::*;
+use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
+
+type Env = Map<String, Type>;
+type Checked<T> = Result<T, Diagnostic>;
+struct Context {
+    subst: Env,
+    locals: Env,
+    ret: Type,
+}
+struct Lower<'a> {
+    file: &'a str,
+    src: Program,
+    out: Program,
+    instances: Map<String, (String, Vec<Type>)>,
+    signatures: Map<(Option<String>, String), Func>,
+    queue: VecDeque<(Option<String>, Func, Env)>,
+    serial: usize,
+    depth: usize,
+}
+
+fn named(s: &str) -> Type {
+    Type::Struct(s.into())
+}
+fn prelude(name: &str, params: &[&str], good: &str, bad: &str) -> StructDecl {
+    let span = Span { line: 1, col: 1 };
+    StructDecl {
+        name: name.into(),
+        generics: params.iter().map(|s| s.to_string()).collect(),
+        variants: vec![
+            Variant {
+                name: good.into(),
+                payload: vec![named("T")],
+                span,
+            },
+            Variant {
+                name: bad.into(),
+                payload: params.iter().skip(1).map(|s| named(s)).collect(),
+                span,
+            },
+        ],
+        fields: vec![],
+        span,
+    }
+}
+
+pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
+    src.structs.push(prelude("Option", &["T"], "Some", "None"));
+    src.structs
+        .push(prelude("Result", &["T", "E"], "Ok", "Err"));
+    let out = Program {
+        functions: vec![],
+        structs: vec![],
+        methods: vec![],
+        applications: Map::new(),
+    };
+    let mut l = Lower {
+        file,
+        src,
+        out,
+        instances: Map::new(),
+        signatures: Map::new(),
+        queue: VecDeque::new(),
+        serial: 0,
+        depth: 0,
+    };
+    l.run().map_err(|e| vec![e])?;
+    Ok(l.out)
+}
+
+fn mangle(base: &str, args: &[Type]) -> String {
+    if args.is_empty() {
+        return base.into();
+    }
+    let mut s = format!("LoomGen{}_{}", base.len(), base);
+    for t in args {
+        let a = match t {
+            Type::Vec(inner) => format!("vec_{}", inner),
+            Type::Struct(n) => format!("s_{n}"),
+            _ => t.to_string(),
+        };
+        s.push_str(&format!("_{}_{}", a.len(), a));
+    }
+    s
+}
+fn local(name: String, ty: Type, init: Option<Expr>, span: Span) -> Stmt {
+    Stmt::Let {
+        name,
+        mutable: false,
+        ty: Some(ty),
+        init,
+        span,
+    }
+}
+fn field(name: &str, f: String, span: Span) -> Expr {
+    Expr::Field {
+        base: Box::new(Expr::Ident(name.into(), span)),
+        field: f,
+        span,
+    }
+}
+fn payload(tag: usize, index: usize) -> String {
+    format!("data.v{tag}.p{index}")
+}
+fn test(name: &str, tag: usize, span: Span) -> Expr {
+    Expr::Binary {
+        op: BinOp::Eq,
+        left: Box::new(field(name, "tag".into(), span)),
+        right: Box::new(Expr::IntLit(tag as i64)),
+        span,
+    }
+}
+
+impl Lower<'_> {
+    fn err(&self, span: Span, msg: &str) -> Diagnostic {
+        Diagnostic::new("E0101", msg, self.file, span)
+    }
+    fn fresh(&mut self) -> String {
+        self.serial += 1;
+        format!("@{}", self.serial)
+    }
+    fn run(&mut self) -> Checked<()> {
+        let mut names = Set::new();
+        for d in self.src.structs.clone() {
+            if !names.insert(d.name.clone()) {
+                return Err(Diagnostic::new(
+                    "E0103",
+                    "duplicate type",
+                    self.file,
+                    d.span,
+                ));
+            }
+            if d.generics.is_empty() {
+                self.instantiate(&d.name, vec![], d.span)?;
+            }
+        }
+        for m in &self.src.methods {
+            let (owner, args) = self.application(&m.struct_name);
+            if !names.contains(&owner) {
+                return Err(Diagnostic::new(
+                    "E0102",
+                    "unknown impl target",
+                    self.file,
+                    m.span,
+                ));
+            }
+            let params = &m.func.generics;
+            let arity = self.decl(&owner).unwrap().generics.len();
+            if params.len() != arity
+                || (!args.is_empty() && args != params.iter().map(|n| named(n)).collect::<Vec<_>>())
+            {
+                return Err(self.err(m.span, "impl type parameters must match target in order"));
+            }
+        }
+        names.clear();
+        for f in self.src.functions.clone() {
+            if !names.insert(f.name.clone()) {
+                return Err(Diagnostic::new(
+                    "E0103",
+                    "duplicate function",
+                    self.file,
+                    f.span,
+                ));
+            }
+            if f.generics.is_empty() {
+                self.schedule(None, f, Env::new())?;
+            }
+        }
+        while let Some((owner, mut f, subst)) = self.queue.pop_front() {
+            let locals = f
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.clone()))
+                .collect();
+            let mut cx = Context {
+                subst,
+                locals,
+                ret: f.ret.clone(),
+            };
+            self.stmts(&mut cx, &mut f.body)?;
+            if let Some(struct_name) = owner {
+                self.out.methods.push(MethodDecl {
+                    struct_name,
+                    span: f.span,
+                    func: f,
+                });
+            } else {
+                self.out.functions.push(f)
+            }
+        }
+        Ok(())
+    }
+    fn decl(&self, name: &str) -> Option<&StructDecl> {
+        self.src.structs.iter().find(|d| d.name == name)
+    }
+    fn concrete(&self, name: &str) -> Option<&StructDecl> {
+        self.out.structs.iter().find(|d| d.name == name)
+    }
+    fn application(&self, n: &str) -> (String, Vec<Type>) {
+        self.src
+            .applications
+            .get(n)
+            .cloned()
+            .unwrap_or_else(|| (n.into(), vec![]))
+    }
+    fn origin(&self, t: &Type) -> Option<(String, Vec<Type>)> {
+        if let Type::Struct(n) = t {
+            self.instances.get(n).cloned()
+        } else {
+            None
+        }
+    }
+
+    fn resolve(&mut self, t: &Type, env: &Env, span: Span) -> Checked<Type> {
+        match t {
+            Type::Struct(n) => {
+                if let Some(t) = env.get(n) {
+                    return Ok(t.clone());
+                }
+                let (base, args) = self.application(n);
+                if self.decl(&base).is_none() && args.is_empty() {
+                    return Ok(t.clone());
+                }
+                let args = args
+                    .iter()
+                    .map(|a| self.resolve(a, env, span))
+                    .collect::<Checked<_>>()?;
+                self.instantiate(&base, args, span)
+            }
+            Type::Vec(e) => Ok(Type::Vec(Box::new(self.resolve(e, env, span)?))),
+            Type::Borrow(m, e) => Ok(Type::Borrow(*m, Box::new(self.resolve(e, env, span)?))),
+            _ => Ok(t.clone()),
+        }
+    }
+    fn instantiate(&mut self, base: &str, args: Vec<Type>, span: Span) -> Checked<Type> {
+        let mut d = self
+            .decl(base)
+            .cloned()
+            .ok_or_else(|| self.err(span, "unknown generic type"))?;
+        if args.len() != d.generics.len() {
+            return Err(self.err(span, "wrong type argument count"));
+        }
+        self.check_args(&args, span)?;
+        let name = mangle(base, &args);
+        if let Some((prev, types)) = self.instances.get(&name) {
+            if prev != base || types != &args {
+                return Err(self.err(span, "conflicting type specialization"));
+            }
+            return Ok(named(&name));
+        }
+        if self.depth >= 48 || name.len() > 2048 || self.instances.len() > 4096 {
+            return Err(self.err(span, "type instantiation limit exceeded"));
+        }
+        if !args.is_empty() && self.decl(&name).is_some() {
+            return Err(self.err(span, "reserved specialization name"));
+        }
+        self.instances
+            .insert(name.clone(), (base.into(), args.clone()));
+        self.depth += 1;
+        let env: Env = d.generics.drain(..).zip(args.clone()).collect();
+        d.name = name.clone();
+        for f in &mut d.fields {
+            f.ty = self.resolve(&f.ty, &env, f.span)?;
+        }
+        if !d.variants.is_empty() {
+            d.fields.push(FieldDecl {
+                name: "tag".into(),
+                ty: Type::Int,
+                span,
+            });
+            for (i, v) in d.variants.iter_mut().enumerate() {
+                for (j, t) in v.payload.iter_mut().enumerate() {
+                    *t = self.resolve(t, &env, v.span)?;
+                    d.fields.push(FieldDecl {
+                        name: payload(i + 1, j),
+                        ty: t.clone(),
+                        span: v.span,
+                    });
+                }
+            }
+        }
+        self.out.structs.push(d);
+        let methods: Vec<_> = self
+            .src
+            .methods
+            .iter()
+            .filter(|m| self.application(&m.struct_name).0 == base)
+            .cloned()
+            .collect();
+        for m in methods {
+            let env = m.func.generics.iter().cloned().zip(args.clone()).collect();
+            self.schedule(Some(name.clone()), m.func, env)?;
+        }
+        self.depth -= 1;
+        Ok(named(&name))
+    }
+    fn check_args(&self, args: &[Type], span: Span) -> Checked<()> {
+        for a in args {
+            match a {
+                Type::Vec(t) if !matches!(**t, Type::Vec(_)) => {
+                    self.check_args(std::slice::from_ref(t), span)?
+                }
+                Type::Struct(n) if self.instances.contains_key(n) => {}
+                Type::Int | Type::Bool | Type::String | Type::BoxInt => {}
+                Type::Borrow(..) => {
+                    return Err(Diagnostic::new(
+                        "E0203",
+                        "borrow cannot be a type argument",
+                        self.file,
+                        span,
+                    ))
+                }
+                _ => return Err(self.err(span, "type argument must be a concrete value type")),
+            }
+        }
+        Ok(())
+    }
+    fn schedule(&mut self, owner: Option<String>, mut f: Func, env: Env) -> Checked<Type> {
+        let args = f
+            .generics
+            .iter()
+            .map(|n| {
+                env.get(n)
+                    .cloned()
+                    .ok_or_else(|| self.err(f.span, "cannot infer type argument"))
+            })
+            .collect::<Checked<Vec<_>>>()?;
+        self.check_args(&args, f.span)?;
+        if owner.is_none() {
+            f.name = mangle(&f.name, &args)
+        }
+        let key = (owner.clone(), f.name.clone());
+        if let Some(prev) = self.signatures.get(&key) {
+            if prev.span != f.span {
+                return Err(Diagnostic::new(
+                    "E0103",
+                    "duplicate specialization or method",
+                    self.file,
+                    f.span,
+                ));
+            }
+            return Ok(prev.ret.clone());
+        }
+        if f.name.len() > 2048 || self.signatures.len() > 4096 {
+            return Err(self.err(f.span, "function instantiation limit exceeded"));
+        }
+        for p in &mut f.params {
+            p.ty = if let (Some(o), "self") = (&owner, p.name.as_str()) {
+                named(o)
+            } else {
+                self.resolve(&p.ty, &env, p.span)?
+            };
+        }
+        f.ret = self.resolve(&f.ret, &env, f.span)?;
+        let ret = f.ret.clone();
+        self.signatures.insert(key, f.clone());
+        self.queue.push_back((owner, f, env));
+        Ok(ret)
+    }
+
+    // Unify only template parameters. The normal checker diagnoses mismatched
+    // concrete arguments and enforces modes after specialization.
+    fn infer(&self, pat: &Type, actual: &Type, params: &[String], env: &mut Env) {
+        match (pat, actual) {
+            (Type::Struct(n), _) if params.contains(n) => {
+                env.entry(n.clone()).or_insert_with(|| actual.clone());
+            }
+            (Type::Vec(a), Type::Vec(b)) => self.infer(a, b, params, env),
+            (Type::Struct(n), Type::Struct(_)) => {
+                let (base, patterns) = self.application(n);
+                if let Some((b, args)) = self.origin(actual) {
+                    if b == base {
+                        for (p, a) in patterns.iter().zip(args.iter()) {
+                            self.infer(p, a, params, env)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn hint(
+        &mut self,
+        t: &Type,
+        env: &Env,
+        params: &[String],
+        span: Span,
+    ) -> Checked<Option<Type>> {
+        if self.unbound(t, env, params) {
+            Ok(None)
+        } else {
+            self.resolve(t, env, span).map(Some)
+        }
+    }
+    fn unbound(&self, t: &Type, env: &Env, params: &[String]) -> bool {
+        match t {
+            Type::Struct(n) => {
+                (params.contains(n) && !env.contains_key(n))
+                    || self
+                        .application(n)
+                        .1
+                        .iter()
+                        .any(|a| self.unbound(a, env, params))
+            }
+            Type::Vec(t) | Type::Borrow(_, t) => self.unbound(t, env, params),
+            _ => false,
+        }
+    }
+    fn explicit(
+        &mut self,
+        cx: &Context,
+        params: &[String],
+        args: &[Type],
+        span: Span,
+    ) -> Checked<Env> {
+        if !args.is_empty() && args.len() != params.len() {
+            return Err(self.err(span, "wrong type argument count"));
+        }
+        params
+            .iter()
+            .cloned()
+            .zip(args)
+            .map(|(n, t)| Ok((n, self.resolve(t, &cx.subst, span)?)))
+            .collect()
+    }
+    fn specialize_type(&mut self, d: &StructDecl, env: &Env, span: Span) -> Checked<Type> {
+        let args = d
+            .generics
+            .iter()
+            .map(|n| {
+                env.get(n).cloned().ok_or_else(|| {
+                    self.err(span, "cannot infer type argument; add a type annotation")
+                })
+            })
+            .collect::<Checked<_>>()?;
+        self.instantiate(&d.name, args, span)
+    }
+
+    fn stmts(&mut self, cx: &mut Context, body: &mut [Stmt]) -> Checked<()> {
+        for stmt in body {
+            match stmt {
+                Stmt::Let {
+                    name,
+                    ty,
+                    init,
+                    span,
+                    ..
+                } => {
+                    if let Some(t) = ty {
+                        *t = self.resolve(t, &cx.subst, *span)?;
+                    }
+                    let actual = if let Some(e) = init {
+                        self.expr(cx, e, ty.as_ref())?
+                    } else {
+                        Type::Unit
+                    };
+                    cx.locals.insert(name.clone(), ty.clone().unwrap_or(actual));
+                }
+                Stmt::Assign { target, value, .. } => {
+                    let ty = self.expr(cx, target, None)?;
+                    self.expr(cx, value, Some(&ty))?;
+                }
+                Stmt::Return { value: Some(e), .. } => {
+                    self.expr(cx, e, Some(&cx.ret.clone()))?;
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.expr(cx, cond, None)?;
+                    let save = cx.locals.clone();
+                    self.stmts(cx, then_body)?;
+                    cx.locals = save.clone();
+                    self.stmts(cx, else_body)?;
+                    cx.locals = save;
+                }
+                Stmt::While { cond, body, .. } => {
+                    self.expr(cx, cond, None)?;
+                    let save = cx.locals.clone();
+                    self.stmts(cx, body)?;
+                    cx.locals = save;
+                }
+                Stmt::For {
+                    var, iter, body, ..
+                } => {
+                    let ty = self.expr(cx, iter, None)?;
+                    let save = cx.locals.clone();
+                    if let Type::Vec(t) = ty {
+                        cx.locals.insert(var.clone(), *t);
+                    }
+                    self.stmts(cx, body)?;
+                    cx.locals = save;
+                }
+                Stmt::Defer { body, .. } => {
+                    let save = cx.locals.clone();
+                    self.stmts(cx, body)?;
+                    cx.locals = save;
+                }
+                Stmt::ExprStmt { expr, .. } => {
+                    self.expr(cx, expr, Some(&Type::Unit))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn constructor(&self, cx: &Context, e: &Expr) -> Option<(String, String, Vec<CallArg>, Span)> {
+        let (owner, v, args, span) = match e {
+            Expr::Field { base, field, span } => (base.as_ref(), field, vec![], *span),
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+            } => (receiver.as_ref(), method, args.clone(), *span),
+            Expr::Ident(n, s) if n == "None" && !cx.locals.contains_key(n) => {
+                return Some(("Option".into(), n.clone(), vec![], *s))
+            }
+            Expr::Call { callee, args, span } => {
+                let (n, _) = self.application(callee);
+                let base = match n.as_str() {
+                    "Some" | "None" => "Option",
+                    "Ok" | "Err" => "Result",
+                    _ => return None,
+                };
+                return Some((base.into(), n, args.clone(), *span));
+            }
+            _ => return None,
+        };
+        if let Expr::Ident(n, _) = owner {
+            if !cx.locals.contains_key(n) && !self.decl(&self.application(n).0)?.variants.is_empty()
+            {
+                return Some((n.clone(), v.clone(), args, span));
+            }
+        }
+        None
+    }
+
+    fn expr(&mut self, cx: &mut Context, e: &mut Expr, expected: Option<&Type>) -> Checked<Type> {
+        if let Some((owner, v, mut args, span)) = self.constructor(cx, e) {
+            let (base, mut explicit) = self.application(&owner);
+            if let Expr::Call { callee, .. } = e {
+                explicit = self.application(callee).1
+            }
+            let d = self.decl(&base).unwrap().clone();
+            let mut env = self.explicit(cx, &d.generics, &explicit, span)?;
+            if base == "Result" && v == "Ok" && explicit.is_empty() && expected.is_none() {
+                if let Some((b, a)) = self.origin(&cx.ret) {
+                    if b == "Result" {
+                        env.insert("E".into(), a[1].clone());
+                    }
+                }
+            }
+            if let Some((b, a)) = expected.and_then(|t| self.origin(t)) {
+                if b == base && explicit.is_empty() {
+                    env.extend(d.generics.iter().cloned().zip(a));
+                }
+            }
+            let (i, variant) = d
+                .variants
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.name == v)
+                .ok_or_else(|| Diagnostic::new("E0102", "unknown variant", self.file, span))?;
+            if args.len() != variant.payload.len() {
+                return Err(self.err(span, "wrong variant payload arity"));
+            }
+            let mut fields = vec![("tag".into(), Expr::IntLit((i + 1) as i64), span)];
+            for (j, (arg, t)) in args.iter_mut().zip(&variant.payload).enumerate() {
+                if arg.mode == ArgMode::InOut {
+                    return Err(Diagnostic::new(
+                        "E0203",
+                        "borrow cannot escape into enum",
+                        self.file,
+                        arg.span,
+                    ));
+                }
+                let hint = self.hint(t, &env, &d.generics, span)?;
+                let actual = self.expr(cx, &mut arg.expr, hint.as_ref())?;
+                self.infer(t, &actual, &d.generics, &mut env);
+                fields.push((payload(i + 1, j), arg.expr.clone(), arg.span));
+            }
+            let ty = self.specialize_type(&d, &env, span)?;
+            *e = Expr::StructLit {
+                name: ty.to_string(),
+                fields,
+                span,
+            };
+            return Ok(ty);
+        }
+        Ok(match e {
+            Expr::IntLit(_) => Type::Int,
+            Expr::BoolLit(_) => Type::Bool,
+            Expr::StringLit(_) => Type::String,
+            Expr::Ident(n, _) => cx.locals.get(n).cloned().unwrap_or(Type::Unit),
+            Expr::VecNew { elem, span } => {
+                *elem = self.resolve(elem, &cx.subst, *span)?;
+                Type::Vec(Box::new(elem.clone()))
+            }
+            Expr::Unary { expr, .. } => self.expr(cx, expr, None)?,
+            Expr::Binary {
+                left, right, op, ..
+            } => {
+                let t = self.expr(cx, left, None)?;
+                self.expr(cx, right, None)?;
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => t,
+                    _ => Type::Bool,
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                let b = self.expr(cx, base, None)?;
+                self.expr(cx, index, None)?;
+                if let Type::Vec(t) = b {
+                    *t
+                } else {
+                    Type::Unit
+                }
+            }
+            Expr::Field { base, field, span } => {
+                let b = self.expr(cx, base, None)?;
+                if let Some(d) = self.concrete(&b.to_string()) {
+                    if !d.variants.is_empty() {
+                        return Err(self.err(*span, "enum fields require match"));
+                    }
+                    d.fields
+                        .iter()
+                        .find(|f| f.name == *field)
+                        .map(|f| f.ty.clone())
+                        .unwrap_or(Type::Unit)
+                } else {
+                    Type::Unit
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let b = self.expr(cx, receiver, None)?;
+                let sig = self
+                    .signatures
+                    .get(&(Some(b.to_string()), method.clone()))
+                    .cloned();
+                for (i, a) in args.iter_mut().enumerate() {
+                    let hint = match &b {
+                        Type::Vec(t) if method == "push" => Some(t.as_ref()),
+                        _ => sig
+                            .as_ref()
+                            .and_then(|f| f.params.get(i + 1))
+                            .map(|p| &p.ty),
+                    };
+                    self.expr(cx, &mut a.expr, hint)?;
+                }
+                if let Some(f) = sig {
+                    f.ret
+                } else {
+                    match method.as_str() {
+                        "len" => Type::Int,
+                        "is_empty" => Type::Bool,
+                        "clone" | "concat" => Type::String,
+                        _ => Type::Unit,
+                    }
+                }
+            }
+            Expr::Call { callee, args, span } => {
+                let (n, types) = self.application(callee);
+                if let Some(f) = self.src.functions.iter().find(|f| f.name == n).cloned() {
+                    let mut env = self.explicit(cx, &f.generics, &types, *span)?;
+                    if let Some(t) = expected.filter(|t| **t != Type::Unit) {
+                        self.infer(&f.ret, t, &f.generics, &mut env);
+                    }
+                    for (i, arg) in args.iter_mut().enumerate() {
+                        let pat = f.params.get(i).map(|p| &p.ty);
+                        let hint = if let Some(t) = pat {
+                            self.hint(t, &env, &f.generics, *span)?
+                        } else {
+                            None
+                        };
+                        let actual = self.expr(cx, &mut arg.expr, hint.as_ref())?;
+                        if let Some(t) = pat {
+                            self.infer(t, &actual, &f.generics, &mut env)
+                        }
+                    }
+                    let ret = self.schedule(None, f.clone(), env.clone())?;
+                    *callee = mangle(
+                        &n,
+                        &f.generics
+                            .iter()
+                            .map(|n| env[n].clone())
+                            .collect::<Vec<_>>(),
+                    );
+                    ret
+                } else {
+                    for a in args {
+                        self.expr(cx, &mut a.expr, None)?;
+                    }
+                    match n.as_str() {
+                        "box_new" => Type::BoxInt,
+                        "box_get" => Type::Int,
+                        _ => Type::Unit,
+                    }
+                }
+            }
+            Expr::StructLit { name, fields, span } => {
+                let (n, types) = self.application(name);
+                let Some(d) = self.decl(&n).cloned() else {
+                    return Err(Diagnostic::new("E0102", "unknown struct", self.file, *span));
+                };
+                if !d.variants.is_empty() {
+                    return Err(self.err(*span, "construct enum with a variant"));
+                }
+                let mut env = self.explicit(cx, &d.generics, &types, *span)?;
+                if let Some((b, a)) = expected.and_then(|t| self.origin(t)) {
+                    if b == n && types.is_empty() {
+                        env.extend(d.generics.iter().cloned().zip(a));
+                    }
+                }
+                for (k, v, s) in fields {
+                    let Some(f) = d.fields.iter().find(|f| f.name == *k) else {
+                        return Err(Diagnostic::new("E0102", "unknown field", self.file, *s));
+                    };
+                    let hint = self.hint(&f.ty, &env, &d.generics, *s)?;
+                    let actual = self.expr(cx, v, hint.as_ref())?;
+                    self.infer(&f.ty, &actual, &d.generics, &mut env);
+                }
+                let t = self.specialize_type(&d, &env, *span)?;
+                *name = t.to_string();
+                t
+            }
+            Expr::Try { value, span } => {
+                let span = *span;
+                let mut hint = None;
+                if let Some((base, ret)) = self.origin(&cx.ret) {
+                    if let Some((owner, _, _, _)) = self.constructor(cx, value) {
+                        if matches!(base.as_str(), "Option" | "Result")
+                            && self.application(&owner).0 == base
+                        {
+                            if let Some(success) = expected.filter(|t| **t != Type::Unit) {
+                                let mut args = ret;
+                                args[0] = success.clone();
+                                hint = Some(self.instantiate(&base, args, span)?);
+                            }
+                        }
+                    }
+                }
+                let t = self.expr(cx, value, hint.as_ref())?;
+                let (base, args) = self
+                    .origin(&t)
+                    .ok_or_else(|| self.err(span, "? requires Option or Result"))?;
+                let (dest, ret) = self
+                    .origin(&cx.ret)
+                    .ok_or_else(|| self.err(span, "? requires compatible return type"))?;
+                if base != dest
+                    || !matches!(base.as_str(), "Option" | "Result")
+                    || args.get(1) != ret.get(1)
+                {
+                    return Err(self.err(span, "incompatible ? propagation"));
+                }
+                let tmp = self.fresh();
+                let result = self.fresh();
+                let mut fields = vec![("tag".into(), Expr::IntLit(2), span)];
+                if base == "Result" {
+                    fields.push((payload(2, 0), field(&tmp, payload(2, 0), span), span));
+                }
+                let fail = Expr::StructLit {
+                    name: cx.ret.to_string(),
+                    fields,
+                    span,
+                };
+                let ty = args[0].clone();
+                let body = vec![
+                    local(tmp.clone(), t, Some(*value.clone()), span),
+                    Stmt::If {
+                        cond: test(&tmp, 2, span),
+                        then_body: vec![Stmt::Return {
+                            value: Some(fail),
+                            span,
+                        }],
+                        else_body: vec![],
+                        span,
+                    },
+                    local(
+                        result.clone(),
+                        ty.clone(),
+                        Some(field(&tmp, payload(1, 0), span)),
+                        span,
+                    ),
+                ];
+                *e = Expr::Block {
+                    body,
+                    result,
+                    ty: ty.clone(),
+                    span,
+                };
+                ty
+            }
+            Expr::Match { value, arms, span } => {
+                let (block, ty) = self.lower_match(cx, value, arms, *span, expected)?;
+                *e = block;
+                ty
+            }
+            Expr::Block { ty, .. } => ty.clone(),
+        })
+    }
+
+    fn lower_match(
+        &mut self,
+        cx: &mut Context,
+        value: &mut Expr,
+        arms: &mut [Arm],
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Checked<(Expr, Type)> {
+        let t = self.expr(cx, value, None)?;
+        let (base, _) = self
+            .origin(&t)
+            .ok_or_else(|| self.err(span, "match requires an enum"))?;
+        let variants = self.concrete(&t.to_string()).unwrap().variants.clone();
+        if variants.is_empty() {
+            return Err(self.err(span, "match requires an enum"));
+        }
+        let mut seen = Set::new();
+        let mut wild = false;
+        let tmp = self.fresh();
+        let result = self.fresh();
+        let mut branches = vec![];
+        let mut ty = expected.cloned();
+        let statement = expected == Some(&Type::Unit);
+        for arm in arms {
+            let s = arm.span;
+            if wild || seen.len() == variants.len() || !seen.insert(arm.name.clone()) {
+                return Err(Diagnostic::new(
+                    "E0302",
+                    "unreachable match arm",
+                    self.file,
+                    s,
+                ));
+            }
+            let save = cx.locals.clone();
+            let mut body = vec![];
+            let mut tag = 0;
+            if arm.name == "_" {
+                if !arm.bindings.is_empty() || arm.owner.is_some() {
+                    return Err(self.err(s, "invalid wildcard"));
+                }
+                wild = true;
+            } else {
+                if arm.owner.as_ref().is_some_and(|n| *n != base) {
+                    return Err(self.err(s, "pattern belongs to another enum"));
+                }
+                let (i, v) = variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.name == arm.name)
+                    .ok_or_else(|| self.err(s, "unknown variant in match"))?;
+                tag = i + 1;
+                if v.payload.len() != arm.bindings.len() {
+                    return Err(self.err(s, "wrong pattern arity"));
+                }
+                for (j, (n, p)) in arm.bindings.iter().zip(&v.payload).enumerate() {
+                    if n == "_" {
+                        continue;
+                    }
+                    cx.locals.insert(n.clone(), p.clone());
+                    body.push(local(
+                        n.clone(),
+                        p.clone(),
+                        Some(field(&tmp, payload(tag, j), s)),
+                        s,
+                    ));
+                }
+            }
+            let mut stmts = std::mem::take(&mut arm.body);
+            let tail = if !statement && matches!(stmts.last(), Some(Stmt::ExprStmt { .. })) {
+                stmts.pop()
+            } else {
+                None
+            };
+            self.stmts(cx, &mut stmts)?;
+            body.extend(stmts);
+            if let Some(Stmt::ExprStmt { mut expr, .. }) = tail {
+                let actual = self.expr(cx, &mut expr, ty.as_ref())?;
+                if actual == Type::Unit {
+                    return Err(self.err(s, "expected a match arm value"));
+                }
+                ty.get_or_insert(actual);
+                body.push(Stmt::Assign {
+                    target: Expr::Ident(result.clone(), s),
+                    value: expr,
+                    span: s,
+                });
+            }
+            branches.push((tag, body));
+            cx.locals = save;
+        }
+        if !wild && seen.len() != variants.len() {
+            return Err(Diagnostic::new(
+                "E0301",
+                "non-exhaustive match",
+                self.file,
+                span,
+            ));
+        }
+        let ty = ty.unwrap_or(Type::Unit);
+        let mut body = vec![local(tmp.clone(), t, Some(value.clone()), span)];
+        if ty != Type::Unit {
+            body.push(local(result.clone(), ty.clone(), None, span));
+        }
+        // Exhaustiveness makes the last arm unconditional.
+        let (_, mut rest) = branches.pop().unwrap();
+        for (tag, then_body) in branches.into_iter().rev() {
+            rest = vec![Stmt::If {
+                cond: test(&tmp, tag, span),
+                then_body,
+                else_body: rest,
+                span,
+            }];
+        }
+        body.extend(rest);
+        Ok((
+            Expr::Block {
+                body,
+                result,
+                ty: ty.clone(),
+                span,
+            },
+            ty,
+        ))
+    }
+}

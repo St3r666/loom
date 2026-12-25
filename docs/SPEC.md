@@ -2,7 +2,7 @@
 
 This document is the authoritative contract for the Loom language, the `loomc` CLI, diagnostic codes, and staged implementation milestones.
 
-Current compiler: `loomc 0.2.0-m1` (`"milestone": "m1"` in `loomc doctor --json`).
+Current compiler: `loomc 0.3.0-m2` (`"milestone": "m2"` in `loomc doctor --json`).
 
 ## 1. Design goals
 
@@ -15,7 +15,7 @@ Loom targets CLI tools, backend services, concurrent network programs, and gener
 
 ## 2. Memory model (MVS and non-escaping borrows)
 
-Every value has a single owner. Values are either `Copy` (`int`, `bool`, and `struct` values whose fields are all `Copy`) or linear owned values (`BoxInt`, `String`, `Vec[T]`, and user `struct` values containing owned fields).
+Every value has a single owner. Values are either `Copy` (`int`, `bool`, and aggregates whose fields and variant payloads are all `Copy`) or linear owned values (`BoxInt`, `String`, `Vec[T]`, and structs or enums containing owned values).
 
 ### Structs, fields, and methods (M1)
 
@@ -64,14 +64,51 @@ Struct field paths may be passed at call sites: `inout pair.a`, `inout pair.b`, 
   - `v[i]` read (non-`Copy` elements are read-only borrows; cannot be moved out by index) and `v[i] = val` (drops the old non-`Copy` element)
   - `for x in v { ... }` read-only borrow of `v`; `x` is `Copy` by value or a read-only reference for owned elements.
 
+### Tagged unions and exhaustive matching (M2)
+
+```loom
+enum Shape { Empty, Circle(int), Rect(int, int) }
+fn area(s: Shape) -> int {
+    return match s {
+        Shape.Empty => 0,
+        Circle(r) => r * r,
+        Rect(w, h) => { let a = w * h; a },
+    }
+}
+```
+
+- Construct variants with `Shape.Empty`, `Shape.Circle(5)`, or `Shape.Rect(3, 4)`. Constructors take ownership like struct literals. A payload may use a `move` marker. Storing a borrowed owned value is forbidden.
+- A match evaluates its scrutinee once. It copies a Copy enum and consumes an owned enum. Matching a borrowed owned enum by value is E0203. Each named payload becomes an immutable arm-local owner or copy. An underscore ignores a payload or covers all remaining variants. Drop unclaimed payloads in reverse tuple order on scope exit. Drop only the active variant. Tags start at one and zero denotes a moved or uninitialized slot.
+- Qualifying a pattern with its enum name is optional. Check payload arity, arm value types and coverage. Missing variants give E0301. Repeated variants and arms after exhaustive coverage give E0302.
+- A statement match permits block arms with local statements and normal control flow. A value match uses an expression or the final expression of a block on each falling-through path. Moves and initialization join across those paths.
+
+### Option, Result and propagation (M2)
+
+`Option[T]` has `Some(T)` and `None`. `Result[T, E]` has `Ok(T)` and `Err(E)`. Use bare constructors in a typed context or supply an explicit type, as in `Result[int, String].Ok(5)`. A missing type parameter needs an annotation when the payload alone cannot determine it.
+
+```loom
+fn read(x: sink Result[BoxInt, String]) -> Result[int, String] {
+    let b = x?
+    return Ok(box_get(b))
+}
+```
+
+Postfix `?` takes the success payload. On failure it returns `None` or transfers the error into the enclosing return type. The enclosing function must return the same family with the same error type (E0101). The success type may change. Early return runs the same cleanup as explicit return, innermost scope first. Within each scope, defers run in LIFO order before reverse-order local drops. Partially constructed values and evaluated arguments also unwind. Propagation inside a defer is E0002.
+
+### Concrete generic instances (M2)
+
+Declare `fn id[T](x: T) -> T { return x }`, `struct Pair[A, B] { first: A, second: B }`, `impl[A, B] Pair[A, B] { fn first(self) -> A { return self.first } }` or `enum Choice[A, B] { Left(A), Right(B) }`. Call `id[int](7)` or `id(7)`. Construct `Pair[int, bool] { first: 1, second: true }` or infer parameters from the fields.
+
+The compiler specializes generic bodies on demand, once per concrete argument list. Each instance receives normal type and ownership checks. Returning a non-Copy parameter by value requires a sink. Inference uses direct arguments, structural type arguments and local expected types. There is no runtime type dictionary, interface bound or global type inference. M2 methods take their type parameters from the impl in declaration order. Nested vectors retain the M1 restriction.
+
 ## 3. CLI contract (`loomc`)
 
 All commands operate on UTF-8 `.lm` source files.
 
 | Command | Purpose | Exit codes |
 | :--- | :--- | :--- |
-| `loomc --version` | Print compiler version, embedded git revision, and source fingerprint (`loomc <ver> (rev <rev>, fp <16-hex>)`). Current version string: `loomc 0.2.0-m1 (rev <rev>, fp <16-hex>)`. | `0` |
-| `loomc doctor [--json]` | Read-only environment check for `loomc` (including `git_rev`, 64-hex `source_fingerprint`, and `"milestone":"m1"`), C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
+| `loomc --version` | Print compiler version, embedded git revision, and source fingerprint (`loomc <ver> (rev <rev>, fp <16-hex>)`). Current version string: `loomc 0.3.0-m2 (rev <rev>, fp <16-hex>)`. | `0` |
+| `loomc doctor [--json]` | Read-only environment check for `loomc` (including `git_rev`, 64-hex `source_fingerprint`, and `"milestone":"m2"`), C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
 | `loomc check [--format text\|json] <file.lm>` | Lex, parse, typecheck, and run MVS ownership, exclusivity, escape, and definite-initialization analysis. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc emit-c [--format text\|json] <file.lm> [-o <out.c>]` | Check and emit deterministic C11 source to `-o` or stdout. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc build [--format text\|json] [--cc <path>] [--sanitize <mode>] <file.lm> -o <out_bin>` | Check, emit C11, compile with strict C11 flags into `<out_bin>`, and clean temp files. | `0` built, `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
@@ -126,7 +163,7 @@ JSON format (`--format json`):
 - `E0302`: Unreachable `match` arm (M2).
 - `E0303`: Type does not satisfy required `interface` (M3).
 - `E0401`: Concurrent data-race violation (illegal borrow capture in `spawn` or non-owned send on `chan`) (M3).
-- `E0501`: Unimplemented milestone feature encountered by current compiler stage (for example `enum`, `match`, `interface`, `scope`, `spawn`, `chan`, `select`, `extern`).
+- `E0501`: Unimplemented milestone feature encountered by current compiler stage (for example `interface`, `scope`, `spawn`, `chan`, `select`, `extern`).
 
 ## 6. Staged milestones
 
@@ -134,6 +171,6 @@ JSON format (`--format json`):
 | :--- | :--- | :--- |
 | **M0 (Bootstrap)** | `loomc` CLI (`--version`, `doctor`, `check`, `emit-c`, `build`, `run`), `fn`, `int`, `bool`, `BoxInt` (owned heap linear type with deterministic `drop`), `let`/`var`, `in`/`inout`/`sink`, `if`/`else`/`while`/`return`, `print_int`, `E0001`–`E0104`, `E0201`, `E0202`, `E0205`, `E0206`, `E0501`, deterministic C11 emission, strict C11 native build. | Implemented and live-verified |
 | **M1 (Composites & Ownership)** | `struct` values and literals, fields, `impl` methods (`self`/`inout self`/`sink self`), reverse-field recursive `drop`, path-based disjoint field exclusivity (`inout pair.a`/`inout pair.b`, `inout p.x`, `move p.a`), `E0203` borrow escape in fields/returns/borrowed fields, `E0204` definite initialization, `defer` LIFO on block/return/break/continue, loop-condition temporary cleanup, `String` (escapes, methods, `+`, `==`/`!=`, `println`), `Vec[T]` (`int`, `bool`, `BoxInt`, `String`, structs; push/index/set/for, drops, bounds traps), `break`/`continue`. | Implemented and live-verified |
-| **M2 (ADTs & Generics)** | `enum` tagged unions, exhaustive `match` (`E0301`/`E0302`), `Option[T]`, `Result[T, E]`, `?` propagation with drop/defer unwinding, `[T]` generic monomorphization. | Specified, precondition-gated |
+| **M2 (ADTs & Generics)** | `enum` tagged unions, exhaustive `match` (`E0301`/`E0302`), `Option[T]`, `Result[T, E]`, `?` propagation with drop/defer unwinding, `[T]` generic monomorphization. | Implemented; verified by the M2 suite |
 | **M3 (Interfaces & Concurrency)** | Implicit `interface` (static bounds and non-escaping fat pointers), `scope`, `spawn`, `chan[T]`, `select`, `E0303`, `E0401`, TSan race checks. | Specified, precondition-gated |
 | **M4 (Tooling & FFI)** | `loom fmt`, `loom test`, `extern "C"` FFI, `Map[K, V]`, `Pool[T]`/`Id[T]` generational arena, file and network stdlib. | Specified, precondition-gated |

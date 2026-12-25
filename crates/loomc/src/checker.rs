@@ -13,6 +13,7 @@ pub struct FnSig {
 
 #[derive(Debug, Clone)]
 pub struct StructDef {
+    pub variants: Vec<crate::ast::Variant>,
     pub fields: Vec<(String, Type)>,
     pub span: Span,
 }
@@ -260,6 +261,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         structs.insert(
             decl.name.clone(),
             StructDef {
+                variants: decl.variants.clone(),
                 fields,
                 span: decl.span,
             },
@@ -513,6 +515,7 @@ fn struct_visit(
 
 #[derive(Debug, Clone)]
 struct Binding {
+    declaration: Span,
     ty: Type,
     mutable: bool,
     borrowed: Option<ParamMode>,
@@ -539,6 +542,7 @@ fn path_moved(b: &Binding, fields: &[String]) -> bool {
 
 #[derive(Debug, Clone)]
 struct PathKey {
+    declaration: Span,
     root: String,
     fields: Vec<String>,
 }
@@ -558,6 +562,7 @@ impl AccessMode {
 
 #[derive(Debug, Clone)]
 struct PathAccess {
+    declaration: Span,
     root: String,
     fields: Vec<String>,
     mode: AccessMode,
@@ -671,7 +676,8 @@ impl<'a> FnChecker<'a> {
     fn lock_conflict(&self, root: &str, fields: &[String]) -> bool {
         self.locks
             .iter()
-            .any(|l| paths_overlap(&l.root, &l.fields, root, fields))
+            .any(|l| self.lookup(root).is_some_and(|b| b.declaration == l.declaration)
+                && paths_overlap(&l.root, &l.fields, root, fields))
     }
 
     fn check_func(&mut self, func: &Func) {
@@ -692,6 +698,7 @@ impl<'a> FnChecker<'a> {
             self.scopes[0].insert(
                 p.name.clone(),
                 Binding {
+                    declaration: p.span,
                     ty: p.ty.clone(),
                     mutable,
                     borrowed,
@@ -717,8 +724,11 @@ impl<'a> FnChecker<'a> {
     // Apply cleanups to the exit state, using lexical names from registration.
     // Hide inner scopes and later declarations without losing outer mutations.
     fn check_defers(&mut self, min_depth: usize) {
-        for i in (0..self.pending.len()).rev() {
-            let entry = &self.pending[i];
+        // A deferred body can register its own defers. Never re-enter the
+        // unwinding list while checking a nested cleanup scope.
+        let pending = std::mem::take(&mut self.pending);
+        for i in (0..pending.len()).rev() {
+            let entry = &pending[i];
             if entry.depth < min_depth {
                 break;
             }
@@ -744,6 +754,7 @@ impl<'a> FnChecker<'a> {
             self.scopes[depth - 1].extend(hidden);
             self.scopes.extend(inner);
         }
+        self.pending = pending;
     }
 
     fn check_stmts(&mut self, stmts: &[Stmt]) -> Flow {
@@ -972,6 +983,7 @@ impl<'a> FnChecker<'a> {
             }
         };
         let ty = self.walk_type(&b.ty, fields, pspan)?;
+        self.record_access(root, fields, AccessMode::InOut, span);
         let disp = format_path(root, fields);
         if !b.initialized {
             if fields.is_empty() {
@@ -1116,6 +1128,7 @@ impl<'a> FnChecker<'a> {
                     current.insert(
                         name.clone(),
                         Binding {
+                            declaration: *span,
                             ty: final_ty,
                             mutable: *mutable,
                             borrowed: None,
@@ -1394,6 +1407,7 @@ impl<'a> FnChecker<'a> {
                 let before = self.scopes.clone();
                 self.loops.push((before.clone(), "for"));
                 self.locks.push(PathKey {
+                    declaration: self.lookup(&p.root).expect("checked iterator").declaration,
                     root: p.root.clone(),
                     fields: p.fields.clone(),
                 });
@@ -1401,6 +1415,7 @@ impl<'a> FnChecker<'a> {
                 self.scopes.last_mut().expect("scope").insert(
                     var.clone(),
                     Binding {
+                        declaration: p.span,
                         ty: elem,
                         mutable: false,
                         borrowed: Some(ParamMode::In),
@@ -1447,6 +1462,12 @@ impl<'a> FnChecker<'a> {
                     breaks: matches!(stmt, Stmt::Break { .. }),
                     returns: false,
                 }
+            }
+            Stmt::ExprStmt { expr: Expr::Block { body, ty: Type::Unit, .. }, .. } => {
+                self.scopes.push(HashMap::new());
+                let flow = self.check_stmts(body);
+                self.scopes.pop();
+                flow
             }
             Stmt::ExprStmt { expr, .. } => {
                 let _ = self.check_expr(expr, Ctx::Share);
@@ -1518,12 +1539,15 @@ impl<'a> FnChecker<'a> {
         if self.prior_args.is_empty() {
             return;
         }
+        // An arm binding can shadow a caller variable with the same name.
+        let Some(declaration) = self.lookup(root).map(|b| b.declaration) else { return };
         if let Some(other) = self
             .prior_args
             .iter()
             .flat_map(|range| &self.accesses[range.clone()])
             .find(|other| {
-                (mode.exclusive() || other.mode.exclusive())
+                declaration == other.declaration
+                    && (mode.exclusive() || other.mode.exclusive())
                     && paths_overlap(root, fields, &other.root, &other.fields)
             })
         {
@@ -1538,6 +1562,7 @@ impl<'a> FnChecker<'a> {
             );
         }
         self.accesses.push(PathAccess {
+            declaration,
             root: root.to_owned(),
             fields: fields.to_vec(),
             mode,
@@ -1936,7 +1961,9 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_expr(&mut self, expr: &Expr, ctx: Ctx) -> Option<ExprInfo> {
-        if !matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
+        let ctor = matches!(expr, Expr::StructLit { name, .. }
+            if self.structs.get(name).is_some_and(|d| !d.variants.is_empty()));
+        if !ctor && !matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
             return self.check_expr_inner(expr, ctx);
         }
 
@@ -1954,6 +1981,16 @@ impl<'a> FnChecker<'a> {
 
     fn check_expr_inner(&mut self, expr: &Expr, ctx: Ctx) -> Option<ExprInfo> {
         match expr {
+            Expr::Match { .. } | Expr::Try { .. } => unreachable!("unlowered M2 expression"),
+            Expr::Block { body, result, ty, span } => {
+                self.scopes.push(HashMap::new());
+                let flow = self.check_stmts(body);
+                if flow.falls && *ty != Type::Unit {
+                    self.check_path_move(result, &[], *span);
+                }
+                self.scopes.pop();
+                Some(ExprInfo { ty: ty.clone(), borrowed: false })
+            }
             Expr::IntLit(_) => Some(ExprInfo {
                 ty: Type::Int,
                 borrowed: false,
@@ -2196,7 +2233,7 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                     BinOp::Eq | BinOp::Ne => {
-                        let ok = (lt == rt && self.is_copy(&lt) && lt != Type::Unit)
+                        let ok = (lt == rt && matches!(lt, Type::Bool | Type::Int))
                             || (lt == Type::String && rt == Type::String);
                         if ok {
                             Some(ExprInfo {
@@ -2247,6 +2284,9 @@ impl<'a> FnChecker<'a> {
                 };
                 let mut provided: BTreeSet<String> = BTreeSet::new();
                 for (fname, fexpr, fspan) in fields {
+                    if !def.variants.is_empty() {
+                        self.prior_args.last_mut().expect("variant constructor").end = self.accesses.len();
+                    }
                     if !provided.insert(fname.clone()) {
                         self.err(
                             "E0103",
@@ -2280,7 +2320,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 for (fname, _) in &def.fields {
-                    if !provided.contains(fname) {
+                    if def.variants.is_empty() && !provided.contains(fname) {
                         self.err(
                             "E0101",
                             format!("missing field '{}' in struct literal '{}'", fname, name),

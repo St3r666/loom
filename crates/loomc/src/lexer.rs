@@ -2,6 +2,10 @@ use crate::ast::{Diagnostic, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
+    Enum,
+    Match,
+    FatArrow,
+    Try,
     Fn,
     Let,
     Var,
@@ -117,7 +121,12 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 i += 1;
             }
             if !closed {
-                diags.push(Diagnostic::new("E0001", "unterminated block comment", file, start));
+                diags.push(Diagnostic::new(
+                    "E0001",
+                    "unterminated block comment",
+                    file,
+                    start,
+                ));
                 break;
             }
             continue;
@@ -132,7 +141,10 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             }
             let raw: String = chars[start_i..i].iter().filter(|c| **c != '_').collect();
             match raw.parse::<i64>() {
-                Ok(v) => tokens.push(Token { kind: TokenKind::IntLit(v), span }),
+                Ok(v) => tokens.push(Token {
+                    kind: TokenKind::IntLit(v),
+                    span,
+                }),
                 Err(_) => diags.push(Diagnostic::new(
                     "E0001",
                     format!("integer literal out of 64-bit signed range: '{}'", raw),
@@ -176,8 +188,11 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 "BoxInt" => TokenKind::TyBoxInt,
                 "String" => TokenKind::TyString,
                 "Vec" => TokenKind::TyVec,
-                "enum" | "match" | "interface" | "scope" | "spawn" | "chan" | "select"
-                | "extern" => TokenKind::FutureKw(word),
+                "enum" => TokenKind::Enum,
+                "match" => TokenKind::Match,
+                "interface" | "scope" | "spawn" | "chan" | "select" | "extern" => {
+                    TokenKind::FutureKw(word)
+                }
                 _ => TokenKind::Ident(word),
             };
             tokens.push(Token { kind, span });
@@ -229,7 +244,12 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 col += 1;
             }
             if !closed {
-                diags.push(Diagnostic::new("E0001", "unterminated string literal", file, start));
+                diags.push(Diagnostic::new(
+                    "E0001",
+                    "unterminated string literal",
+                    file,
+                    start,
+                ));
                 continue;
             }
             tokens.push(Token {
@@ -239,8 +259,13 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             continue;
         }
 
-        let next = if i + 1 < chars.len() { Some(chars[i + 1]) } else { None };
+        let next = if i + 1 < chars.len() {
+            Some(chars[i + 1])
+        } else {
+            None
+        };
         let two = match (ch, next) {
+            ('=', Some('>')) => Some(TokenKind::FatArrow),
             ('-', Some('>')) => Some(TokenKind::Arrow),
             ('=', Some('=')) => Some(TokenKind::EqEq),
             ('!', Some('=')) => Some(TokenKind::BangEq),
@@ -258,6 +283,7 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
         }
 
         let one = match ch {
+            '?' => Some(TokenKind::Try),
             '(' => Some(TokenKind::LParen),
             ')' => Some(TokenKind::RParen),
             '{' => Some(TokenKind::LBrace),

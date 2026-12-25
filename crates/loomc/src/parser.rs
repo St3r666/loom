@@ -1,6 +1,6 @@
 use crate::ast::{
-    ArgMode, BinOp, CallArg, Diagnostic, Expr, FieldDecl, Func, MethodDecl, Param, ParamMode,
-    Program, Span, Stmt, StructDecl, Type, UnaryOp,
+    ArgMode, Arm, BinOp, CallArg, Diagnostic, Expr, FieldDecl, Func, MethodDecl, Param, ParamMode,
+    Program, Span, Stmt, StructDecl, Type, UnaryOp, Variant,
 };
 use crate::lexer::{Token, TokenKind};
 
@@ -10,6 +10,7 @@ pub fn parse(tokens: &[Token], file: &str) -> Result<Program, Vec<Diagnostic>> {
     let mut parser = Parser {
         tokens,
         pos: 0,
+        applications: Default::default(),
         file: file.to_string(),
         depth: 0,
         diags: Vec::new(),
@@ -19,7 +20,7 @@ pub fn parse(tokens: &[Token], file: &str) -> Result<Program, Vec<Diagnostic>> {
     };
     let program = parser.parse_program();
     if parser.diags.is_empty() {
-        Ok(program)
+        crate::specialize::lower(program, file)
     } else {
         Err(parser.diags)
     }
@@ -28,6 +29,7 @@ pub fn parse(tokens: &[Token], file: &str) -> Result<Program, Vec<Diagnostic>> {
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    applications: std::collections::BTreeMap<String, (String, Vec<Type>)>,
     file: String,
     depth: usize,
     diags: Vec<Diagnostic>,
@@ -60,7 +62,8 @@ impl<'a> Parser<'a> {
     }
 
     fn err(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
-        self.diags.push(Diagnostic::new(code, msg, &self.file, span));
+        self.diags
+            .push(Diagnostic::new(code, msg, &self.file, span));
     }
 
     fn enter_depth(&mut self, span: Span) -> bool {
@@ -104,6 +107,13 @@ impl<'a> Parser<'a> {
                         self.sync_top_level();
                     }
                 }
+                TokenKind::Enum => {
+                    if let Some(decl) = self.parse_enum() {
+                        structs.push(decl);
+                    } else {
+                        self.sync_top_level();
+                    }
+                }
                 TokenKind::Struct => {
                     if let Some(decl) = self.parse_struct_decl() {
                         structs.push(decl);
@@ -119,7 +129,7 @@ impl<'a> Parser<'a> {
                     let span = self.peek().span;
                     self.err(
                         "E0501",
-                        format!("construct '{}' is planned for a later milestone (not yet implemented in M1)", kw),
+                        format!("construct '{}' is planned for a later milestone (not yet implemented in M2)", kw),
                         span,
                     );
                     self.advance();
@@ -127,13 +137,18 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     let span = self.peek().span;
-                    self.err("E0002", "expected top-level declaration ('fn', 'struct', or 'impl')", span);
+                    self.err(
+                        "E0002",
+                        "expected top-level declaration ('fn', 'struct', 'enum', or 'impl')",
+                        span,
+                    );
                     self.advance();
                     self.sync_top_level();
                 }
             }
         }
         Program {
+            applications: std::mem::take(&mut self.applications),
             functions,
             structs,
             methods,
@@ -145,6 +160,7 @@ impl<'a> Parser<'a> {
             self.peek().kind,
             TokenKind::Eof
                 | TokenKind::Fn
+                | TokenKind::Enum
                 | TokenKind::Struct
                 | TokenKind::Impl
                 | TokenKind::FutureKw(_)
@@ -157,6 +173,7 @@ impl<'a> Parser<'a> {
         let span = self.peek().span;
         self.expect(TokenKind::Struct, "'struct'");
         let name = self.parse_ident("expected struct name")?;
+        let generics = self.generics()?;
         if !self.expect(TokenKind::LBrace, "'{'") {
             return None;
         }
@@ -186,11 +203,20 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RBrace, "'}'");
-        Some(StructDecl { name, fields, span })
+        Some(StructDecl {
+            name,
+            fields,
+            span,
+            generics,
+            variants: vec![],
+        })
     }
 
     fn parse_impl_decl(&mut self, methods: &mut Vec<MethodDecl>) {
         self.expect(TokenKind::Impl, "'impl'");
+        let Some(generics) = self.generics() else {
+            return;
+        };
         let struct_name = match self.peek().kind.clone() {
             TokenKind::Ident(s) => {
                 self.advance();
@@ -203,6 +229,9 @@ impl<'a> Parser<'a> {
                 return;
             }
         };
+        let Some(struct_name) = self.application(struct_name) else {
+            return;
+        };
         if !self.expect(TokenKind::LBrace, "'{'") {
             self.sync_impl();
             return;
@@ -214,7 +243,11 @@ impl<'a> Parser<'a> {
             }
             if matches!(self.peek().kind, TokenKind::Fn) {
                 let mspan = self.peek().span;
-                if let Some(func) = self.parse_func_decl(Some(&struct_name)) {
+                if let Some(mut func) = self.parse_func_decl(Some(&struct_name)) {
+                    if !func.generics.is_empty() {
+                        self.err("E0101", "put method type parameters on impl", mspan);
+                    }
+                    func.generics = generics.clone();
                     methods.push(MethodDecl {
                         struct_name: struct_name.clone(),
                         func,
@@ -260,6 +293,7 @@ impl<'a> Parser<'a> {
         let span = self.peek().span;
         self.expect(TokenKind::Fn, "'fn'");
         let name = self.parse_ident("expected function name")?;
+        let generics = self.generics()?;
         if !self.expect(TokenKind::LParen, "'('") {
             return None;
         }
@@ -359,6 +393,7 @@ impl<'a> Parser<'a> {
         self.defer_depth = saved_defer;
         let body = body_res?;
         Some(Func {
+            generics,
             name,
             params,
             ret,
@@ -368,6 +403,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Option<Type> {
+        if !self.enter_depth(self.peek().span) {
+            return None;
+        }
+        let result = self.parse_type_inner();
+        self.leave_depth();
+        result
+    }
+
+    fn parse_type_inner(&mut self) -> Option<Type> {
         let span = self.peek().span;
         match self.peek().kind.clone() {
             TokenKind::TyInt => {
@@ -407,7 +451,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 self.advance();
-                Some(Type::Struct(name))
+                Some(Type::Struct(self.application(name)?))
             }
             TokenKind::In => {
                 self.advance();
@@ -420,7 +464,11 @@ impl<'a> Parser<'a> {
                 Some(Type::Borrow(ParamMode::InOut, Box::new(inner)))
             }
             TokenKind::FutureKw(kw) => {
-                self.err("E0501", format!("type '{}' is not yet implemented in M1", kw), span);
+                self.err(
+                    "E0501",
+                    format!("type '{}' is not yet implemented in M2", kw),
+                    span,
+                );
                 self.advance();
                 None
             }
@@ -464,7 +512,11 @@ impl<'a> Parser<'a> {
         }
         let ok = self.expect(TokenKind::RBrace, "'}'");
         self.leave_depth();
-        if ok { Some(stmts) } else { None }
+        if ok {
+            Some(stmts)
+        } else {
+            None
+        }
     }
 
     fn parse_cond_expr(&mut self) -> Option<Expr> {
@@ -496,7 +548,11 @@ impl<'a> Parser<'a> {
                 };
                 if ty.is_none() && init.is_none() {
                     let s = self.peek().span;
-                    self.err("E0002", "binding requires '=' initializer or type annotation", s);
+                    self.err(
+                        "E0002",
+                        "binding requires '=' initializer or type annotation",
+                        s,
+                    );
                     return None;
                 }
                 self.eat_semicolons();
@@ -607,7 +663,7 @@ impl<'a> Parser<'a> {
                 let kw = kw.clone();
                 self.err(
                     "E0501",
-                    format!("construct '{}' is planned for a later milestone (not yet implemented in M1)", kw),
+                    format!("construct '{}' is planned for a later milestone (not yet implemented in M2)", kw),
                     span,
                 );
                 self.advance();
@@ -726,8 +782,28 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Option<Expr> {
         let mut expr = self.parse_primary()?;
+        let mut chain = 0;
         loop {
+            chain += 1;
+            if chain > MAX_DEPTH {
+                self.err(
+                    "E0002",
+                    "maximum postfix nesting depth exceeded",
+                    self.peek().span,
+                );
+                return None;
+            }
             match self.peek().kind {
+                TokenKind::Try => {
+                    let span = self.advance().span;
+                    if self.defer_depth > 0 {
+                        self.err("E0002", "cannot propagate inside defer", span);
+                    }
+                    expr = Expr::Try {
+                        value: Box::new(expr),
+                        span,
+                    };
+                }
                 TokenKind::Dot => {
                     let dot_span = self.peek().span;
                     self.advance();
@@ -867,8 +943,14 @@ impl<'a> Parser<'a> {
                 }
                 Some(Expr::VecNew { elem, span })
             }
+            TokenKind::Match => self.parse_match(span),
             TokenKind::Ident(name) => {
                 self.advance();
+                let name = if self.is_application() {
+                    self.application(name)?
+                } else {
+                    name
+                };
                 if matches!(self.peek().kind, TokenKind::LParen) {
                     self.advance();
                     let args = self.parse_call_args_inner()?;
@@ -897,11 +979,7 @@ impl<'a> Parser<'a> {
                     if !self.expect(TokenKind::RBrace, "'}'") {
                         return None;
                     }
-                    Some(Expr::StructLit {
-                        name,
-                        fields,
-                        span,
-                    })
+                    Some(Expr::StructLit { name, fields, span })
                 } else {
                     Some(Expr::Ident(name, span))
                 }
@@ -921,7 +999,7 @@ impl<'a> Parser<'a> {
             TokenKind::FutureKw(kw) => {
                 self.err(
                     "E0501",
-                    format!("construct '{}' is planned for a later milestone (not yet implemented in M1)", kw),
+                    format!("construct '{}' is planned for a later milestone (not yet implemented in M2)", kw),
                     span,
                 );
                 self.advance();
@@ -932,5 +1010,189 @@ impl<'a> Parser<'a> {
                 None
             }
         }
+    }
+
+    fn generics(&mut self) -> Option<Vec<String>> {
+        let mut names = vec![];
+        if self.peek().kind == TokenKind::LBracket {
+            self.advance();
+            loop {
+                let name = self.parse_ident("expected type parameter")?;
+                if names.contains(&name) {
+                    self.err("E0103", "duplicate type parameter", self.peek().span);
+                }
+                names.push(name);
+                if self.peek().kind != TokenKind::Comma {
+                    break;
+                }
+                self.advance();
+            }
+            self.expect(TokenKind::RBracket, "']'");
+        }
+        Some(names)
+    }
+
+    // A bracket followed by a call, literal or qualified variant can introduce
+    // type arguments. Preserve ordinary index expressions such as v[i].len().
+    fn is_application(&self) -> bool {
+        if self.peek().kind != TokenKind::LBracket {
+            return false;
+        }
+        let mut depth = 0;
+        for (i, t) in self.tokens.iter().enumerate().skip(self.pos) {
+            match t.kind {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return match self.tokens[i + 1].kind {
+                            TokenKind::LParen => true,
+                            TokenKind::LBrace => self.allow_struct_lit,
+                            TokenKind::Dot => {
+                                matches!(
+                                    &self.tokens[self.pos + 1].kind,
+                                    TokenKind::TyInt
+                                        | TokenKind::TyBool
+                                        | TokenKind::TyString
+                                        | TokenKind::TyBoxInt
+                                        | TokenKind::TyVec
+                                ) || matches!(&self.tokens[self.pos+1].kind,TokenKind::Ident(n) if n.starts_with(char::is_uppercase))
+                            }
+                            _ => false,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn application(&mut self, name: String) -> Option<String> {
+        if self.peek().kind != TokenKind::LBracket {
+            return Some(name);
+        }
+        self.advance();
+        let mut args = vec![];
+        loop {
+            args.push(self.parse_type()?);
+            if self.peek().kind != TokenKind::Comma {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(TokenKind::RBracket, "']'");
+        let key = format!("@{}", self.applications.len());
+        self.applications.insert(key.clone(), (name, args));
+        Some(key)
+    }
+
+    fn parse_enum(&mut self) -> Option<StructDecl> {
+        let span = self.advance().span;
+        let name = self.parse_ident("expected enum name")?;
+        let generics = self.generics()?;
+        if !self.expect(TokenKind::LBrace, "'{'") {
+            return None;
+        }
+        let mut variants: Vec<Variant> = vec![];
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let span = self.peek().span;
+            let name = self.parse_ident("expected variant")?;
+            if variants.iter().any(|v| v.name == name) {
+                self.err("E0103", "duplicate variant", span);
+            }
+            let mut payload = vec![];
+            if self.peek().kind == TokenKind::LParen {
+                self.advance();
+                while self.peek().kind != TokenKind::RParen {
+                    payload.push(self.parse_type()?);
+                    if self.peek().kind != TokenKind::Comma {
+                        break;
+                    }
+                    self.advance();
+                }
+                self.expect(TokenKind::RParen, "')'");
+            }
+            variants.push(Variant {
+                name,
+                payload,
+                span,
+            });
+            if !matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semicolon) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(TokenKind::RBrace, "'}'");
+        if variants.is_empty() {
+            self.err("E0002", "expected at least one variant", span);
+        }
+        Some(StructDecl {
+            name,
+            generics,
+            variants,
+            fields: vec![],
+            span,
+        })
+    }
+
+    fn parse_match(&mut self, span: Span) -> Option<Expr> {
+        self.advance();
+        if self.peek().kind == TokenKind::Move {
+            self.advance();
+        }
+        let value = Box::new(self.parse_cond_expr()?);
+        if !self.expect(TokenKind::LBrace, "'{'") {
+            return None;
+        }
+        let mut arms = vec![];
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let span = self.peek().span;
+            let mut name = self.parse_ident("expected pattern")?;
+            let owner = if self.peek().kind == TokenKind::Dot {
+                self.advance();
+                Some(std::mem::replace(
+                    &mut name,
+                    self.parse_ident("expected variant")?,
+                ))
+            } else {
+                None
+            };
+            let mut bindings = vec![];
+            if self.peek().kind == TokenKind::LParen {
+                self.advance();
+                while self.peek().kind != TokenKind::RParen {
+                    bindings.push(self.parse_ident("expected binding")?);
+                    if self.peek().kind != TokenKind::Comma {
+                        break;
+                    }
+                    self.advance();
+                }
+                self.expect(TokenKind::RParen, "')'");
+            }
+            if !self.expect(TokenKind::FatArrow, "'=>'") {
+                return None;
+            }
+            let body = if self.peek().kind == TokenKind::LBrace {
+                self.parse_block()?
+            } else {
+                vec![Stmt::ExprStmt {
+                    expr: self.parse_expr()?,
+                    _span: span,
+                }]
+            };
+            arms.push(Arm {
+                owner,
+                name,
+                bindings,
+                body,
+                span,
+            });
+            if matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semicolon) {
+                self.advance();
+            }
+        }
+        self.expect(TokenKind::RBrace, "'}'");
+        Some(Expr::Match { value, arms, span })
     }
 }

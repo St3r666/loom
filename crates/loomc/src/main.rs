@@ -1,3 +1,4 @@
+mod specialize;
 mod ast;
 mod checker;
 mod codegen;
@@ -13,7 +14,7 @@ use std::process::{Command, ExitCode};
 use ast::{diagnostics_to_json, json_escape, Diagnostic};
 use toolchain::{compile_c11, discover_c_compiler, make_scratch_dir, probe_capabilities, SanitizeMode};
 
-const VERSION: &str = "0.2.0-m1";
+const VERSION: &str = "0.3.0-m2";
 const GIT_REV: &str = env!("LOOM_GIT_REV");
 const SRC_FINGERPRINT: &str = env!("LOOM_SRC_FINGERPRINT");
 
@@ -118,7 +119,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     if json {
         println!(
-            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m1\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
+            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m2\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
             json_escape(VERSION),
             json_escape(GIT_REV),
             json_escape(SRC_FINGERPRINT),
@@ -721,5 +722,84 @@ fn main() -> int {
 "#;
         let err = check_str(src).unwrap_err();
         assert!(err.iter().any(|d| d.code == "E0206"), "got {:?}", err);
+    }
+
+    #[test]
+    fn match_checks_all_edges() {
+        let src = "enum E { A, B } fn pick(e: E) -> int {
+            match e { A => { return 1 }, B => { return 2 } }
+        } fn main() { print_int(pick(E.A)) }";
+        let c = check_str(src).unwrap();
+        assert!(c.contains("union {"));
+        let terminal = check_str(&src.replace("match e", "return match e")).unwrap();
+        assert!(!terminal.contains("= ;"));
+        for (arms, code) in [
+            ("A => {}", "E0301"),
+            ("A => {}, A => {}", "E0302"),
+            ("_ => {}, B => {}", "E0302"),
+            ("A => 1, B => false", "E0101"),
+        ] {
+            let src = format!("enum E {{ A, B }} fn main() {{ let x: int = match E.A {{ {arms} }} }}");
+            assert!(check_str(&src).unwrap_err().iter().any(|d| d.code == code));
+        }
+    }
+
+    #[test]
+    fn owned_match_merges_outer_moves() {
+        let src = "fn main() {
+            let a = box_new(5)
+            match Some(true) { Some(v) => { let b = a }, None => {} }
+            print_int(box_get(a))
+        }";
+        assert!(check_str(src).unwrap_err().iter().any(|d| d.code == "E0201"));
+    }
+
+    #[test]
+    fn propagation_checks_deferred_reads() {
+        let src = "fn f() -> Option[int] {
+            let a = box_new(5)
+            defer print_int(box_get(a))
+            let b = a
+            let v: Option[int] = None
+            let x = v?
+            return Some(x)
+        } fn main() {}";
+        assert!(check_str(src).unwrap_err().iter().any(|d| d.code == "E0201"));
+    }
+
+    #[test]
+    fn monomorphization_is_deterministic_and_reuses_instances() {
+        let src = "fn id[T](x: T) -> T { return x }
+            fn main() { if id(true) { print_int(id[int](id(5))) } }";
+        let c = check_str(src).unwrap();
+        assert_eq!(c, check_str(src).unwrap());
+        for name in ["LoomGen2_id_3_int", "LoomGen2_id_4_bool"] {
+            assert_eq!(c.matches(&format!("loom_fn_{name}(")).count(),
+                       if name.ends_with("int") { 4 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn owned_generic_result_changes_success_type() {
+        let src = "fn take[T](x: sink T) -> T { return x }
+            fn f(x: sink Result[BoxInt, String]) -> Result[int, String] {
+                let b = x?
+                return Ok(box_get(b))
+            }
+            fn main() { let r = f(take[Result[BoxInt, String]](Ok(box_new(7)))) }";
+        let c = check_str(src).unwrap();
+        assert!(c.contains("switch (v->f_tag)"));
+    }
+
+    #[test]
+    fn match_argument_respects_lexical_exclusivity() {
+        let src = "fn pair(x: inout int, y: int) {}
+            fn main() {
+                var x = 0
+                pair(inout x, match Some(1) { Some(x) => x, None => 0 })
+            }";
+        check_str(src).unwrap();
+        let conflict = src.replace("Some(x) => x", "Some(y) => { x = 2; y }");
+        assert!(check_str(&conflict).unwrap_err().iter().any(|d| d.code == "E0202"));
     }
 }

@@ -16,7 +16,12 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    pub fn new(code: &'static str, message: impl Into<String>, file: impl Into<String>, span: Span) -> Self {
+    pub fn new(
+        code: &'static str,
+        message: impl Into<String>,
+        file: impl Into<String>,
+        span: Span,
+    ) -> Self {
         Self {
             code,
             message: message.into(),
@@ -65,7 +70,11 @@ pub fn json_escape(s: &str) -> String {
 
 pub fn diagnostics_to_json(diags: &[Diagnostic]) -> String {
     let items: Vec<String> = diags.iter().map(Diagnostic::to_json).collect();
-    format!("{{\"ok\":{},\"diagnostics\":[{}]}}", diags.is_empty(), items.join(","))
+    format!(
+        "{{\"ok\":{},\"diagnostics\":[{}]}}",
+        diags.is_empty(),
+        items.join(",")
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -135,7 +144,25 @@ pub struct FieldDecl {
 }
 
 #[derive(Debug, Clone)]
+pub struct Variant {
+    pub name: String,
+    pub payload: Vec<Type>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Arm {
+    pub owner: Option<String>,
+    pub name: String,
+    pub bindings: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct StructDecl {
+    pub generics: Vec<String>,
+    pub variants: Vec<Variant>,
     pub name: String,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
@@ -150,6 +177,8 @@ pub struct MethodDecl {
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    // Explicit type applications shared by type and expression syntax.
+    pub applications: std::collections::BTreeMap<String, (String, Vec<Type>)>,
     pub functions: Vec<Func>,
     pub structs: Vec<StructDecl>,
     pub methods: Vec<MethodDecl>,
@@ -157,6 +186,7 @@ pub struct Program {
 
 #[derive(Debug, Clone)]
 pub struct Func {
+    pub generics: Vec<String>,
     pub name: String,
     pub params: Vec<Param>,
     pub ret: Type,
@@ -247,6 +277,22 @@ pub struct CallArg {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
+    Match {
+        value: Box<Expr>,
+        arms: Vec<Arm>,
+        span: Span,
+    },
+    Try {
+        value: Box<Expr>,
+        span: Span,
+    },
+    // Scoped, lowered expression. A non-unit result is moved out before cleanup.
+    Block {
+        body: Vec<Stmt>,
+        result: String,
+        ty: Type,
+        span: Span,
+    },
     IntLit(i64),
     BoolLit(bool),
     StringLit(String),
