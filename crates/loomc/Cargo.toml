@@ -1,0 +1,11 @@
+[package]
+name = "loomc"
+version = "0.1.0"
+edition = "2021"
+description = "Loom compiler (MVS + non-escaping borrows to strict C11)"
+
+[[bin]]
+name = "loomc"
+path = "src/main.rs"
+
+[dependencies]

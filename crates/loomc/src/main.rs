@@ -1,0 +1,719 @@
+mod ast;
+mod checker;
+mod codegen;
+mod lexer;
+mod parser;
+mod toolchain;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use ast::{diagnostics_to_json, json_escape, Diagnostic};
+use toolchain::{compile_c11, discover_c_compiler, make_scratch_dir, probe_capabilities, SanitizeMode};
+
+const VERSION: &str = "0.1.0-m0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        print_usage();
+        return ExitCode::from(2);
+    }
+
+    match args[0].as_str() {
+        "--version" | "-V" | "version" => {
+            println!("loomc {}", VERSION);
+            ExitCode::SUCCESS
+        }
+        "--help" | "-h" | "help" => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        "doctor" => cmd_doctor(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "emit-c" => cmd_emit_c(&args[1..]),
+        "build" => cmd_build(&args[1..]),
+        "run" => cmd_run(&args[1..]),
+        other => {
+            eprintln!("error: unknown command '{}'\n", other);
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage: loomc <command> [options]\n\
+         \n\
+         Commands:\n\
+           --version                                        Print compiler version\n\
+           doctor [--json] [--cc <path>]                    Inspect compiler and C11 toolchain\n\
+           check [--format text|json] <file.lm>             Parse, typecheck, and verify MVS safety\n\
+           emit-c [--format text|json] <file.lm> [-o out.c] Emit deterministic C11\n\
+           build [options] <file.lm> -o <out_bin>           Compile .lm to a native executable\n\
+           run [options] <file.lm> [-- <args...>]           Compile and run in a disposable temp dir"
+    );
+}
+
+fn cmd_doctor(args: &[String]) -> ExitCode {
+    let mut json = false;
+    let mut cc_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--cc" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --cc requires a path");
+                    return ExitCode::from(2);
+                }
+                cc_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unexpected flag '{}' for doctor", other);
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let exe = env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "loomc".to_string());
+    let cc = discover_c_compiler(cc_override.as_deref());
+
+    let (healthy, cc_kind, cc_path, probes) = match &cc {
+        Some(c) => {
+            let p = probe_capabilities(c);
+            (p.c11_strict, c.kind_name(), c.display_path(), p)
+        }
+        None => (
+            false,
+            "none",
+            String::new(),
+            toolchain::SanitizerProbes {
+                c11_strict: false,
+                address: false,
+                undefined: false,
+                thread: false,
+                rtc: false,
+            },
+        ),
+    };
+
+    if json {
+        println!(
+            "{{\"version\":\"{}\",\"milestone\":\"m0\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
+            json_escape(VERSION),
+            json_escape(&exe),
+            healthy,
+            cc.is_some(),
+            json_escape(cc_kind),
+            json_escape(&cc_path),
+            probes.c11_strict,
+            probes.address,
+            probes.undefined,
+            probes.thread,
+            probes.rtc
+        );
+    } else {
+        println!("loomc: {} ({})", VERSION, exe);
+        println!(
+            "c_compiler: {} ({}) c11_strict={}",
+            cc_kind,
+            if cc_path.is_empty() { "not found" } else { &cc_path },
+            probes.c11_strict
+        );
+        println!(
+            "sanitizers: address={} undefined={} thread={} rtc={}",
+            probes.address, probes.undefined, probes.thread, probes.rtc
+        );
+        println!("status: {}", if healthy { "ok" } else { "degraded" });
+    }
+
+    if healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    }
+}
+
+fn compile_source(file_path: &Path) -> Result<(String, Vec<Diagnostic>), (ExitCode, String)> {
+    let source = match fs::read(file_path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                let d = Diagnostic::new(
+                    "E0001",
+                    "source file is not valid UTF-8",
+                    file_path.display().to_string(),
+                    ast::Span { line: 1, col: 1 },
+                );
+                return Ok((String::new(), vec![d]));
+            }
+        },
+        Err(e) => {
+            return Err((
+                ExitCode::from(2),
+                format!("error: failed to read '{}': {}", file_path.display(), e),
+            ));
+        }
+    };
+
+    let display_name = file_path.display().to_string();
+    let tokens = match lexer::lex(&source, &display_name) {
+        Ok(t) => t,
+        Err(diags) => return Ok((String::new(), diags)),
+    };
+    let program = match parser::parse(&tokens, &display_name) {
+        Ok(p) => p,
+        Err(diags) => return Ok((String::new(), diags)),
+    };
+    let sigs = match checker::check(&program, &display_name) {
+        Ok(s) => s,
+        Err(diags) => return Ok((String::new(), diags)),
+    };
+    let c_code = codegen::emit_c11(&program, &sigs);
+    Ok((c_code, Vec::new()))
+}
+
+fn emit_diagnostics(diags: &[Diagnostic], format: OutputFormat) {
+    match format {
+        OutputFormat::Text => {
+            for d in diags {
+                eprintln!("{}", d.format_text());
+            }
+        }
+        OutputFormat::Json => {
+            println!("{}", diagnostics_to_json(diags));
+        }
+    }
+}
+
+fn parse_format_flag(val: &str) -> Result<OutputFormat, String> {
+    match val {
+        "text" => Ok(OutputFormat::Text),
+        "json" => Ok(OutputFormat::Json),
+        other => Err(format!("invalid --format '{}': expected 'text' or 'json'", other)),
+    }
+}
+
+fn cmd_check(args: &[String]) -> ExitCode {
+    let mut format = OutputFormat::Text;
+    let mut file: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires 'text' or 'json'");
+                    return ExitCode::from(2);
+                }
+                match parse_format_flag(&args[i + 1]) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option '{}' for check", arg);
+                return ExitCode::from(2);
+            }
+            arg => {
+                if file.is_some() {
+                    eprintln!("error: unexpected extra argument '{}'", arg);
+                    return ExitCode::from(2);
+                }
+                file = Some(PathBuf::from(arg));
+                i += 1;
+            }
+        }
+    }
+    let Some(file_path) = file else {
+        eprintln!("error: check requires a <file.lm> path");
+        return ExitCode::from(2);
+    };
+
+    match compile_source(&file_path) {
+        Err((code, msg)) => {
+            eprintln!("{}", msg);
+            code
+        }
+        Ok((_, diags)) => {
+            if diags.is_empty() {
+                if format == OutputFormat::Json {
+                    println!("{{\"ok\":true,\"diagnostics\":[]}}");
+                }
+                ExitCode::SUCCESS
+            } else {
+                emit_diagnostics(&diags, format);
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+fn cmd_emit_c(args: &[String]) -> ExitCode {
+    let mut format = OutputFormat::Text;
+    let mut file: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires 'text' or 'json'");
+                    return ExitCode::from(2);
+                }
+                match parse_format_flag(&args[i + 1]) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "-o" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: -o requires an output path");
+                    return ExitCode::from(2);
+                }
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option '{}' for emit-c", arg);
+                return ExitCode::from(2);
+            }
+            arg => {
+                if file.is_some() {
+                    eprintln!("error: unexpected extra argument '{}'", arg);
+                    return ExitCode::from(2);
+                }
+                file = Some(PathBuf::from(arg));
+                i += 1;
+            }
+        }
+    }
+    let Some(file_path) = file else {
+        eprintln!("error: emit-c requires a <file.lm> path");
+        return ExitCode::from(2);
+    };
+
+    match compile_source(&file_path) {
+        Err((code, msg)) => {
+            eprintln!("{}", msg);
+            code
+        }
+        Ok((c_code, diags)) => {
+            if !diags.is_empty() {
+                emit_diagnostics(&diags, format);
+                return ExitCode::from(1);
+            }
+            if let Some(p) = out_path {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            eprintln!("error: failed to create output directory: {}", e);
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                if let Err(e) = fs::write(&p, c_code) {
+                    eprintln!("error: failed to write '{}': {}", p.display(), e);
+                    return ExitCode::from(2);
+                }
+            } else {
+                print!("{}", c_code);
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn cmd_build(args: &[String]) -> ExitCode {
+    let mut format = OutputFormat::Text;
+    let mut file: Option<PathBuf> = None;
+    let mut out_bin: Option<PathBuf> = None;
+    let mut cc_override: Option<String> = None;
+    let mut sanitize = SanitizeMode::None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires 'text' or 'json'");
+                    return ExitCode::from(2);
+                }
+                match parse_format_flag(&args[i + 1]) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "-o" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: -o requires an output binary path");
+                    return ExitCode::from(2);
+                }
+                out_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--cc" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --cc requires a compiler path");
+                    return ExitCode::from(2);
+                }
+                cc_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--sanitize" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --sanitize requires a mode");
+                    return ExitCode::from(2);
+                }
+                match SanitizeMode::parse(&args[i + 1]) {
+                    Ok(m) => sanitize = m,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option '{}' for build", arg);
+                return ExitCode::from(2);
+            }
+            arg => {
+                if file.is_some() {
+                    eprintln!("error: unexpected extra argument '{}'", arg);
+                    return ExitCode::from(2);
+                }
+                file = Some(PathBuf::from(arg));
+                i += 1;
+            }
+        }
+    }
+
+    let Some(file_path) = file else {
+        eprintln!("error: build requires a <file.lm> path");
+        return ExitCode::from(2);
+    };
+    let Some(out_bin_path) = out_bin else {
+        eprintln!("error: build requires -o <out_bin>");
+        return ExitCode::from(2);
+    };
+
+    let c_code = match compile_source(&file_path) {
+        Err((code, msg)) => {
+            eprintln!("{}", msg);
+            return code;
+        }
+        Ok((c, diags)) => {
+            if !diags.is_empty() {
+                emit_diagnostics(&diags, format);
+                return ExitCode::from(1);
+            }
+            c
+        }
+    };
+
+    let Some(cc) = discover_c_compiler(cc_override.as_deref()) else {
+        eprintln!("error: no supported C11 compiler found (run 'loomc doctor' for details)");
+        return ExitCode::from(2);
+    };
+
+    if let Some(parent) = out_bin_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                eprintln!("error: failed to create output directory: {}", e);
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let scratch = match make_scratch_dir("build") {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(2);
+        }
+    };
+    let c_path = scratch.join("main.c");
+    if let Err(e) = fs::write(&c_path, c_code) {
+        let _ = fs::remove_dir_all(&scratch);
+        eprintln!("error: failed to write temporary C file: {}", e);
+        return ExitCode::from(2);
+    }
+
+    let res = compile_c11(&cc, &c_path, &out_bin_path, &scratch, sanitize);
+    let _ = fs::remove_dir_all(&scratch);
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_run(args: &[String]) -> ExitCode {
+    let mut format = OutputFormat::Text;
+    let mut file: Option<PathBuf> = None;
+    let mut cc_override: Option<String> = None;
+    let mut sanitize = SanitizeMode::None;
+    let mut prog_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                prog_args.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires 'text' or 'json'");
+                    return ExitCode::from(2);
+                }
+                match parse_format_flag(&args[i + 1]) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--cc" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --cc requires a compiler path");
+                    return ExitCode::from(2);
+                }
+                cc_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--sanitize" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --sanitize requires a mode");
+                    return ExitCode::from(2);
+                }
+                match SanitizeMode::parse(&args[i + 1]) {
+                    Ok(m) => sanitize = m,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option '{}' for run", arg);
+                return ExitCode::from(2);
+            }
+            arg => {
+                if file.is_some() {
+                    eprintln!("error: unexpected extra argument '{}'", arg);
+                    return ExitCode::from(2);
+                }
+                file = Some(PathBuf::from(arg));
+                i += 1;
+            }
+        }
+    }
+
+    let Some(file_path) = file else {
+        eprintln!("error: run requires a <file.lm> path");
+        return ExitCode::from(2);
+    };
+
+    let c_code = match compile_source(&file_path) {
+        Err((code, msg)) => {
+            eprintln!("{}", msg);
+            return code;
+        }
+        Ok((c, diags)) => {
+            if !diags.is_empty() {
+                emit_diagnostics(&diags, format);
+                return ExitCode::from(1);
+            }
+            c
+        }
+    };
+
+    let Some(cc) = discover_c_compiler(cc_override.as_deref()) else {
+        eprintln!("error: no supported C11 compiler found (run 'loomc doctor' for details)");
+        return ExitCode::from(2);
+    };
+
+    let scratch = match make_scratch_dir("run") {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(2);
+        }
+    };
+    let c_path = scratch.join("main.c");
+    let bin_name = if cfg!(windows) { "loom_prog.exe" } else { "loom_prog" };
+    let bin_path = scratch.join(bin_name);
+
+    if let Err(e) = fs::write(&c_path, c_code) {
+        let _ = fs::remove_dir_all(&scratch);
+        eprintln!("error: failed to write temporary C file: {}", e);
+        return ExitCode::from(2);
+    }
+
+    if let Err(e) = compile_c11(&cc, &c_path, &bin_path, &scratch, sanitize) {
+        let _ = fs::remove_dir_all(&scratch);
+        eprintln!("error: {}", e);
+        return ExitCode::from(2);
+    }
+
+    let status = Command::new(&bin_path).args(&prog_args).status();
+    let _ = fs::remove_dir_all(&scratch);
+
+    match status {
+        Ok(s) => {
+            let code = s.code().unwrap_or(1);
+            ExitCode::from((code & 0xff) as u8)
+        }
+        Err(e) => {
+            eprintln!("error: failed to execute compiled binary: {}", e);
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_str(src: &str) -> Result<String, Vec<Diagnostic>> {
+        let tokens = lexer::lex(src, "test.lm")?;
+        let program = parser::parse(&tokens, "test.lm")?;
+        let sigs = checker::check(&program, "test.lm")?;
+        Ok(codegen::emit_c11(&program, &sigs))
+    }
+
+    #[test]
+    fn valid_borrow_inout_and_move() {
+        let src = r#"
+fn read_b(b: BoxInt) -> int {
+    return box_get(b)
+}
+fn add_b(b: inout BoxInt, delta: int) {
+    let cur = box_get(b)
+    box_set(inout b, cur + delta)
+}
+fn take_b(b: sink BoxInt) -> int {
+    return box_get(b)
+}
+fn main() -> int {
+    var b = box_new(10)
+    let x = read_b(b)
+    add_b(inout b, 5)
+    let y = take_b(move b)
+    print_int(x + y)
+    return 0
+}
+"#;
+        let c = check_str(src).expect("should compile");
+        assert!(c.contains("loom_box_int_drop"));
+    }
+
+    #[test]
+    fn rejects_use_after_move() {
+        let src = r#"
+fn consume(b: sink BoxInt) -> int { return box_get(b) }
+fn main() -> int {
+    let b = box_new(1)
+    let a = consume(move b)
+    let c = box_get(b)
+    return a + c
+}
+"#;
+        let err = check_str(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0201"), "got {:?}", err);
+    }
+
+    #[test]
+    fn rejects_exclusivity_violation() {
+        let src = r#"
+fn both(a: inout BoxInt, b: inout BoxInt) {
+    box_set(inout a, 1)
+    box_set(inout b, 2)
+}
+fn main() -> int {
+    var x = box_new(0)
+    both(inout x, inout x)
+    return 0
+}
+"#;
+        let err = check_str(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0202"), "got {:?}", err);
+    }
+
+    #[test]
+    fn rejects_in_and_inout_alias() {
+        let src = r#"
+fn mix(a: BoxInt, b: inout BoxInt) {
+    let v = box_get(a)
+    box_set(inout b, v + 1)
+}
+fn main() -> int {
+    var x = box_new(1)
+    mix(x, inout x)
+    return 0
+}
+"#;
+        let err = check_str(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0202"), "got {:?}", err);
+    }
+
+    #[test]
+    fn rejects_immutable_inout() {
+        let src = r#"
+fn main() -> int {
+    let x = box_new(1)
+    box_set(inout x, 2)
+    return 0
+}
+"#;
+        let err = check_str(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0205"), "got {:?}", err);
+    }
+
+    #[test]
+    fn rejects_missing_move_marker() {
+        let src = r#"
+fn take(b: sink BoxInt) -> int { return box_get(b) }
+fn main() -> int {
+    let x = box_new(1)
+    return take(x)
+}
+"#;
+        let err = check_str(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0206"), "got {:?}", err);
+    }
+}
