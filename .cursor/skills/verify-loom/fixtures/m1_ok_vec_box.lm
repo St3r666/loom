@@ -1,0 +1,19 @@
+fn main() -> int {
+    var boxes = Vec[BoxInt].new()
+    let a = box_new(1)
+    let b = box_new(2)
+    boxes.push(move a)
+    boxes.push(move b)
+    print_int(boxes.len())
+    for bx in boxes {
+        print_int(box_get(bx))
+    }
+    boxes[0] = box_new(7)
+    print_int(box_get(boxes[0]))
+    var total = 0
+    for bx in boxes {
+        total = total + box_get(bx)
+    }
+    print_int(total)
+    return 0
+}

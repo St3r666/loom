@@ -1,0 +1,12 @@
+fn consume_vec(v: sink Vec[int]) -> int {
+    return v.len()
+}
+
+fn main() -> int {
+    var v = Vec[int].new()
+    v.push(1)
+    for x in v {
+        print_int(consume_vec(move v))
+    }
+    return 0
+}

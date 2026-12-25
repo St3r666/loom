@@ -1,0 +1,22 @@
+fn main() -> int {
+    var x = 0
+    if true {
+        let a = box_new(1)
+        defer print_int(x)
+        defer x = x + 100
+        x = 1
+    }
+    print_int(x)
+    if true {
+        let b = box_new(2)
+        defer print_int(202)
+    }
+    if true {
+        let c = box_new(3)
+        defer {
+            print_int(box_get(c))
+        }
+        print_int(99)
+    }
+    return 0
+}

@@ -1,0 +1,7 @@
+fn bad(x: inout BoxInt) -> inout BoxInt {
+    return x
+}
+
+fn main() -> int {
+    return 0
+}

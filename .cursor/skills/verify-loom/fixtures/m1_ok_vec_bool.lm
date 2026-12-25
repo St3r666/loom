@@ -1,0 +1,23 @@
+fn main() -> int {
+    var flags = Vec[bool].new()
+    flags.push(true)
+    flags.push(false)
+    print_int(flags.len())
+    if flags[0] {
+        print_int(1)
+    }
+    if flags[1] {
+        print_int(2)
+    } else {
+        print_int(3)
+    }
+    flags[1] = true
+    var count = 0
+    for f in flags {
+        if f {
+            count = count + 1
+        }
+    }
+    print_int(count)
+    return 0
+}

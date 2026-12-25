@@ -1,0 +1,8 @@
+fn consume(b: sink BoxInt) -> int {
+    return box_get(b)
+}
+
+fn main() -> int {
+    var b: BoxInt
+    return consume(move b)
+}

@@ -1,0 +1,4 @@
+fn main() -> int {
+    var b: BoxInt
+    return box_get(b)
+}

@@ -1,0 +1,20 @@
+fn main() -> int {
+    var v = Vec[int].new()
+    v.push(10)
+    v.push(20)
+    v.push(30)
+    print_int(v.len())
+    v[1] = 200
+    print_int(v[0] + v[1] + v[2])
+    var total = 0
+    for x in v {
+        total = total + x
+    }
+    print_int(total)
+    if v.is_empty() {
+        print_int(1)
+    } else {
+        print_int(0)
+    }
+    return 0
+}

@@ -211,11 +211,47 @@ def check_skill_structure() -> dict[str, Any]:
         "m0_fail_immutable_inout.lm",
         "m0_fail_missing_call_marker.lm",
         "m0_fail_type_mismatch.lm",
-        "m0_fail_future_milestone_struct.lm",
+        "m0_fail_future_milestone_enum.lm",
         "m0_fuzz_deep_nesting.lm",
         "m0_trap_signed_overflow.lm",
         "m0_trap_div_by_zero.lm",
         "m0_trap_int_min_neg.lm",
+        "m1_ok_struct_disjoint.lm",
+        "m1_ok_nested_drop.lm",
+        "m1_ok_definite_init.lm",
+        "m1_ok_defer_lifo.lm",
+        "m1_ok_defer_return.lm",
+        "m1_ok_defer_break_continue.lm",
+        "m1_ok_while_cond_temp.lm",
+        "m1_ok_string_ops.lm",
+        "m1_ok_vec_int.lm",
+        "m1_ok_vec_bool.lm",
+        "m1_ok_vec_string.lm",
+        "m1_ok_vec_box.lm",
+        "m1_ok_vec_struct.lm",
+        "m1_trap_vec_oob_index.lm",
+        "m1_trap_vec_oob_negative.lm",
+        "m1_fail_excl_whole_field.lm",
+        "m1_fail_excl_same_field.lm",
+        "m1_fail_excl_in_whole_inout_field.lm",
+        "m1_fail_excl_in_field_inout_whole.lm",
+        "m1_fail_method_inout_excl.lm",
+        "m1_fail_for_push.lm",
+        "m1_fail_for_move.lm",
+        "m1_fail_for_assign.lm",
+        "m1_fail_escape_struct_field.lm",
+        "m1_fail_escape_return_in.lm",
+        "m1_fail_escape_return_inout.lm",
+        "m1_fail_escape_move_field_in.lm",
+        "m1_fail_escape_move_field_inout.lm",
+        "m1_fail_immutable_field_assign.lm",
+        "m1_fail_immutable_inout_self.lm",
+        "m1_fail_init_read.lm",
+        "m1_fail_init_borrow.lm",
+        "m1_fail_init_move.lm",
+        "m1_fail_init_one_branch.lm",
+        "m1_fail_break_outside_loop.lm",
+        "m1_fail_continue_outside_loop.lm",
     ]
     for fx in required_fixtures:
         if not (FIXTURES_DIR / fx).is_file():
@@ -279,7 +315,7 @@ def run_doctor_probe(loomc_override: str | None) -> dict[str, Any]:
     version_str = ""
     loomc_doc: dict[str, Any] = {
         "ok": False,
-        "milestone": "m0",
+        "milestone": "m1",
         "git_rev": "",
         "source_fingerprint": "",
         "c_compiler": {"found": False, "kind": "none", "path": "", "c11_strict": False},
@@ -433,6 +469,7 @@ def eval_positive_run(
     extra_env: dict[str, str] | None = None,
     expected_stderr_substr: str | None = None,
     drop_expect: tuple[int, list[int] | None] | None = None,
+    milestone: str = "m0",
 ) -> dict[str, Any]:
     cmd = [str(loomc), "run"] + (extra_args or []) + [str(fixture)]
     res = run_subprocess(cmd, extra_env=extra_env)
@@ -459,7 +496,7 @@ def eval_positive_run(
         "id": case_id,
         "feature": feature,
         "entry_point": entry_point,
-        "milestone": "m0",
+        "milestone": milestone,
         "status": status,
         "command": cmd,
         "exit_code": res["exit_code"],
@@ -480,6 +517,7 @@ def eval_negative_check(
     entry_point: str,
     fixture: Path,
     expected_code: str,
+    milestone: str = "m0",
 ) -> dict[str, Any]:
     cmd = [str(loomc), "check", "--format", "json", str(fixture)]
     res = run_subprocess(cmd)
@@ -509,7 +547,7 @@ def eval_negative_check(
         "id": case_id,
         "feature": feature,
         "entry_point": entry_point,
-        "milestone": "m0",
+        "milestone": milestone,
         "status": status,
         "command": cmd,
         "exit_code": res["exit_code"],
@@ -559,7 +597,7 @@ def run_feature_cases(
     scratch_dir: Path,
 ) -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
-    active_m = doctor_data.get("active_milestone", "m0")
+    active_m = doctor_data.get("active_milestone", "m1")
     sanitizers = doctor_data.get("loomc_doctor", {}).get("sanitizers", {})
     checkout_fp = doctor_data.get("checkout_source_fingerprint", "")
 
@@ -578,7 +616,7 @@ def run_feature_cases(
             short_fp = checkout_fp[:16]
             ok = (
                 res["exit_code"] == 0
-                and ver_out.startswith("loomc 0.1.0-m0 (rev ")
+                and ver_out.startswith("loomc 0.2.0-m1 (rev ")
                 and f"fp {short_fp})" in ver_out
             )
             cases.append({
@@ -909,16 +947,197 @@ def run_feature_cases(
             })
 
         if include("m1"):
-            cases.append(
-                make_gated_case(
-                    run_dir,
+            m1_positive = [
+                (
                     "mvs-m1-struct-disjoint-and-escape",
-                    feature,
-                    "loomc check/run (M1 struct & defer)",
-                    "m1",
-                    f"active compiler milestone is {active_m}; M1 struct/defer not yet implemented",
+                    "LOOM_TRACE_DROPS=1 loomc run (M1 structs, methods, disjoint path fields, move path)",
+                    "m1_ok_struct_disjoint.lm",
+                    "9\n16\n25\n2\n2\n4\n2\n30\n40",
+                    (4, [2, 1, 3, 4]),
+                ),
+                (
+                    "mvs-m1-nested-drop-order",
+                    "LOOM_TRACE_DROPS=1 loomc run (recursive reverse-field drop order)",
+                    "m1_ok_nested_drop.lm",
+                    "7\n3\ndeep\n5",
+                    (3, [1, 3, 2]),
+                ),
+                (
+                    "mvs-m1-definite-init",
+                    "LOOM_TRACE_DROPS=1 loomc run (definite init both branches & deferred let)",
+                    "m1_ok_definite_init.lm",
+                    "11\n7\n9",
+                    (1, [1]),
+                ),
+                (
+                    "mvs-m1-defer-lifo",
+                    "LOOM_TRACE_DROPS=1 loomc run (defer LIFO before owned drops)",
+                    "m1_ok_defer_lifo.lm",
+                    "101\n101\n202\n99\n3",
+                    (3, [1, 2, 3]),
+                ),
+                (
+                    "mvs-m1-defer-return",
+                    "LOOM_TRACE_DROPS=1 loomc run (defer on early return before drops)",
+                    "m1_ok_defer_return.lm",
+                    "55\n5\n7",
+                    (1, [1]),
+                ),
+                (
+                    "mvs-m1-defer-break-continue",
+                    "LOOM_TRACE_DROPS=1 loomc run (defer & drops on break/continue)",
+                    "m1_ok_defer_break_continue.lm",
+                    "11\n22\n0",
+                    (3, [1, 2, 3]),
+                ),
+                (
+                    "mvs-m1-while-cond-temp",
+                    "LOOM_TRACE_DROPS=1 loomc run (while condition temp per iteration)",
+                    "m1_ok_while_cond_temp.lm",
+                    "0\n1\n2\n9",
+                    (4, [1, 2, 3, 4]),
+                ),
+                (
+                    "mvs-m1-string-ops",
+                    "LOOM_TRACE_DROPS=1 loomc run (String literal/escapes/methods/+ /== /println)",
+                    "m1_ok_string_ops.lm",
+                    "Hello, there\nhi there\nhi\nesc:\n\t\"\\\n\n5\n1\n2\n3\n8",
+                    (11, [5, 7, 9, 10, 11, 8, 6, 4, 3, 2, 1]),
+                ),
+                (
+                    "mvs-m1-vec-int",
+                    "LOOM_TRACE_DROPS=1 loomc run (Vec[int] push/index/set/for/drop)",
+                    "m1_ok_vec_int.lm",
+                    "3\n240\n240\n0",
+                    (1, [1]),
+                ),
+                (
+                    "mvs-m1-vec-bool",
+                    "LOOM_TRACE_DROPS=1 loomc run (Vec[bool] push/index/set/for/drop)",
+                    "m1_ok_vec_bool.lm",
+                    "2\n1\n3\n2",
+                    (1, [1]),
+                ),
+                (
+                    "mvs-m1-vec-string",
+                    "LOOM_TRACE_DROPS=1 loomc run (Vec[String] move push, reverse element drop)",
+                    "m1_ok_vec_string.lm",
+                    "2\nalpha\n9",
+                    (3, [3, 2, 1]),
+                ),
+                (
+                    "mvs-m1-vec-box",
+                    "LOOM_TRACE_DROPS=1 loomc run (Vec[BoxInt] push/index set old-element drop)",
+                    "m1_ok_vec_box.lm",
+                    "2\n1\n2\n7\n9",
+                    (4, [2, 3, 4, 1]),
+                ),
+                (
+                    "mvs-m1-vec-struct",
+                    "LOOM_TRACE_DROPS=1 loomc run (Vec[struct] with String field reverse drop)",
+                    "m1_ok_vec_struct.lm",
+                    "2\none\ntwo\n3",
+                    (3, [3, 2, 1]),
+                ),
+            ]
+            for cid, entry, fx_name, out, drop_expect in m1_positive:
+                cases.append(
+                    eval_positive_run(
+                        loomc,
+                        run_dir,
+                        cid,
+                        feature,
+                        entry,
+                        FIXTURES_DIR / fx_name,
+                        expected_stdout=out,
+                        expected_exit=0,
+                        extra_env={"LOOM_TRACE_DROPS": "1"},
+                        drop_expect=drop_expect,
+                        milestone="m1",
+                    )
                 )
-            )
+            for cid, fx_name in (
+                ("mvs-m1-trap-vec-oob-index", "m1_trap_vec_oob_index.lm"),
+                ("mvs-m1-trap-vec-oob-negative", "m1_trap_vec_oob_negative.lm"),
+            ):
+                cases.append(
+                    eval_positive_run(
+                        loomc,
+                        run_dir,
+                        cid,
+                        feature,
+                        "loomc run (Vec bounds trap exit 102)",
+                        FIXTURES_DIR / fx_name,
+                        expected_stdout="",
+                        expected_exit=102,
+                        expected_stderr_substr="loom: index out of bounds",
+                        milestone="m1",
+                    )
+                )
+            m1_negative = [
+                ("mvs-m1-reject-excl-whole-field", "m1_fail_excl_whole_field.lm", "E0202"),
+                ("mvs-m1-reject-excl-same-field", "m1_fail_excl_same_field.lm", "E0202"),
+                (
+                    "mvs-m1-reject-excl-in-whole-inout-field",
+                    "m1_fail_excl_in_whole_inout_field.lm",
+                    "E0202",
+                ),
+                (
+                    "mvs-m1-reject-excl-in-field-inout-whole",
+                    "m1_fail_excl_in_field_inout_whole.lm",
+                    "E0202",
+                ),
+                ("mvs-m1-reject-method-inout-excl", "m1_fail_method_inout_excl.lm", "E0202"),
+                ("mvs-m1-reject-for-push", "m1_fail_for_push.lm", "E0202"),
+                ("mvs-m1-reject-for-move", "m1_fail_for_move.lm", "E0202"),
+                ("mvs-m1-reject-for-assign", "m1_fail_for_assign.lm", "E0202"),
+                ("mvs-m1-reject-escape-struct-field", "m1_fail_escape_struct_field.lm", "E0203"),
+                ("mvs-m1-reject-escape-return-in", "m1_fail_escape_return_in.lm", "E0203"),
+                ("mvs-m1-reject-escape-return-inout", "m1_fail_escape_return_inout.lm", "E0203"),
+                (
+                    "mvs-m1-reject-escape-move-field-in",
+                    "m1_fail_escape_move_field_in.lm",
+                    "E0203",
+                ),
+                (
+                    "mvs-m1-reject-escape-move-field-inout",
+                    "m1_fail_escape_move_field_inout.lm",
+                    "E0203",
+                ),
+                (
+                    "mvs-m1-reject-immutable-field-assign",
+                    "m1_fail_immutable_field_assign.lm",
+                    "E0205",
+                ),
+                (
+                    "mvs-m1-reject-immutable-inout-self",
+                    "m1_fail_immutable_inout_self.lm",
+                    "E0205",
+                ),
+                ("mvs-m1-reject-init-read", "m1_fail_init_read.lm", "E0204"),
+                ("mvs-m1-reject-init-borrow", "m1_fail_init_borrow.lm", "E0204"),
+                ("mvs-m1-reject-init-move", "m1_fail_init_move.lm", "E0204"),
+                ("mvs-m1-reject-init-one-branch", "m1_fail_init_one_branch.lm", "E0204"),
+                ("mvs-m1-reject-break-outside-loop", "m1_fail_break_outside_loop.lm", "E0002"),
+                (
+                    "mvs-m1-reject-continue-outside-loop",
+                    "m1_fail_continue_outside_loop.lm",
+                    "E0002",
+                ),
+            ]
+            for cid, fx_name, code in m1_negative:
+                cases.append(
+                    eval_negative_check(
+                        loomc,
+                        run_dir,
+                        cid,
+                        feature,
+                        f"loomc check --format json ({code})",
+                        FIXTURES_DIR / fx_name,
+                        code,
+                        milestone="m1",
+                    )
+                )
 
     elif feature == "types-and-errors":
         if include("m0"):
@@ -940,7 +1159,7 @@ def run_feature_cases(
                     "types-honest-milestone-gate",
                     feature,
                     "loomc check --format json (E0501)",
-                    FIXTURES_DIR / "m0_fail_future_milestone_struct.lm",
+                    FIXTURES_DIR / "m0_fail_future_milestone_enum.lm",
                     "E0501",
                 )
             )
@@ -958,23 +1177,24 @@ def run_feature_cases(
                 )
 
     elif feature == "concurrency-and-races":
-        for cid in (
-            "conc-m3-chan-ownership",
-            "conc-m3-scope-read-borrow",
-            "conc-m3-reject-race-capture",
-            "conc-m3-select-and-close",
-            "conc-m3-tsan-stress",
-        ):
-            cases.append(
-                make_gated_case(
-                    run_dir,
-                    cid,
-                    feature,
-                    f"loomc check/run ({cid})",
-                    "m3",
-                    f"active compiler milestone is {active_m}; M3 scope/spawn/chan/select not yet implemented",
+        if include("m3"):
+            for cid in (
+                "conc-m3-chan-ownership",
+                "conc-m3-scope-read-borrow",
+                "conc-m3-reject-race-capture",
+                "conc-m3-select-and-close",
+                "conc-m3-tsan-stress",
+            ):
+                cases.append(
+                    make_gated_case(
+                        run_dir,
+                        cid,
+                        feature,
+                        f"loomc check/run ({cid})",
+                        "m3",
+                        f"active compiler milestone is {active_m}; M3 scope/spawn/chan/select not yet implemented",
+                    )
                 )
-            )
 
     elif feature == "c11-sanitizers-and-ub":
         if include("m0"):
@@ -1482,7 +1702,7 @@ def make_stale_fingerprint_shim(scratch: Path, doctor_data: dict[str, Any]) -> P
         py_helper.write_text(
             "import sys\n"
             "if '--version' in sys.argv:\n"
-            "    print('loomc 0.1.0-m0 (rev fake, fp 0000000000000000)')\n"
+            "    print('loomc 0.2.0-m1 (rev fake, fp 0000000000000000)')\n"
             "elif 'doctor' in sys.argv:\n"
             f"    print({doc_json!r})\n",
             encoding="utf-8",
@@ -1495,7 +1715,7 @@ def make_stale_fingerprint_shim(scratch: Path, doctor_data: dict[str, Any]) -> P
             f"#!{sys.executable}\n"
             "import sys\n"
             "if '--version' in sys.argv:\n"
-            "    print('loomc 0.1.0-m0 (rev fake, fp 0000000000000000)')\n"
+            "    print('loomc 0.2.0-m1 (rev fake, fp 0000000000000000)')\n"
             "elif 'doctor' in sys.argv:\n"
             f"    print({doc_json!r})\n",
             encoding="utf-8",
@@ -1878,9 +2098,13 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     sab_stdout = ""
     if emit_res["exit_code"] == 0 and sab_c.is_file():
         c_src = sab_c.read_text(encoding="utf-8")
-        needle = "loom_box_int_drop(&loom_v_c);"
-        if needle in c_src:
-            sab_c.write_text(c_src.replace(needle, "/* sabotaged missing drop */", 1), encoding="utf-8")
+        needle_match = re.search(r"loom_box_int_drop\(&loom_v_c(?:_\d+)?\);", c_src)
+        needle = needle_match.group(0) if needle_match else "loom_box_int_drop(&loom_v_c);"
+        if needle_match:
+            sab_c.write_text(
+                c_src[: needle_match.start()] + "/* sabotaged missing drop */" + c_src[needle_match.end() :],
+                encoding="utf-8",
+            )
             sab_bin = sabotage_dir / f"sabotaged{exe_suffix()}"
             if compile_raw_c_for_self_check(doctor_data, sab_c, sab_bin, sabotage_dir):
                 run_res = run_subprocess([str(sab_bin)], cwd=sabotage_dir, extra_env={"LOOM_TRACE_DROPS": "1"})
@@ -1938,7 +2162,7 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
                     "run_id": target_dir.name,
                     "timestamp_utc": utc_now(),
                     "git_commit": doctor_data["git"]["commit"],
-                    "loomc_version": doctor_data["loomc_version"] or "0.1.0-m0",
+                    "loomc_version": doctor_data["loomc_version"] or "0.2.0-m1",
                     "milestone": milestone_val,
                     "status": "PASS",
                     "doctor_artifact": "doctor.json",
@@ -2099,7 +2323,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_feat.set_defaults(func=cmd_run_feature)
 
     p_suite = sub.add_parser("run-suite", help="Run all mapped features for a milestone")
-    p_suite.add_argument("--milestone", choices=["m0", "m1", "m2", "m3", "m4", "all"], default="m0")
+    p_suite.add_argument("--milestone", choices=["m0", "m1", "m2", "m3", "m4", "all"], default=None)
     p_suite.add_argument("--run-id", default=None)
     p_suite.add_argument("--loomc", default=None)
     p_suite.set_defaults(func=cmd_run_suite)

@@ -1,0 +1,6 @@
+fn main() -> int {
+    var v = Vec[int].new()
+    v.push(1)
+    v[-1] = 5
+    return 0
+}

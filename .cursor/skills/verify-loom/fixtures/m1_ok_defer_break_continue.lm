@@ -1,0 +1,19 @@
+fn main() -> int {
+    var i = 0
+    var total = 0
+    while i < 5 {
+        let b = box_new(i)
+        i = i + 1
+        if i == 2 {
+            defer print_int(11)
+            continue
+        }
+        if i == 3 {
+            defer print_int(22)
+            break
+        }
+        total = total + box_get(b)
+    }
+    print_int(total)
+    return 0
+}

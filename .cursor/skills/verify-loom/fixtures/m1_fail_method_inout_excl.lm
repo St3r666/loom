@@ -1,0 +1,13 @@
+struct Pair { a: BoxInt, b: BoxInt }
+
+impl Pair {
+    fn merge(inout self, other: BoxInt) {
+        box_set(inout self.a, box_get(other))
+    }
+}
+
+fn main() -> int {
+    var pair = Pair { a: box_new(1), b: box_new(2) }
+    pair.merge(pair.a)
+    return 0
+}

@@ -1,0 +1,15 @@
+fn main() -> int {
+    var names = Vec[String].new()
+    let a = "alpha"
+    let b = "beta"
+    names.push(move a)
+    names.push(move b)
+    print_int(names.len())
+    println(names[0])
+    var total = 0
+    for s in names {
+        total = total + s.len()
+    }
+    print_int(total)
+    return 0
+}

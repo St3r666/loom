@@ -1,0 +1,56 @@
+struct Point { x: int, y: int }
+
+impl Point {
+    fn sum(self) -> int {
+        return self.x + self.y
+    }
+    fn bump(inout self, d: int) {
+        self.x = self.x + d
+    }
+}
+
+struct Pair { a: BoxInt, b: BoxInt }
+
+impl Pair {
+    fn label(self) -> int {
+        return box_get(self.a) + box_get(self.b)
+    }
+    fn into_x(sink self) -> int {
+        return box_get(self.a)
+    }
+}
+
+fn swap_boxes(a: inout BoxInt, b: inout BoxInt) {
+    let va = box_get(a)
+    let vb = box_get(b)
+    box_set(inout a, vb)
+    box_set(inout b, va)
+}
+
+fn take_box(b: sink BoxInt) -> int {
+    return box_get(b)
+}
+
+fn mix(a: BoxInt, b: inout BoxInt) {
+    box_set(inout b, box_get(a))
+}
+
+fn main() -> int {
+    var p = Point { x: 4, y: 5 }
+    print_int(p.sum())
+    p.bump(7)
+    print_int(p.sum())
+    p.x = 20
+    print_int(p.sum())
+    var pair = Pair { a: box_new(1), b: box_new(2) }
+    swap_boxes(inout pair.a, inout pair.b)
+    print_int(box_get(pair.a))
+    mix(pair.a, inout pair.b)
+    print_int(box_get(pair.b))
+    print_int(pair.label())
+    print_int(pair.into_x())
+    var p2 = Pair { a: box_new(30), b: box_new(40) }
+    print_int(take_box(move p2.a))
+    print_int(box_get(p2.b))
+    return 0
+}

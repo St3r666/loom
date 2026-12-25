@@ -1,0 +1,9 @@
+fn main() -> int {
+    var i = 0
+    while box_get(box_new(i)) < 3 {
+        print_int(i)
+        i = i + 1
+    }
+    print_int(9)
+    return 0
+}

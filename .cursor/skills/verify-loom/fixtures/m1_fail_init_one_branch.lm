@@ -1,0 +1,7 @@
+fn main() -> int {
+    var x: int
+    if 1 < 2 {
+        x = 1
+    }
+    return x
+}

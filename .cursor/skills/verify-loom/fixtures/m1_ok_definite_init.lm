@@ -1,0 +1,20 @@
+fn main() -> int {
+    var x: int
+    if 1 < 2 {
+        x = 11
+    } else {
+        x = 22
+    }
+    print_int(x)
+    var b: BoxInt
+    if x == 11 {
+        b = box_new(7)
+    } else {
+        b = box_new(8)
+    }
+    print_int(box_get(b))
+    let y: int
+    y = 9
+    print_int(y)
+    return 0
+}

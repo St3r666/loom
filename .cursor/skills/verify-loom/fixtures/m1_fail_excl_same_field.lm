@@ -1,0 +1,11 @@
+struct Pair { a: BoxInt, b: BoxInt }
+
+fn both(a: inout BoxInt, b: inout BoxInt) {
+    box_set(inout a, box_get(b))
+}
+
+fn main() -> int {
+    var pair = Pair { a: box_new(1), b: box_new(2) }
+    both(inout pair.a, inout pair.a)
+    return 0
+}

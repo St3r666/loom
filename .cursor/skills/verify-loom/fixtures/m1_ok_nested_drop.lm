@@ -1,0 +1,14 @@
+struct Inner { b: BoxInt, text: String }
+struct Outer { n: int, inner: Inner, nums: Vec[int] }
+
+fn main() -> int {
+    var nums = Vec[int].new()
+    nums.push(5)
+    let inner = Inner { b: box_new(3), text: "deep" }
+    let o = Outer { n: 7, inner: inner, nums: nums }
+    print_int(o.n)
+    print_int(box_get(o.inner.b))
+    println(o.inner.text)
+    print_int(o.nums[0])
+    return 0
+}

@@ -1,0 +1,5 @@
+struct Holder { r: in int }
+
+fn main() -> int {
+    return 0
+}

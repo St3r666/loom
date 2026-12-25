@@ -1,0 +1,31 @@
+fn main() -> int {
+    let a = "Hello"
+    let b = ", there"
+    let c = a + b
+    println(c)
+    let d = "hi"
+    let e = d.concat(" there")
+    println(e)
+    println(d.clone())
+    let esc = "esc:\n\t\"\\"
+    println(esc)
+    println("")
+    print_int(a.len())
+    if a == "Hello" {
+        print_int(1)
+    } else {
+        print_int(0)
+    }
+    if d != "no" {
+        print_int(2)
+    } else {
+        print_int(0)
+    }
+    if esc.is_empty() {
+        print_int(9)
+    } else {
+        print_int(3)
+    }
+    print_int(esc.len())
+    return 0
+}

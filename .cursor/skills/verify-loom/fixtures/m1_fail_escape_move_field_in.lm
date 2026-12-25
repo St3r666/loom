@@ -1,0 +1,14 @@
+struct Pair { a: BoxInt, b: BoxInt }
+
+fn take(b: sink BoxInt) -> int {
+    return box_get(b)
+}
+
+fn steal(p: Pair) -> int {
+    return take(move p.a)
+}
+
+fn main() -> int {
+    let pair = Pair { a: box_new(1), b: box_new(2) }
+    return steal(pair)
+}

@@ -24,8 +24,8 @@ Preconditions:
 - `target/debug/loomc` (or `target/debug/loomc.exe` on Windows) is built from the current checkout (`cargo build --bin loomc`).
 - A supported C11 compiler (`clang`, `gcc`, `cc`, `zig cc`, or MSVC `cl.exe`) is installed on the host.
 
-- **Version and build identity check.** Run `loomc --version`. Exit code is `0` and stdout matches `loomc 0.1.0-m0 (rev <rev>, fp <16-hex>)`, where `<16-hex>` equals the prefix of the checkout source fingerprint.
-- **Doctor JSON and freshness match.** Run `loomc doctor --json`. Exit code is `0`, stdout parses as JSON, `"ok"` is `true`, `"c_compiler.c11_strict"` is `true`, `"source_fingerprint"` matches the 64-hex SHA-256 of the checkout's `crates/loomc` sources, and `"sanitizers"` contains boolean fields `address`, `undefined`, `thread`, and `rtc`.
+- **Version and build identity check.** Run `loomc --version`. Exit code is `0` and stdout matches `loomc 0.2.0-m1 (rev <rev>, fp <16-hex>)`, where `<16-hex>` equals the prefix of the checkout source fingerprint.
+- **Doctor JSON and freshness match.** Run `loomc doctor --json`. Exit code is `0`, stdout parses as JSON, `"ok"` is `true`, `"milestone"` is `"m1"`, `"c_compiler.c11_strict"` is `true`, `"source_fingerprint"` matches the 64-hex SHA-256 of the checkout's `crates/loomc` sources, and `"sanitizers"` contains boolean fields `address`, `undefined`, `thread`, and `rtc`.
 - **Help output.** Run `loomc --help`. Exit code is `0` and stderr lists `doctor`, `check`, `emit-c`, `build`, and `run`.
 - **Unknown subcommand.** Run `loomc nope-unknown-cmd`. Exit code is `2` and stderr contains `unknown command`.
 - **Missing input file.** Run `loomc check <scratch>/does_not_exist_12345.lm`. Exit code is `2` and stderr contains `failed to read`.

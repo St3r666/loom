@@ -1,0 +1,7 @@
+fn bad(x: in BoxInt) -> in BoxInt {
+    return x
+}
+
+fn main() -> int {
+    return 0
+}

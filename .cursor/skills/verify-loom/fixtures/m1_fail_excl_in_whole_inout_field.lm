@@ -1,0 +1,11 @@
+struct Pair { a: BoxInt, b: BoxInt }
+
+fn mix(p: Pair, a: inout BoxInt) {
+    box_set(inout a, box_get(p.a))
+}
+
+fn main() -> int {
+    var pair = Pair { a: box_new(1), b: box_new(2) }
+    mix(pair, inout pair.a)
+    return 0
+}

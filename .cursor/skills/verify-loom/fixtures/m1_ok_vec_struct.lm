@@ -1,0 +1,17 @@
+struct Item { id: int, label: String }
+
+fn main() -> int {
+    var items = Vec[Item].new()
+    let x = Item { id: 1, label: "one" }
+    let y = Item { id: 2, label: "two" }
+    items.push(move x)
+    items.push(move y)
+    print_int(items.len())
+    var total = 0
+    for it in items {
+        total = total + it.id
+        println(it.label)
+    }
+    print_int(total)
+    return 0
+}

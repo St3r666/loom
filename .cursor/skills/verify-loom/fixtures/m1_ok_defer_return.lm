@@ -1,0 +1,17 @@
+fn maybe(flag: bool) -> int {
+    var total = 0
+    if flag {
+        let a = box_new(5)
+        defer total = total + 50
+        defer print_int(55)
+        return total + box_get(a)
+    }
+    return 7
+}
+
+fn main() -> int {
+    let v = maybe(true)
+    print_int(v)
+    print_int(maybe(false))
+    return 0
+}

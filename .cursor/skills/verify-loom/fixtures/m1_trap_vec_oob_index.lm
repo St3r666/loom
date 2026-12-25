@@ -1,0 +1,6 @@
+fn main() -> int {
+    var v = Vec[int].new()
+    v.push(1)
+    print_int(v[1])
+    return 0
+}
