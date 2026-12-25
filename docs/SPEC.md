@@ -2,7 +2,7 @@
 
 This document is the authoritative contract for the Loom language, the `loomc` CLI, diagnostic codes, and staged implementation milestones.
 
-Current compiler: `loomc 0.3.0-m2` (`"milestone": "m2"` in `loomc doctor --json`).
+Current compiler: `loomc 0.4.0-m3` (`"milestone": "m3"` in `loomc doctor --json`).
 
 ## 1. Design goals
 
@@ -101,14 +101,43 @@ Declare `fn id[T](x: T) -> T { return x }`, `struct Pair[A, B] { first: A, secon
 
 The compiler specializes generic bodies on demand, once per concrete argument list. Each instance receives normal type and ownership checks. Returning a non-Copy parameter by value requires a sink. Inference uses direct arguments, structural type arguments and local expected types. There is no runtime type dictionary, interface bound or global type inference. M2 methods take their type parameters from the impl in declaration order. Nested vectors retain the M1 restriction.
 
+### Implicit interfaces (M3)
+
+```loom
+interface Counter { fn get(self) -> int; fn add(inout self, delta: int) }
+struct Count { n: int }
+impl Count {
+    fn get(self) -> int { return self.n }
+    fn add(inout self, d: int) { self.n = self.n + d }
+}
+fn dynread(x: Counter) -> int { return x.get() }
+```
+
+- `interface Name { fn method(...) }` declares method signatures without bodies. Interfaces cannot be generic and cannot have `impl` blocks.
+- Satisfaction is implicit and structural: a concrete struct satisfies an interface when it provides every method with the same name, receiver mode (`self`, `inout self`, `sink self`), parameter modes/types, and return type. Missing methods or mode mismatches are `E0303`.
+- Static bounds: `fn get[T: Read](x: T) -> int { return x.value() }` checks the concrete type argument against the bound (`E0303`) and monomorphizes to a direct call with no runtime dispatch or allocation.
+- Dynamic interface values (`x: Counter`, `x: inout Counter`) are non-escaping fat pointers (`data` plus a static vtable) built on the stack at the call site; dispatch is allocation-free. Interface values cannot be stored in struct fields, enum payloads, or collections, or returned from functions (`E0203`).
+
+### Structured concurrency and channels (M3)
+
+- `scope |s| { ... }` owns child tasks declared as `s.spawn(|| { ... })` directly in the scope block. The scope joins every child and closes captured channels before running defers and dropping scope locals whenever control leaves the block (including `return`, or a `break`/`continue` that exits the scope). `s.spawn` outside that immediate block is `E0401`.
+- A spawned closure may capture enclosing bindings read-only. Capturing a `var` or `inout` binding is `E0401`; captured bindings stay read-only borrowed until the scope exits. Read-only captures of owned values (for example `in String`) are joined before the owner drops.
+- `chan[T](capacity)` creates a bounded channel (`capacity > 0`) of `T` elements. Channels and `Sender[T]` handles are non-Copy owned values.
+  - `q.send(move x)` transfers ownership of a non-Copy element; using `x` afterwards is `E0201`. `send` returns `bool` and drops the value if the channel is already closed.
+  - `q.recv() -> Option[T]` blocks until a value is available or the channel is closed and drained (`None`).
+  - `q.close()` closes the channel; buffered values can still be received before `None`. `q.sender() -> Sender[T]` creates an owned sending handle.
+  - Channels captured by producer tasks close automatically once the scope seals and every producer task and explicit sender handle is gone, so receiving loops terminate with `None`. Dropping a channel drains and drops remaining queued values. `LOOM_TRACE_DROPS=1` stays balanced (`live=0`) across channel transfers.
+- `select { x = a.recv() => { ... }, b.recv() => { ... }, default => { ... } }` runs exactly one ready arm (a buffered value or a closed, drained channel, which yields `None`). Without `default` it blocks until an arm is ready; with `default` it runs `default` when no arm is ready. Among multiple ready arms one is chosen pseudo-randomly so a closed channel cannot starve the others. All queues share one monitor, so checking arms and sleeping are atomic with no lost wakeups or busy-spin, and no user code or drop runs while the monitor is held.
+- Generated C11 uses pthreads on POSIX/WSL and Win32 threads on Windows under strict C11 flags (`-pthread` on POSIX).
+
 ## 3. CLI contract (`loomc`)
 
 All commands operate on UTF-8 `.lm` source files.
 
 | Command | Purpose | Exit codes |
 | :--- | :--- | :--- |
-| `loomc --version` | Print compiler version, embedded git revision, and source fingerprint (`loomc <ver> (rev <rev>, fp <16-hex>)`). Current version string: `loomc 0.3.0-m2 (rev <rev>, fp <16-hex>)`. | `0` |
-| `loomc doctor [--json]` | Read-only environment check for `loomc` (including `git_rev`, 64-hex `source_fingerprint`, and `"milestone":"m2"`), C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
+| `loomc --version` | Print compiler version, embedded git revision, and source fingerprint (`loomc <ver> (rev <rev>, fp <16-hex>)`). Current version string: `loomc 0.4.0-m3 (rev <rev>, fp <16-hex>)`. | `0` |
+| `loomc doctor [--json]` | Read-only environment check for `loomc` (including `git_rev`, 64-hex `source_fingerprint`, and `"milestone":"m3"`), C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
 | `loomc check [--format text\|json] <file.lm>` | Lex, parse, typecheck, and run MVS ownership, exclusivity, escape, and definite-initialization analysis. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc emit-c [--format text\|json] <file.lm> [-o <out.c>]` | Check and emit deterministic C11 source to `-o` or stdout. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc build [--format text\|json] [--cc <path>] [--sanitize <mode>] <file.lm> -o <out_bin>` | Check, emit C11, compile with strict C11 flags into `<out_bin>`, and clean temp files. | `0` built, `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
@@ -155,7 +184,7 @@ JSON format (`--format json`):
 - `E0104`: Missing `main` function or invalid `main` signature (`fn main() -> int` or `fn main()`).
 - `E0201`: Use of moved value (read, borrow, or second move after `sink`/`move`, partial-field move, or move assignment).
 - `E0202`: Law of Exclusivity violation (conflicting `inout`/`inout`, `in`/`inout`, `move`/`in` accesses across overlapping path prefixes or active `for`-loop borrows).
-- `E0203`: Escaping borrow (storing or returning an `in` or `inout` reference, or moving out of a borrowed parameter or borrowed parameter field).
+- `E0203`: Escaping borrow (storing or returning an `in` or `inout` reference, storing or returning an interface value, or moving out of a borrowed parameter or borrowed parameter field).
 - `E0204`: Read, borrow, move, or field assignment of a possibly uninitialized binding.
 - `E0205`: Mutation or `inout` borrow of an immutable `let` binding, immutable struct field, or `in` parameter.
 - `E0206`: Call-site mode marker mismatch (missing `inout` or `move`, or forbidden marker for an `in` parameter), or non-variable receiver for a mutable operation.
@@ -163,7 +192,7 @@ JSON format (`--format json`):
 - `E0302`: Unreachable `match` arm (M2).
 - `E0303`: Type does not satisfy required `interface` (M3).
 - `E0401`: Concurrent data-race violation (illegal borrow capture in `spawn` or non-owned send on `chan`) (M3).
-- `E0501`: Unimplemented milestone feature encountered by current compiler stage (for example `interface`, `scope`, `spawn`, `chan`, `select`, `extern`).
+- `E0501`: Unimplemented milestone feature encountered by current compiler stage (for example `extern`).
 
 ## 6. Staged milestones
 
@@ -172,5 +201,5 @@ JSON format (`--format json`):
 | **M0 (Bootstrap)** | `loomc` CLI (`--version`, `doctor`, `check`, `emit-c`, `build`, `run`), `fn`, `int`, `bool`, `BoxInt` (owned heap linear type with deterministic `drop`), `let`/`var`, `in`/`inout`/`sink`, `if`/`else`/`while`/`return`, `print_int`, `E0001`–`E0104`, `E0201`, `E0202`, `E0205`, `E0206`, `E0501`, deterministic C11 emission, strict C11 native build. | Implemented and live-verified |
 | **M1 (Composites & Ownership)** | `struct` values and literals, fields, `impl` methods (`self`/`inout self`/`sink self`), reverse-field recursive `drop`, path-based disjoint field exclusivity (`inout pair.a`/`inout pair.b`, `inout p.x`, `move p.a`), `E0203` borrow escape in fields/returns/borrowed fields, `E0204` definite initialization, `defer` LIFO on block/return/break/continue, loop-condition temporary cleanup, `String` (escapes, methods, `+`, `==`/`!=`, `println`), `Vec[T]` (`int`, `bool`, `BoxInt`, `String`, structs; push/index/set/for, drops, bounds traps), `break`/`continue`. | Implemented and live-verified |
 | **M2 (ADTs & Generics)** | `enum` tagged unions, exhaustive `match` (`E0301`/`E0302`), `Option[T]`, `Result[T, E]`, `?` propagation with drop/defer unwinding, `[T]` generic monomorphization. | Implemented; verified by the M2 suite |
-| **M3 (Interfaces & Concurrency)** | Implicit `interface` (static bounds and non-escaping fat pointers), `scope`, `spawn`, `chan[T]`, `select`, `E0303`, `E0401`, TSan race checks. | Specified, precondition-gated |
+| **M3 (Interfaces & Concurrency)** | Implicit `interface` (static bounds and non-escaping fat pointers), `scope`, `spawn`, `chan[T]`, `select`, `E0303`, `E0401`, TSan race checks. | Implemented; verified by the M3 suite and WSL GCC TSan/ASan |
 | **M4 (Tooling & FFI)** | `loom fmt`, `loom test`, `extern "C"` FFI, `Map[K, V]`, `Pool[T]`/`Id[T]` generational arena, file and network stdlib. | Specified, precondition-gated |

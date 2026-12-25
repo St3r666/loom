@@ -61,6 +61,7 @@ pub enum TokenKind {
     Slash,
     Percent,
     AmpAmp,
+    Pipe,
     PipePipe,
     Eof,
 }
@@ -192,7 +193,7 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 "enum" => TokenKind::Enum,
                 "match" => TokenKind::Match,
                 "interface" => TokenKind::Interface,
-                "scope" | "spawn" | "chan" | "select" | "extern" => TokenKind::FutureKw(word),
+                "extern" => TokenKind::FutureKw(word),
                 _ => TokenKind::Ident(word),
             };
             tokens.push(Token { kind, span });
@@ -283,6 +284,7 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
         }
 
         let one = match ch {
+            '|' => Some(TokenKind::Pipe),
             '?' => Some(TokenKind::Try),
             '(' => Some(TokenKind::LParen),
             ')' => Some(TokenKind::RParen),

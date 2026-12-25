@@ -178,6 +178,8 @@ pub struct MethodDecl {
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub channels: std::collections::BTreeMap<String, Type>,
+    pub natives: std::collections::BTreeMap<String, (Func, Native)>,
     pub interfaces: std::collections::BTreeSet<String>,
     pub obligations: Vec<(Type, String, Span)>,
     // Explicit type applications shared by type and expression syntax.
@@ -199,7 +201,35 @@ pub struct Func {
 }
 
 #[derive(Debug, Clone)]
+pub enum Native {
+    New,
+    Send,
+    Recv,
+    Close,
+    Sender,
+    Select(bool),
+}
+
+#[derive(Debug, Clone)]
+pub struct Receive {
+    pub channel: String,
+    pub binding: Option<String>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Stmt {
+    Spawn {
+        task: String,
+        body: Vec<Stmt>,
+        captures: Vec<Param>,
+        span: Span,
+    },
+    Select {
+        arms: Vec<Receive>,
+        fallback: Option<Vec<Stmt>>,
+        span: Span,
+    },
     Let {
         name: String,
         mutable: bool,

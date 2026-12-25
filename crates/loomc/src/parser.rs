@@ -1,6 +1,6 @@
 use crate::ast::{
     ArgMode, Arm, BinOp, CallArg, Diagnostic, Expr, FieldDecl, Func, MethodDecl, Param, ParamMode,
-    Program, Span, Stmt, StructDecl, Type, UnaryOp, Variant,
+    Program, Receive, Span, Stmt, StructDecl, Type, UnaryOp, Variant,
 };
 use crate::lexer::{Token, TokenKind};
 
@@ -8,6 +8,7 @@ const MAX_DEPTH: usize = 64;
 
 pub fn parse(tokens: &[Token], file: &str) -> Result<Program, Vec<Diagnostic>> {
     let mut parser = Parser {
+        scope: None,
         tokens,
         pos: 0,
         applications: Default::default(),
@@ -27,6 +28,7 @@ pub fn parse(tokens: &[Token], file: &str) -> Result<Program, Vec<Diagnostic>> {
 }
 
 struct Parser<'a> {
+    scope: Option<(String, usize)>,
     tokens: &'a [Token],
     pos: usize,
     applications: std::collections::BTreeMap<String, (String, Vec<Type>)>,
@@ -133,7 +135,7 @@ impl<'a> Parser<'a> {
                     let span = self.peek().span;
                     self.err(
                         "E0501",
-                        format!("construct '{}' is planned for a later milestone (not yet implemented in M2)", kw),
+                        format!("construct '{}' is planned for a later milestone (not yet implemented in M3)", kw),
                         span,
                     );
                     self.advance();
@@ -152,6 +154,8 @@ impl<'a> Parser<'a> {
             }
         }
         Program {
+            channels: Default::default(),
+            natives: Default::default(),
             interfaces,
             obligations: vec![],
             applications: std::mem::take(&mut self.applications),
@@ -500,7 +504,7 @@ impl<'a> Parser<'a> {
             TokenKind::FutureKw(kw) => {
                 self.err(
                     "E0501",
-                    format!("type '{}' is not yet implemented in M2", kw),
+                    format!("type '{}' is not yet implemented in M3", kw),
                     span,
                 );
                 self.advance();
@@ -561,9 +565,111 @@ impl<'a> Parser<'a> {
         res
     }
 
+    fn parse_select(&mut self, span: Span) -> Option<Stmt> {
+        self.advance();
+        self.expect(TokenKind::LBrace, "'{'");
+        let mut arms = vec![];
+        let mut fallback = None;
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            if matches!(&self.peek().kind,TokenKind::Ident(n) if n=="default") {
+                self.advance();
+                if fallback.is_some() {
+                    self.err("E0302", "duplicate default", span);
+                }
+                self.expect(TokenKind::FatArrow, "'=>'");
+                fallback = Some(self.parse_block()?);
+            } else {
+                if self.peek().kind == TokenKind::Let {
+                    self.advance();
+                }
+                let first = self.parse_ident("expected channel or binding")?;
+                let (channel, binding) = if self.peek().kind == TokenKind::Eq {
+                    self.advance();
+                    (self.parse_ident("expected channel")?, Some(first))
+                } else {
+                    (first, None)
+                };
+                self.expect(TokenKind::Dot, "'.'");
+                if self.parse_ident("expected recv")? != "recv" {
+                    self.err("E0101", "select requires recv()", span);
+                }
+                self.expect(TokenKind::LParen, "'('");
+                self.expect(TokenKind::RParen, "')'");
+                self.expect(TokenKind::FatArrow, "'=>'");
+                arms.push(Receive {
+                    channel,
+                    binding,
+                    body: self.parse_block()?,
+                });
+            }
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            }
+            self.eat_semicolons();
+        }
+        if arms.is_empty() {
+            self.err("E0002", "select needs a receive arm", span);
+        }
+        self.expect(TokenKind::RBrace, "'}'");
+        Some(Stmt::Select {
+            arms,
+            fallback,
+            span,
+        })
+    }
+
     fn parse_stmt(&mut self) -> Option<Stmt> {
         let span = self.peek().span;
         match &self.peek().kind {
+            TokenKind::Ident(n) if n == "scope" => {
+                self.advance();
+                self.expect(TokenKind::Pipe, "'|'");
+                let name = self.parse_ident("expected scope binding")?;
+                self.expect(TokenKind::Pipe, "'|'");
+                let old = self.scope.replace((name, self.depth + 1));
+                let body = self.parse_block();
+                self.scope = old;
+                Some(Stmt::ExprStmt {
+                    expr: Expr::Block {
+                        body: body?,
+                        result: String::new(),
+                        ty: Type::Unit,
+                        span,
+                    },
+                    _span: span,
+                })
+            }
+            TokenKind::Ident(n) if n == "select" => self.parse_select(span),
+            TokenKind::Ident(n)
+                if self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Dot)
+                    && matches!(self.tokens.get(self.pos+2).map(|t|&t.kind),Some(TokenKind::Ident(m)) if m=="spawn") =>
+            {
+                if self.scope.as_ref() != Some(&(n.clone(), self.depth)) {
+                    self.err(
+                        "E0401",
+                        "spawn requires the enclosing scope handle and its immediate block",
+                        span,
+                    );
+                }
+                self.advance();
+                self.advance();
+                self.advance();
+                self.expect(TokenKind::LParen, "'('");
+                self.expect(TokenKind::PipePipe, "'||'");
+                let old = std::mem::take(&mut self.loop_depth);
+                let body = self.parse_block();
+                self.loop_depth = old;
+                self.expect(TokenKind::RParen, "')'");
+                Some(Stmt::Spawn {
+                    task: String::new(),
+                    body: body?,
+                    captures: vec![],
+                    span,
+                })
+            }
             TokenKind::Let | TokenKind::Var => {
                 let mutable = matches!(self.peek().kind, TokenKind::Var);
                 self.advance();
@@ -697,7 +803,7 @@ impl<'a> Parser<'a> {
                 let kw = kw.clone();
                 self.err(
                     "E0501",
-                    format!("construct '{}' is planned for a later milestone (not yet implemented in M2)", kw),
+                    format!("construct '{}' is planned for a later milestone (not yet implemented in M3)", kw),
                     span,
                 );
                 self.advance();
@@ -1033,7 +1139,7 @@ impl<'a> Parser<'a> {
             TokenKind::FutureKw(kw) => {
                 self.err(
                     "E0501",
-                    format!("construct '{}' is planned for a later milestone (not yet implemented in M2)", kw),
+                    format!("construct '{}' is planned for a later milestone (not yet implemented in M3)", kw),
                     span,
                 );
                 self.advance();

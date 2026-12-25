@@ -6,6 +6,8 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
 type Env = Map<String, Type>;
 type Checked<T> = Result<T, Diagnostic>;
 struct Context {
+    outer: Env,
+    captures: Set<String>,
     subst: Env,
     locals: Env,
     ret: Type,
@@ -51,6 +53,8 @@ pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
     src.structs
         .push(prelude("Result", &["T", "E"], "Ok", "Err"));
     let out = Program {
+        channels: Map::new(),
+        natives: Map::new(),
         interfaces: src.interfaces.clone(),
         obligations: vec![],
         functions: vec![],
@@ -124,7 +128,7 @@ impl Lower<'_> {
         format!("@{}", self.serial)
     }
     fn run(&mut self) -> Checked<()> {
-        let mut names = Set::new();
+        let mut names = Set::from(["chan".to_string(), "Sender".to_string()]);
         for d in self.src.structs.clone() {
             if !names.insert(d.name.clone()) {
                 return Err(Diagnostic::new(
@@ -148,7 +152,7 @@ impl Lower<'_> {
                 return Err(self.err(m.span, "interface cannot have an impl"));
             }
             let (owner, args) = self.application(&m.struct_name);
-            if !names.contains(&owner) {
+            if self.decl(&owner).is_none() {
                 return Err(Diagnostic::new(
                     "E0102",
                     "unknown impl target",
@@ -176,6 +180,12 @@ impl Lower<'_> {
                     ));
                 }
             }
+            if f.name.starts_with("LoomNative")
+                || f.name.starts_with("LoomTask")
+                || f.name == "chan"
+            {
+                return Err(self.err(f.span, "reserved runtime name"));
+            }
             if !names.insert(f.name.clone()) {
                 return Err(Diagnostic::new(
                     "E0103",
@@ -195,6 +205,8 @@ impl Lower<'_> {
                 .map(|p| (p.name.clone(), p.ty.clone()))
                 .collect();
             let mut cx = Context {
+                outer: Env::new(),
+                captures: Set::new(),
                 subst,
                 locals,
                 ret: f.ret.clone(),
@@ -241,7 +253,10 @@ impl Lower<'_> {
                     return Ok(t.clone());
                 }
                 let (base, args) = self.application(n);
-                if self.decl(&base).is_none() && args.is_empty() {
+                if !matches!(base.as_str(), "chan" | "Sender")
+                    && self.decl(&base).is_none()
+                    && args.is_empty()
+                {
                     return Ok(t.clone());
                 }
                 let args = args
@@ -256,6 +271,9 @@ impl Lower<'_> {
         }
     }
     fn instantiate(&mut self, base: &str, args: Vec<Type>, span: Span) -> Checked<Type> {
+        if matches!(base, "chan" | "Sender") {
+            return self.channel(base, args, span);
+        }
         let mut d = self
             .decl(base)
             .cloned()
@@ -485,9 +503,211 @@ impl Lower<'_> {
         self.instantiate(&d.name, args, span)
     }
 
+    fn channel(&mut self, base: &str, args: Vec<Type>, span: Span) -> Checked<Type> {
+        let [elem] = args.as_slice() else {
+            return Err(self.err(span, "expected one channel element type"));
+        };
+        self.check_args(&args, span)?;
+        let name = mangle(base, &args);
+        if self.decl(&name).is_some() || self.src.interfaces.contains(&name) {
+            return Err(self.err(span, "reserved channel specialization"));
+        }
+        if !self.out.channels.contains_key(&name) {
+            self.out.channels.insert(name.clone(), elem.clone());
+            self.instances.insert(name.clone(), (base.into(), args));
+            self.out.structs.push(StructDecl {
+                name: name.clone(),
+                fields: vec![],
+                variants: vec![],
+                generics: vec![],
+                span,
+            });
+        }
+        Ok(named(&name))
+    }
+
+    fn native(
+        &mut self,
+        kind: Native,
+        params: Vec<(ParamMode, Type)>,
+        ret: Type,
+        span: Span,
+    ) -> String {
+        let name = format!("LoomNative{}", self.out.natives.len());
+        let params = params
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mode, ty))| Param {
+                name: format!("a{i}"),
+                mode,
+                ty,
+                span,
+            })
+            .collect();
+        let f = Func {
+            name: name.clone(),
+            params,
+            ret,
+            span,
+            body: vec![],
+            bounds: vec![],
+            generics: vec![],
+        };
+        self.out.natives.insert(name.clone(), (f, kind));
+        name
+    }
+
+    // The native operation chooses and removes a message under a single lock.
+    // Each arm receives an ordinary Option owner after that lock is released.
+    fn select(
+        &mut self,
+        cx: &mut Context,
+        arms: &mut [Receive],
+        mut fallback: Option<Vec<Stmt>>,
+        span: Span,
+    ) -> Checked<Stmt> {
+        let mut body = vec![];
+        let mut args = vec![];
+        let mut params = vec![];
+        let index = self.fresh();
+        let save = cx.locals.clone();
+        let mut branches = vec![];
+        for arm in arms {
+            let mut expr = Expr::Ident(arm.channel.clone(), span);
+            let ty = self.expr(cx, &mut expr, None)?;
+            let Some((base, types)) = self.origin(&ty) else {
+                return Err(self.err(span, "expected channel"));
+            };
+            if base != "chan" {
+                return Err(self.err(span, "expected channel"));
+            }
+            let option = self.instantiate("Option", types, span)?;
+            let slot = self.fresh();
+            let empty = Expr::StructLit {
+                name: option.to_string(),
+                fields: vec![("tag".into(), Expr::IntLit(2), span)],
+                span,
+            };
+            body.push(Stmt::Let {
+                name: slot.clone(),
+                ty: Some(option.clone()),
+                mutable: true,
+                init: Some(empty),
+                span,
+            });
+            params.extend([(ParamMode::In, ty), (ParamMode::InOut, option.clone())]);
+            args.push(CallArg {
+                mode: ArgMode::In,
+                expr,
+                span,
+            });
+            args.push(CallArg {
+                mode: ArgMode::InOut,
+                expr: Expr::Ident(slot.clone(), span),
+                span,
+            });
+            let mut block = vec![];
+            if let Some(n) = &arm.binding {
+                cx.locals.insert(n.clone(), option.clone());
+                block.push(local(
+                    n.clone(),
+                    option,
+                    Some(Expr::Ident(slot, span)),
+                    span,
+                ));
+            }
+            self.stmts(cx, &mut arm.body)?;
+            block.append(&mut arm.body);
+            branches.push(block);
+            cx.locals = save.clone();
+        }
+        let callee = self.native(Native::Select(fallback.is_some()), params, Type::Int, span);
+        body.push(local(
+            index.clone(),
+            Type::Int,
+            Some(Expr::Call { callee, args, span }),
+            span,
+        ));
+        if let Some(block) = &mut fallback {
+            self.stmts(cx, block)?;
+            cx.locals = save;
+        }
+        let mut tail = fallback.unwrap_or_default();
+        for (i, then_body) in branches.into_iter().enumerate().rev() {
+            let cond = Expr::Binary {
+                op: BinOp::Eq,
+                left: Box::new(Expr::Ident(index.clone(), span)),
+                right: Box::new(Expr::IntLit(i as i64)),
+                span,
+            };
+            tail = vec![Stmt::If {
+                cond,
+                then_body,
+                else_body: tail,
+                span,
+            }];
+        }
+        body.extend(tail);
+        Ok(Stmt::ExprStmt {
+            expr: Expr::Block {
+                body,
+                result: String::new(),
+                ty: Type::Unit,
+                span,
+            },
+            _span: span,
+        })
+    }
+
     fn stmts(&mut self, cx: &mut Context, body: &mut [Stmt]) -> Checked<()> {
         for stmt in body {
             match stmt {
+                Stmt::Select {
+                    arms,
+                    fallback,
+                    span,
+                } => {
+                    *stmt = self.select(cx, arms, fallback.take(), *span)?;
+                }
+                Stmt::Spawn {
+                    task,
+                    body,
+                    captures,
+                    span,
+                } => {
+                    let mut outer = cx.outer.clone();
+                    outer.extend(cx.locals.clone());
+                    let mut child = Context {
+                        outer,
+                        locals: Env::new(),
+                        subst: cx.subst.clone(),
+                        captures: Set::new(),
+                        ret: Type::Unit,
+                    };
+                    self.stmts(&mut child, body)?;
+                    for name in child.captures {
+                        if !cx.locals.contains_key(&name) {
+                            cx.captures.insert(name.clone());
+                        }
+                        let ty = child.outer[&name].clone();
+                        captures.push(Param {
+                            name,
+                            ty,
+                            span: *span,
+                            mode: ParamMode::In,
+                        });
+                    }
+                    *task = format!("LoomTask{}", self.out.functions.len());
+                    self.out.functions.push(Func {
+                        name: task.clone(),
+                        params: captures.clone(),
+                        body: std::mem::take(body),
+                        ret: Type::Unit,
+                        span: *span,
+                        bounds: vec![],
+                        generics: vec![],
+                    });
+                }
                 Stmt::Let {
                     name,
                     ty,
@@ -509,8 +729,13 @@ impl Lower<'_> {
                     }
                     cx.locals.insert(name.clone(), ty.clone().unwrap_or(actual));
                 }
-                Stmt::Assign { target, value, .. } => {
+                Stmt::Assign {
+                    target,
+                    value,
+                    span,
+                } => {
                     let ty = self.expr(cx, target, None)?;
+                    self.value_type(&ty, *span)?;
                     self.expr(cx, value, Some(&ty))?;
                 }
                 Stmt::Return { value: Some(e), .. } => {
@@ -648,7 +873,16 @@ impl Lower<'_> {
             Expr::IntLit(_) => Type::Int,
             Expr::BoolLit(_) => Type::Bool,
             Expr::StringLit(_) => Type::String,
-            Expr::Ident(n, _) => cx.locals.get(n).cloned().unwrap_or(Type::Unit),
+            Expr::Ident(n, _) => {
+                if let Some(t) = cx.locals.get(n) {
+                    t.clone()
+                } else if let Some(t) = cx.outer.get(n) {
+                    cx.captures.insert(n.clone());
+                    t.clone()
+                } else {
+                    Type::Unit
+                }
+            }
             Expr::VecNew { elem, span } => {
                 *elem = self.resolve(elem, &cx.subst, *span)?;
                 self.value_type(elem, *span)?;
@@ -693,9 +927,54 @@ impl Lower<'_> {
                 receiver,
                 method,
                 args,
-                ..
+                span,
             } => {
                 let b = self.expr(cx, receiver, None)?;
+                if let Some(elem) = self.out.channels.get(&b.to_string()).cloned() {
+                    let sender = self.origin(&b).unwrap().0 == "Sender";
+                    let mut params = vec![(ParamMode::In, b)];
+                    let (kind, ret) = match method.as_str() {
+                        "send" => {
+                            params.push((ParamMode::Sink, elem.clone()));
+                            (Native::Send, Type::Bool)
+                        }
+                        "recv" if !sender => (
+                            Native::Recv,
+                            self.instantiate("Option", vec![elem.clone()], *span)?,
+                        ),
+                        "close" => (Native::Close, Type::Unit),
+                        "sender" => (
+                            Native::Sender,
+                            self.channel("Sender", vec![elem.clone()], *span)?,
+                        ),
+                        _ => {
+                            return Err(Diagnostic::new(
+                                "E0102",
+                                "unknown channel method",
+                                self.file,
+                                *span,
+                            ))
+                        }
+                    };
+                    for a in args.iter_mut() {
+                        self.expr(cx, &mut a.expr, Some(&elem))?;
+                    }
+                    args.insert(
+                        0,
+                        CallArg {
+                            mode: ArgMode::In,
+                            expr: *receiver.clone(),
+                            span: *span,
+                        },
+                    );
+                    let callee = self.native(kind, params, ret.clone(), *span);
+                    *e = Expr::Call {
+                        callee,
+                        args: std::mem::take(args),
+                        span: *span,
+                    };
+                    return Ok(ret);
+                }
                 let sig = self
                     .signatures
                     .get(&(Some(b.to_string()), method.clone()))
@@ -723,6 +1002,26 @@ impl Lower<'_> {
             }
             Expr::Call { callee, args, span } => {
                 let (n, types) = self.application(callee);
+                if n.starts_with("LoomNative") || n.starts_with("LoomTask") {
+                    return Err(self.err(*span, "reserved runtime function"));
+                }
+                if n == "chan" {
+                    let args_ty = types
+                        .iter()
+                        .map(|t| self.resolve(t, &cx.subst, *span))
+                        .collect::<Checked<Vec<_>>>()?;
+                    let ty = self.channel("chan", args_ty, *span)?;
+                    *callee = self.native(
+                        Native::New,
+                        vec![(ParamMode::In, Type::Int)],
+                        ty.clone(),
+                        *span,
+                    );
+                    for a in args {
+                        self.expr(cx, &mut a.expr, Some(&Type::Int))?;
+                    }
+                    return Ok(ty);
+                }
                 if let Some(f) = self.src.functions.iter().find(|f| f.name == n).cloned() {
                     let mut env = self.explicit(cx, &f.generics, &types, *span)?;
                     if let Some(t) = expected.filter(|t| **t != Type::Unit) {
@@ -859,7 +1158,12 @@ impl Lower<'_> {
                 *e = block;
                 ty
             }
-            Expr::Block { ty, .. } => ty.clone(),
+            Expr::Block { body, ty, .. } => {
+                let save = cx.locals.clone();
+                self.stmts(cx, body)?;
+                cx.locals = save;
+                ty.clone()
+            }
         })
     }
 

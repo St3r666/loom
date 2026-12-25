@@ -14,6 +14,7 @@ pub struct FnSig {
 #[derive(Debug, Clone)]
 pub struct StructDef {
     pub interface: bool,
+    pub channel: bool,
     pub variants: Vec<crate::ast::Variant>,
     pub fields: Vec<(String, Type)>,
     pub span: Span,
@@ -65,9 +66,10 @@ fn is_copy_ty_rec(
             let res = structs
                 .get(name)
                 .map(|d| {
-                    d.fields
-                        .iter()
-                        .all(|(_, t)| is_copy_ty_rec(t, structs, visiting))
+                    !d.channel
+                        && d.fields
+                            .iter()
+                            .all(|(_, t)| is_copy_ty_rec(t, structs, visiting))
                 })
                 .unwrap_or(false);
             visiting.remove(name);
@@ -264,6 +266,15 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         },
     );
 
+    for (name, (f, _)) in &program.natives {
+        sigs.insert(
+            name.clone(),
+            FnSig {
+                params: f.params.iter().map(|p| (p.mode, p.ty.clone())).collect(),
+                ret: f.ret.clone(),
+            },
+        );
+    }
     // Pass 1: collect struct declarations.
     for decl in &program.structs {
         if structs.contains_key(&decl.name) {
@@ -292,6 +303,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         structs.insert(
             decl.name.clone(),
             StructDef {
+                channel: program.channels.contains_key(&decl.name),
                 interface: program.interfaces.contains(&decl.name),
                 variants: decl.variants.clone(),
                 fields,
@@ -797,6 +809,7 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_stmts(&mut self, stmts: &[Stmt]) -> Flow {
+        let locks = self.locks.len();
         let start = self.pending.len();
         let mut acc = Flow::fall();
         let mut live = true;
@@ -824,6 +837,7 @@ impl<'a> FnChecker<'a> {
         if live {
             self.check_defers(self.scopes.len());
         }
+        self.locks.truncate(locks);
         self.pending.truncate(start);
         acc
     }
@@ -1121,6 +1135,27 @@ impl<'a> FnChecker<'a> {
 
     fn check_stmt(&mut self, stmt: &Stmt) -> Flow {
         match stmt {
+            Stmt::Select { .. } => unreachable!("lowered select"),
+            Stmt::Spawn { captures, span, .. } => {
+                for p in captures {
+                    if let Some(b) = self.lookup(&p.name).cloned() {
+                        if b.mutable {
+                            self.err(
+                                "E0401",
+                                format!("spawn cannot capture mutable or inout '{}'", p.name),
+                                *span,
+                            );
+                        }
+                        self.check_path_share(&p.name, &[], *span);
+                        self.locks.push(PathKey {
+                            declaration: b.declaration,
+                            root: p.name.clone(),
+                            fields: vec![],
+                        });
+                    }
+                }
+                Flow::fall()
+            }
             Stmt::Let {
                 name,
                 mutable,

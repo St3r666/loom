@@ -2,6 +2,7 @@ mod specialize;
 mod ast;
 mod checker;
 mod codegen;
+mod concurrency;
 mod lexer;
 mod parser;
 mod toolchain;
@@ -14,7 +15,7 @@ use std::process::{Command, ExitCode};
 use ast::{diagnostics_to_json, json_escape, Diagnostic};
 use toolchain::{compile_c11, discover_c_compiler, make_scratch_dir, probe_capabilities, SanitizeMode};
 
-const VERSION: &str = "0.3.0-m2";
+const VERSION: &str = "0.4.0-m3";
 const GIT_REV: &str = env!("LOOM_GIT_REV");
 const SRC_FINGERPRINT: &str = env!("LOOM_SRC_FINGERPRINT");
 
@@ -119,7 +120,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     if json {
         println!(
-            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m2\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
+            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m3\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
             json_escape(VERSION),
             json_escape(GIT_REV),
             json_escape(SRC_FINGERPRINT),
@@ -660,6 +661,37 @@ fn main() { var c = Count { n: 40 } print_int(read(c)) bump(inout c) print_int(c
                 code
             );
         }
+    }
+
+    #[test]
+    fn spawn_rejects_races_and_live_moves() {
+        for (src,code) in [
+            ("fn main(){var x=1 scope |s|{s.spawn(||{print_int(x)})}}","E0401"),
+            ("fn f(x:inout int){scope |s|{s.spawn(||{print_int(x)})}} fn main(){}","E0401"),
+            ("fn main(){s.spawn(||{})}","E0401"),
+            ("fn main(){let q=chan[BoxInt](1) let b=box_new(2) q.send(move b) print_int(box_get(b))}","E0201"),
+            ("fn main(){let q=chan[BoxInt](1) let b=box_new(2) scope |s|{s.spawn(||{print_int(box_get(b))}) q.send(move b)}}","E0202"),
+            ("fn main(){let q=chan[int](1) select { q.recv()=>{} default=>{} default=>{} }}","E0302"),
+        ] {
+            let errors=check_str(src).unwrap_err();
+            assert!(errors.iter().any(|e|e.code==code),"{src}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn concurrency_lowering_is_deterministic() {
+        let src = r#"fn main(){
+            let q=chan[BoxInt](1)
+            scope |s|{
+                s.spawn(||{let tx: Sender[BoxInt]=q.sender() tx.send(box_new(12))})
+                select { value=q.recv()=>{match value {Some(x)=>{print_int(box_get(x))},None=>{}}} }
+                return
+            }
+        }"#;
+        let c = check_str(src).unwrap();
+        assert_eq!(c, check_str(src).unwrap());
+        assert!(c.contains("loom_join(loom_"));
+        assert!(c.contains("loom_take("));
     }
 
     #[test]

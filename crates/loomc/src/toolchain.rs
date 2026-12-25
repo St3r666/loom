@@ -206,6 +206,9 @@ pub fn compile_c11(
                     return Err("sanitizer mode 'rtc' is MSVC-only and unsupported by this C compiler".to_string());
                 }
             }
+            if cfg!(unix) {
+                cmd.arg("-pthread");
+            }
             cmd.arg(c_path).arg("-o").arg(out_bin);
             let output = cmd
                 .output()
