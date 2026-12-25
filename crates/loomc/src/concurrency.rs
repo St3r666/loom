@@ -149,6 +149,12 @@ void loom_queue_drop(loom_queue *q) {
 
 pub fn wrappers(program: &Program, info: &CheckInfo, out: &mut String) {
     for (f, kind) in program.natives.values() {
+        if !matches!(
+            kind,
+            Native::New | Native::Send | Native::Recv | Native::Close | Native::Sender | Native::Select(_)
+        ) {
+            continue;
+        }
         let header = fn_header(f, &format!("loom_fn_{}", f.name));
         let ret = c_type(&f.ret);
         let mut drop = "NULL".to_string();
@@ -195,6 +201,7 @@ pub fn wrappers(program: &Program, info: &CheckInfo, out: &mut String) {
                 }
                 out.push_str("        default: break;\n        }\n        loom_unlock();\n        return arm;\n    }\n");
             }
+            _ => {}
         }
         out.push_str("}\n");
     }

@@ -159,6 +159,13 @@ pub struct Arm {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Builtin {
+    Map(Type, Type),
+    Pool(Type),
+    Id(Type),
+}
+
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub generics: Vec<String>,
@@ -166,6 +173,7 @@ pub struct StructDecl {
     pub name: String,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
+    pub builtin: Option<Builtin>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +185,14 @@ pub struct MethodDecl {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExternDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Program {
     pub channels: std::collections::BTreeMap<String, Type>,
     pub natives: std::collections::BTreeMap<String, (Func, Native)>,
@@ -184,6 +200,7 @@ pub struct Program {
     pub obligations: Vec<(Type, String, Span)>,
     // Explicit type applications shared by type and expression syntax.
     pub applications: std::collections::BTreeMap<String, (String, Vec<Type>)>,
+    pub externs: Vec<ExternDecl>,
     pub functions: Vec<Func>,
     pub structs: Vec<StructDecl>,
     pub methods: Vec<MethodDecl>,
@@ -201,6 +218,7 @@ pub struct Func {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum Native {
     New,
     Send,
@@ -208,6 +226,27 @@ pub enum Native {
     Close,
     Sender,
     Select(bool),
+    MapNew(Type, Type),
+    MapSet(Type, Type),
+    MapGet(Type, Type),
+    MapContains(Type, Type),
+    MapRemove(Type, Type),
+    MapLen(Type, Type),
+    MapIsEmpty(Type, Type),
+    PoolNew(Type),
+    PoolInsert(Type),
+    PoolGet(Type),
+    PoolSet(Type),
+    PoolRemove(Type),
+    PoolContains(Type),
+    PoolLen(Type),
+    PoolIsEmpty(Type),
+    ArgsLen,
+    ArgsGet,
+    FileWrite,
+    FileRead,
+    Assert,
+    IntToString,
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +369,7 @@ pub enum Expr {
     IntLit(i64),
     BoolLit(bool),
     StringLit(String),
+    UnitLit,
     Ident(String, Span),
     Unary {
         op: UnaryOp,

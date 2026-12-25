@@ -45,6 +45,7 @@ fn prelude(name: &str, params: &[&str], good: &str, bad: &str) -> StructDecl {
         ],
         fields: vec![],
         span,
+        builtin: None,
     }
 }
 
@@ -61,6 +62,7 @@ pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
         structs: vec![],
         methods: vec![],
         applications: Map::new(),
+        externs: src.externs.clone(),
     };
     let mut l = Lower {
         file,
@@ -85,6 +87,7 @@ fn mangle(base: &str, args: &[Type]) -> String {
         let a = match t {
             Type::Vec(inner) => format!("vec_{}", inner),
             Type::Struct(n) => format!("s_{n}"),
+            Type::Unit => "unit".to_string(),
             _ => t.to_string(),
         };
         s.push_str(&format!("_{}_{}", a.len(), a));
@@ -128,7 +131,13 @@ impl Lower<'_> {
         format!("@{}", self.serial)
     }
     fn run(&mut self) -> Checked<()> {
-        let mut names = Set::from(["chan".to_string(), "Sender".to_string()]);
+        let mut names = Set::from([
+            "chan".to_string(),
+            "Sender".to_string(),
+            "Map".to_string(),
+            "Pool".to_string(),
+            "Id".to_string(),
+        ]);
         for d in self.src.structs.clone() {
             if !names.insert(d.name.clone()) {
                 return Err(Diagnostic::new(
@@ -169,6 +178,34 @@ impl Lower<'_> {
             }
         }
         names.clear();
+        let mut extern_names = Set::new();
+        for e in self.src.externs.clone() {
+            if e.name.starts_with("LoomNative")
+                || e.name.starts_with("LoomTask")
+                || matches!(e.name.as_str(), "chan" | "main")
+            {
+                return Err(self.err(e.span, "reserved runtime name"));
+            }
+            if !extern_names.insert(e.name.clone()) {
+                return Err(Diagnostic::new(
+                    "E0103",
+                    "duplicate function",
+                    self.file,
+                    e.span,
+                ));
+            }
+            for p in &e.params {
+                if p.mode != ParamMode::In {
+                    return Err(self.err(p.span, "extern parameters are passed by value"));
+                }
+                if !matches!(p.ty, Type::Int | Type::Bool | Type::String) {
+                    return Err(self.err(p.span, "unsupported extern parameter type"));
+                }
+            }
+            if !matches!(e.ret, Type::Int | Type::Bool | Type::Unit) {
+                return Err(self.err(e.span, "unsupported extern return type"));
+            }
+        }
         for f in self.src.functions.clone() {
             for (_, bound) in &f.bounds {
                 if !self.src.interfaces.contains(bound) {
@@ -186,7 +223,7 @@ impl Lower<'_> {
             {
                 return Err(self.err(f.span, "reserved runtime name"));
             }
-            if !names.insert(f.name.clone()) {
+            if !names.insert(f.name.clone()) || extern_names.contains(&f.name) {
                 return Err(Diagnostic::new(
                     "E0103",
                     "duplicate function",
@@ -253,7 +290,7 @@ impl Lower<'_> {
                     return Ok(t.clone());
                 }
                 let (base, args) = self.application(n);
-                if !matches!(base.as_str(), "chan" | "Sender")
+                if !matches!(base.as_str(), "chan" | "Sender" | "Map" | "Pool" | "Id")
                     && self.decl(&base).is_none()
                     && args.is_empty()
                 {
@@ -273,6 +310,9 @@ impl Lower<'_> {
     fn instantiate(&mut self, base: &str, args: Vec<Type>, span: Span) -> Checked<Type> {
         if matches!(base, "chan" | "Sender") {
             return self.channel(base, args, span);
+        }
+        if matches!(base, "Map" | "Pool" | "Id") {
+            return self.builtin(base, args, span);
         }
         let mut d = self
             .decl(base)
@@ -357,7 +397,7 @@ impl Lower<'_> {
                     self.check_args(std::slice::from_ref(t), span)?
                 }
                 Type::Struct(n) if self.instances.contains_key(n) => {}
-                Type::Int | Type::Bool | Type::String | Type::BoxInt => {}
+                Type::Int | Type::Bool | Type::String | Type::BoxInt | Type::Unit => {}
                 Type::Borrow(..) => {
                     return Err(Diagnostic::new(
                         "E0203",
@@ -521,8 +561,94 @@ impl Lower<'_> {
                 variants: vec![],
                 generics: vec![],
                 span,
+                builtin: None,
             });
         }
+        Ok(named(&name))
+    }
+
+    fn builtin_value(&self, t: &Type, span: Span) -> Checked<()> {
+        match t {
+            Type::Int | Type::Bool | Type::BoxInt | Type::String => Ok(()),
+            Type::Struct(n) => {
+                if let Some((base, _)) = self.instances.get(n) {
+                    if !matches!(base.as_str(), "Map" | "Pool" | "Id" | "chan" | "Sender")
+                        && self.decl(base).is_some_and(|d| {
+                            d.variants.is_empty() && !self.src.interfaces.contains(base)
+                        })
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(self.err(span, "unsupported element type"))
+            }
+            _ => Err(self.err(span, "unsupported element type")),
+        }
+    }
+
+    fn cloneable(&self, t: &Type) -> bool {
+        match t {
+            Type::Int | Type::Bool | Type::BoxInt | Type::String => true,
+            Type::Struct(n) => match self.instances.get(n) {
+                Some((b, _)) if b == "Id" => true,
+                Some((b, _)) if matches!(b.as_str(), "Map" | "Pool" | "Id" | "chan" | "Sender") => {
+                    false
+                }
+                Some((b, _)) if b == "Option" || b == "Result" => false,
+                Some(_) => self
+                    .out
+                    .structs
+                    .iter()
+                    .find(|d| d.name == *n)
+                    .is_some_and(|d| {
+                        d.variants.is_empty() && d.fields.iter().all(|f| self.cloneable(&f.ty))
+                    }),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn builtin(&mut self, base: &str, args: Vec<Type>, span: Span) -> Checked<Type> {
+        let arity = if base == "Map" { 2 } else { 1 };
+        if args.len() != arity {
+            return Err(self.err(span, "wrong type argument count"));
+        }
+        self.check_args(&args, span)?;
+        match base {
+            "Map" => {
+                if !matches!(args[0], Type::Int | Type::String) {
+                    return Err(self.err(span, "Map key type must be int or String"));
+                }
+                self.builtin_value(&args[1], span)?;
+            }
+            _ => self.builtin_value(&args[0], span)?,
+        }
+        let name = mangle(base, &args);
+        if let Some((prev, types)) = self.instances.get(&name) {
+            if prev != base || types != &args {
+                return Err(self.err(span, "conflicting type specialization"));
+            }
+            return Ok(named(&name));
+        }
+        if self.instances.len() > 4096 {
+            return Err(self.err(span, "type instantiation limit exceeded"));
+        }
+        self.instances
+            .insert(name.clone(), (base.into(), args.clone()));
+        let builtin = match base {
+            "Map" => Builtin::Map(args[0].clone(), args[1].clone()),
+            "Pool" => Builtin::Pool(args[0].clone()),
+            _ => Builtin::Id(args[0].clone()),
+        };
+        self.out.structs.push(StructDecl {
+            name: name.clone(),
+            fields: vec![],
+            variants: vec![],
+            generics: vec![],
+            span,
+            builtin: Some(builtin),
+        });
         Ok(named(&name))
     }
 
@@ -873,6 +999,7 @@ impl Lower<'_> {
             Expr::IntLit(_) => Type::Int,
             Expr::BoolLit(_) => Type::Bool,
             Expr::StringLit(_) => Type::String,
+            Expr::UnitLit => Type::Unit,
             Expr::Ident(n, _) => {
                 if let Some(t) = cx.locals.get(n) {
                     t.clone()
@@ -929,7 +1056,55 @@ impl Lower<'_> {
                 args,
                 span,
             } => {
+                if let Expr::Ident(app, _) = receiver.as_ref() {
+                    let (base, types) = self.application(app);
+                    if matches!(base.as_str(), "Map" | "Pool") {
+                        if method != "new" {
+                            return Err(Diagnostic::new(
+                                "E0102",
+                                "unknown container method",
+                                self.file,
+                                *span,
+                            ));
+                        }
+                        if !args.is_empty() {
+                            return Err(self.err(*span, "new expects no arguments"));
+                        }
+                        let types = types
+                            .iter()
+                            .map(|t| self.resolve(t, &cx.subst, *span))
+                            .collect::<Checked<Vec<_>>>()?;
+                        let ty = self.instantiate(&base, types.clone(), *span)?;
+                        let kind = if base == "Map" {
+                            Native::MapNew(types[0].clone(), types[1].clone())
+                        } else {
+                            Native::PoolNew(types[0].clone())
+                        };
+                        let callee = self.native(kind, vec![], ty.clone(), *span);
+                        *e = Expr::Call {
+                            callee,
+                            args: vec![],
+                            span: *span,
+                        };
+                        return Ok(ty);
+                    }
+                }
                 let b = self.expr(cx, receiver, None)?;
+                if let Some((base, types)) = self.origin(&b) {
+                    if matches!(base.as_str(), "Map" | "Pool") {
+                        let recv = (**receiver).clone();
+                        let owned = std::mem::take(args);
+                        let (callee, call_args, ret) = self.container_method(
+                            cx, recv, &base, &types, method, owned, *span,
+                        )?;
+                        *e = Expr::Call {
+                            callee,
+                            args: call_args,
+                            span: *span,
+                        };
+                        return Ok(ret);
+                    }
+                }
                 if let Some(elem) = self.out.channels.get(&b.to_string()).cloned() {
                     let sender = self.origin(&b).unwrap().0 == "Sender";
                     let mut params = vec![(ParamMode::In, b)];
@@ -1004,6 +1179,47 @@ impl Lower<'_> {
                 let (n, types) = self.application(callee);
                 if n.starts_with("LoomNative") || n.starts_with("LoomTask") {
                     return Err(self.err(*span, "reserved runtime function"));
+                }
+                if let Some(ext) = self.src.externs.iter().find(|e| e.name == n).cloned() {
+                    if !types.is_empty() {
+                        return Err(self.err(*span, "extern functions take no type arguments"));
+                    }
+                    if args.len() != ext.params.len() {
+                        return Err(self.err(*span, "wrong argument count for extern function"));
+                    }
+                    for (arg, p) in args.iter_mut().zip(ext.params.iter()) {
+                        if arg.mode != ArgMode::In {
+                            return Err(self.err(arg.span, "extern arguments are passed by value"));
+                        }
+                        self.expr(cx, &mut arg.expr, Some(&p.ty))?;
+                    }
+                    return Ok(ext.ret);
+                }
+                if let Some((params, ret, kind)) = self.builtin_call(&n, &cx.subst, *span)? {
+                    if !types.is_empty() {
+                        return Err(self.err(*span, "builtin functions take no type arguments"));
+                    }
+                    if args.len() != params.len() {
+                        return Err(Diagnostic::new(
+                            "E0101",
+                            format!(
+                                "'{}' expects {} argument(s), got {}",
+                                n,
+                                params.len(),
+                                args.len()
+                            ),
+                            self.file,
+                            *span,
+                        ));
+                    }
+                    for (arg, (_, pty)) in args.iter_mut().zip(params.iter()) {
+                        if arg.mode != ArgMode::In {
+                            return Err(self.err(arg.span, "builtin arguments are passed by value"));
+                        }
+                        self.expr(cx, &mut arg.expr, Some(pty))?;
+                    }
+                    *callee = self.native(kind, params, ret.clone(), *span);
+                    return Ok(ret);
                 }
                 if n == "chan" {
                     let args_ty = types
@@ -1165,6 +1381,203 @@ impl Lower<'_> {
                 ty.clone()
             }
         })
+    }
+
+    fn builtin_call(
+        &mut self,
+        name: &str,
+        subst: &Env,
+        span: Span,
+    ) -> Checked<Option<(Vec<(ParamMode, Type)>, Type, Native)>> {
+        let r = match name {
+            "args_len" => (
+                vec![],
+                Type::Int,
+                Native::ArgsLen,
+            ),
+            "args_get" => (
+                vec![(ParamMode::In, Type::Int)],
+                Type::String,
+                Native::ArgsGet,
+            ),
+            "assert" => (
+                vec![(ParamMode::In, Type::Bool)],
+                Type::Unit,
+                Native::Assert,
+            ),
+            "int_to_string" => (
+                vec![(ParamMode::In, Type::Int)],
+                Type::String,
+                Native::IntToString,
+            ),
+            "file_read" => {
+                let _ = subst;
+                let ret = self.instantiate("Result", vec![Type::String, Type::String], span)?;
+                (
+                    vec![(ParamMode::In, Type::String)],
+                    ret,
+                    Native::FileRead,
+                )
+            }
+            "file_write" => {
+                let _ = subst;
+                let ret = self.instantiate("Result", vec![Type::Unit, Type::String], span)?;
+                (
+                    vec![(ParamMode::In, Type::String), (ParamMode::In, Type::String)],
+                    ret,
+                    Native::FileWrite,
+                )
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(r))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn container_method(
+        &mut self,
+        cx: &mut Context,
+        receiver: Expr,
+        base: &str,
+        types: &[Type],
+        method: &str,
+        mut args: Vec<CallArg>,
+        span: Span,
+    ) -> Checked<(String, Vec<CallArg>, Type)> {
+        let recv_ty = named(&mangle(base, types));
+        let opt = |this: &mut Self, ty: &Type| -> Checked<Type> {
+            this.instantiate("Option", vec![ty.clone()], span)
+        };
+        let mut recv_mode = ParamMode::In;
+        let mut params: Vec<(ParamMode, Type)> = vec![(ParamMode::In, recv_ty.clone())];
+        let mut explicit: Vec<Type> = Vec::new();
+        let (ret, kind) = if base == "Map" {
+            let (k, v) = (types[0].clone(), types[1].clone());
+            match method {
+                "set" => {
+                    recv_mode = ParamMode::InOut;
+                    explicit = vec![k.clone(), v.clone()];
+                    params.push((ParamMode::Sink, k.clone()));
+                    params.push((ParamMode::Sink, v.clone()));
+                    (Type::Unit, Native::MapSet(k, v))
+                }
+                "get" => {
+                    if !self.cloneable(&v) {
+                        return Err(Diagnostic::new(
+                            "E0101",
+                            "Map.get requires a copy or cloneable value type",
+                            self.file,
+                            span,
+                        ));
+                    }
+                    explicit = vec![k.clone()];
+                    params.push((ParamMode::In, k.clone()));
+                    (opt(self, &v)?, Native::MapGet(k, v))
+                }
+                "contains" => {
+                    explicit = vec![k.clone()];
+                    params.push((ParamMode::In, k.clone()));
+                    (Type::Bool, Native::MapContains(k, v))
+                }
+                "remove" => {
+                    recv_mode = ParamMode::InOut;
+                    explicit = vec![k.clone()];
+                    params.push((ParamMode::In, k.clone()));
+                    (opt(self, &v)?, Native::MapRemove(k, v))
+                }
+                "len" => (Type::Int, Native::MapLen(k, v)),
+                "is_empty" => (Type::Bool, Native::MapIsEmpty(k, v)),
+                _ => {
+                    return Err(Diagnostic::new(
+                        "E0102",
+                        format!("unknown Map method '{}'", method),
+                        self.file,
+                        span,
+                    ))
+                }
+            }
+        } else {
+            let t = types[0].clone();
+            let idt = self.instantiate("Id", vec![t.clone()], span)?;
+            match method {
+                "insert" => {
+                    recv_mode = ParamMode::InOut;
+                    explicit = vec![t.clone()];
+                    params.push((ParamMode::Sink, t.clone()));
+                    (idt, Native::PoolInsert(t))
+                }
+                "get" => {
+                    if !self.cloneable(&t) {
+                        return Err(Diagnostic::new(
+                            "E0101",
+                            "Pool.get requires a copy or cloneable element type",
+                            self.file,
+                            span,
+                        ));
+                    }
+                    explicit = vec![idt.clone()];
+                    params.push((ParamMode::In, idt));
+                    (opt(self, &t)?, Native::PoolGet(t))
+                }
+                "set" => {
+                    recv_mode = ParamMode::InOut;
+                    explicit = vec![idt.clone(), t.clone()];
+                    params.push((ParamMode::In, idt));
+                    params.push((ParamMode::Sink, t.clone()));
+                    (Type::Bool, Native::PoolSet(t))
+                }
+                "remove" => {
+                    recv_mode = ParamMode::InOut;
+                    explicit = vec![idt.clone()];
+                    params.push((ParamMode::In, idt));
+                    (opt(self, &t)?, Native::PoolRemove(t))
+                }
+                "contains" => {
+                    explicit = vec![idt.clone()];
+                    params.push((ParamMode::In, idt));
+                    (Type::Bool, Native::PoolContains(t))
+                }
+                "len" => (Type::Int, Native::PoolLen(t)),
+                "is_empty" => (Type::Bool, Native::PoolIsEmpty(t)),
+                _ => {
+                    return Err(Diagnostic::new(
+                        "E0102",
+                        format!("unknown Pool method '{}'", method),
+                        self.file,
+                        span,
+                    ))
+                }
+            }
+        };
+        params[0].0 = recv_mode;
+        if args.len() != explicit.len() {
+            return Err(Diagnostic::new(
+                "E0101",
+                format!(
+                    "'{}' expects {} argument(s), got {}",
+                    method,
+                    explicit.len(),
+                    args.len()
+                ),
+                self.file,
+                span,
+            ));
+        }
+        for (i, a) in args.iter_mut().enumerate() {
+            self.expr(cx, &mut a.expr, Some(&explicit[i]))?;
+        }
+        let callee = self.native(kind, params, ret.clone(), span);
+        let mut call_args = vec![CallArg {
+            mode: if recv_mode == ParamMode::InOut {
+                ArgMode::InOut
+            } else {
+                ArgMode::In
+            },
+            expr: receiver,
+            span,
+        }];
+        call_args.append(&mut args);
+        Ok((callee, call_args, ret))
     }
 
     fn lower_match(

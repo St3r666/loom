@@ -32,7 +32,7 @@ pub enum TokenKind {
     TyBoxInt,
     TyString,
     TyVec,
-    FutureKw(String),
+    Extern,
     Ident(String),
     IntLit(i64),
     StringLit(String),
@@ -193,7 +193,7 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 "enum" => TokenKind::Enum,
                 "match" => TokenKind::Match,
                 "interface" => TokenKind::Interface,
-                "extern" => TokenKind::FutureKw(word),
+                "extern" => TokenKind::Extern,
                 _ => TokenKind::Ident(word),
             };
             tokens.push(Token { kind, span });

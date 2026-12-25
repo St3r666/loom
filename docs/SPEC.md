@@ -2,7 +2,7 @@
 
 This document is the authoritative contract for the Loom language, the `loomc` CLI, diagnostic codes, and staged implementation milestones.
 
-Current compiler: `loomc 0.4.0-m3` (`"milestone": "m3"` in `loomc doctor --json`).
+Current compiler: `loomc 1.0.0-m4` (`"milestone": "m4"` in `loomc doctor --json`).
 
 ## 1. Design goals
 
@@ -51,7 +51,7 @@ Struct field paths may be passed at call sites: `inout pair.a`, `inout pair.b`, 
 8. **No null pointers.** Absence is represented by `Option[T]`.
 9. **Bounds safety.** `Vec[T]` indexing `v[i]` and index assignment `v[i] = val` check `0 <= i < len` at runtime and trap with `loom: index out of bounds` on stderr and exit code `102`.
 10. **Checked integer arithmetic (zero C11 UB).** Signed 64-bit `+`, `-`, `*`, `/`, `%`, and unary `-` perform overflow and divide-by-zero checks in strictly conforming C11 before executing the operation. Overflow (`INT64_MAX + 1`, `INT64_MIN / -1`, `-INT64_MIN`) prints `loom: integer overflow` to stderr and exits `102`. Division or remainder by zero prints `loom: division by zero` to stderr and exits `102`.
-11. **Observable drop tracing.** Setting `LOOM_TRACE_DROPS=1` in the runtime environment causes owned heap allocations (`BoxInt`, `String`, `Vec[T]`) to emit `[loom-trace] alloc #<id> val=<v>`, `[loom-trace] drop #<id> val=<v>`, and an `atexit` `[loom-trace] summary allocs=<A> drops=<D> live=<L>` line to stderr without altering stdout. `BoxInt` values are their stored int, `String` values are UTF-8 byte lengths, and `Vec` values are their element counts at creation/drop time.
+11. **Observable drop tracing.** Setting `LOOM_TRACE_DROPS=1` in the runtime environment causes owned heap allocations (`BoxInt`, `String`, `Vec[T]`, `Map[K, V]`, `Pool[T]`) to emit `[loom-trace] alloc #<id> val=<v>`, `[loom-trace] drop #<id> val=<v>`, and an `atexit` `[loom-trace] summary allocs=<A> drops=<D> live=<L>` line to stderr without altering stdout. `BoxInt` values are their stored int, `String` values are UTF-8 byte lengths, `Vec` values are their element counts at creation/drop time, and `Map`/`Pool` values are their live entry/element counts at drop.
 
 ### String and Vec types (M1)
 
@@ -130,22 +130,73 @@ fn dynread(x: Counter) -> int { return x.get() }
 - `select { x = a.recv() => { ... }, b.recv() => { ... }, default => { ... } }` runs exactly one ready arm (a buffered value or a closed, drained channel, which yields `None`). Without `default` it blocks until an arm is ready; with `default` it runs `default` when no arm is ready. Among multiple ready arms one is chosen pseudo-randomly so a closed channel cannot starve the others. All queues share one monitor, so checking arms and sleeping are atomic with no lost wakeups or busy-spin, and no user code or drop runs while the monitor is held.
 - Generated C11 uses pthreads on POSIX/WSL and Win32 threads on Windows under strict C11 flags (`-pthread` on POSIX).
 
+### Map[K, V] (M4)
+
+`Map[K, V]` is an owned, non-`Copy` heap hash map with deterministic drop of all entries and its backing table. `LOOM_TRACE_DROPS=1` stays balanced (`live=0`).
+
+- Key types: `int` or `String`. Value types: `int`, `bool`, `BoxInt`, `String`, or a plain user struct (not `Map`, `Pool`, `Id`, `Option`, `Result`, or an interface).
+- `Map[K, V].new()` creates an empty map.
+- `m.set(key, val)` inserts or overwrites and returns `()`; an overwritten owned value is dropped immediately. The receiver requires `var` (`inout`); non-`Copy` keys or values require `move`.
+- `m.get(key) -> Option[V]` returns `None` when absent; for `Copy` values `Some` copies the value, for `String` or cloneable structs `Some` clones it (requiring a cloneable value type, `E0101`).
+- `m.contains(key) -> bool` tests presence without mutation.
+- `m.remove(key) -> Option[V]` removes the entry and moves the owned value out, or returns `None`.
+- `m.len() -> int` and `m.is_empty() -> bool`.
+
+### Pool[T] and Id[T] (M4)
+
+`Pool[T]` is an owned, non-`Copy` generational arena; `Id[T]` is `Copy` and comparable with `==`/`!=`. Element types follow the same set of allowed value types as `Map` values. Dropping a pool drops all live elements in slot order, then frees its backing storage (`live=0` under drop tracing).
+
+- `Pool[T].new()` creates an empty pool.
+- `p.insert(val) -> Id[T]` allocates a new slot or reuses a free slot with an incremented generation (`>= 1`); non-`Copy` values require `move`.
+- `p.get(id) -> Option[T]` returns `None` for out-of-range ids or stale generations; `Some` copies `Copy` elements or clones cloneable elements (otherwise `E0101`), matching `Map.get`.
+- `p.set(id, val) -> bool` updates a live slot, dropping the old value and returning `true`; stale or invalid ids drop `val` and return `false`.
+- `p.remove(id) -> Option[T]` frees a live slot, bumps its generation so all old ids become stale, and returns `Some(val)`; invalid/stale ids return `None`.
+- `p.contains(id) -> bool`, `p.len() -> int`, `p.is_empty() -> bool`.
+
+Mutating operations (`insert`, `set`, `remove`) require a mutable receiver (`inout self`).
+
+### extern "C" FFI and `--link-c` (M4)
+
+```loom
+extern "C" {
+    fn abs(n: int) -> int;
+    fn puts(s: String) -> int;
+    fn srand(seed: int);
+}
+```
+
+- `extern "C" { ... }` declares external functions with scalar signatures. Multiple declarations are separated by `;` or newlines. Parameter and return types are `int` (`int64_t`), `bool` (`bool`), `String` (`const char *`, read-only borrow), and `()` (`void`, also the default return when `->` is omitted). Mode markers default to `in`.
+- Extern names are reserved against `LoomNative*`, `LoomTask*`, `chan*`, and `main`; duplicate declarations or declarations that collide with Loom functions are rejected (`E0101`/`E0103`). Calls are typechecked against the declaration.
+- Emitted C11 declares prototypes only for user externs, skipping functions already declared by the C standard headers (`abs`, `labs`, `llabs`, `atoi`, `atol`, `atoll`, `strlen`, `strcmp`, `strncmp`, `puts`, `putchar`, `exit`) to avoid conflicting libc prototypes.
+- `loomc build` and `loomc run` accept repeatable `--link-c <file.c>` flags. Each extra C11 source is compiled and linked into the binary under both MSVC (`/std:c11 /W4 /WX`) and GCC/Clang (`-std=c11 ... -pthread`).
+
+### CLI, file I/O, assertions, and int formatting (M4)
+
+- The generated entry point is `int main(int argc, char **argv)`, capturing arguments for the program.
+- `args_len() -> int` returns the argument count (including the program name).
+- `args_get(i: int) -> String` returns the `i`-th argument as an owned `String`, bounds-checked to `0 <= i < args_len()`; out-of-range traps with `loom: index out of bounds` on stderr and exit code `102`.
+- `file_write(path: String, content: String) -> Result[(), String]` borrows both arguments, writes the full content to `path`, and returns `Ok(())` or `Err(message)`.
+- `file_read(path: String) -> Result[String, String]` borrows the path, reads the whole file, and returns `Ok(content)` or `Err(message)`.
+- `assert(cond: bool)` does nothing when true; when false it prints `loom: assertion failed\n` to stderr and exits `102`.
+- `int_to_string(v: int) -> String` formats a signed 64-bit integer as an owned decimal `String`.
+- File APIs use `fopen_s` under `_MSC_VER` and standard `fopen` elsewhere.
+
 ## 3. CLI contract (`loomc`)
 
 All commands operate on UTF-8 `.lm` source files.
 
 | Command | Purpose | Exit codes |
 | :--- | :--- | :--- |
-| `loomc --version` | Print compiler version, embedded git revision, and source fingerprint (`loomc <ver> (rev <rev>, fp <16-hex>)`). Current version string: `loomc 0.4.0-m3 (rev <rev>, fp <16-hex>)`. | `0` |
-| `loomc doctor [--json]` | Read-only environment check for `loomc` (including `git_rev`, 64-hex `source_fingerprint`, and `"milestone":"m3"`), C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
+| `loomc --version` | Print compiler version, embedded git revision, and source fingerprint (`loomc <ver> (rev <rev>, fp <16-hex>)`). Current version string: `loomc 1.0.0-m4 (rev <rev>, fp <16-hex>)`. | `0` |
+| `loomc doctor [--json]` | Read-only environment check for `loomc` (including `git_rev`, 64-hex `source_fingerprint`, and `"milestone":"m4"`), C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
 | `loomc check [--format text\|json] <file.lm>` | Lex, parse, typecheck, and run MVS ownership, exclusivity, escape, and definite-initialization analysis. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc emit-c [--format text\|json] <file.lm> [-o <out.c>]` | Check and emit deterministic C11 source to `-o` or stdout. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
-| `loomc build [--format text\|json] [--cc <path>] [--sanitize <mode>] <file.lm> -o <out_bin>` | Check, emit C11, compile with strict C11 flags into `<out_bin>`, and clean temp files. | `0` built, `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
-| `loomc run [--format text\|json] [--cc <path>] [--sanitize <mode>] <file.lm> [-- <args...>]` | Build in a disposable temp directory, run the binary forwarding stdout and stderr, clean temp files, and return the program's exit code. | Program exit code on run (`102` on Loom runtime trap), `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
+| `loomc build [--format text\|json] [--cc <path>] [--sanitize <mode>] [--link-c <file.c>]... <file.lm> -o <out_bin>` | Check, emit C11, compile with strict C11 flags into `<out_bin>`, and clean temp files. Repeatable `--link-c` extra C11 sources are compiled and linked into the binary. | `0` built, `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
+| `loomc run [--format text\|json] [--cc <path>] [--sanitize <mode>] [--link-c <file.c>]... <file.lm> [-- <args...>]` | Build in a disposable temp directory (including any `--link-c` sources), run the binary forwarding stdout and stderr, clean temp files, and return the program's exit code. | Program exit code on run (`102` on Loom runtime trap), `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
 
 `--sanitize <mode>` accepts `none`, `address`, `undefined`, `thread`, or `rtc`. If the host C compiler does not support the requested sanitizer mode, `loomc build` and `loomc run` exit `2` with an explicit diagnostic and never silently downgrade to `none`.
 
-Exit code `101` indicates an unhandled Rust compiler panic and is always a compiler bug. Exit code `102` indicates a defined Loom runtime safety trap (integer overflow, division by zero, null box access, out-of-bounds `Vec` access, or out-of-memory).
+Exit code `101` indicates an unhandled Rust compiler panic and is always a compiler bug. Exit code `102` indicates a defined Loom runtime safety trap (integer overflow, division by zero, null box access, out-of-bounds `Vec` or `args_get` access, failed `assert`, or out-of-memory).
 
 ## 4. Diagnostic format
 
@@ -192,7 +243,7 @@ JSON format (`--format json`):
 - `E0302`: Unreachable `match` arm (M2).
 - `E0303`: Type does not satisfy required `interface` (M3).
 - `E0401`: Concurrent data-race violation (illegal borrow capture in `spawn` or non-owned send on `chan`) (M3).
-- `E0501`: Unimplemented milestone feature encountered by current compiler stage (for example `extern`).
+- `E0501`: Unimplemented milestone feature encountered by current compiler stage (a language feature reserved for a later milestone or separate tooling). `extern "C"` is implemented in M4.
 
 ## 6. Staged milestones
 
@@ -202,4 +253,4 @@ JSON format (`--format json`):
 | **M1 (Composites & Ownership)** | `struct` values and literals, fields, `impl` methods (`self`/`inout self`/`sink self`), reverse-field recursive `drop`, path-based disjoint field exclusivity (`inout pair.a`/`inout pair.b`, `inout p.x`, `move p.a`), `E0203` borrow escape in fields/returns/borrowed fields, `E0204` definite initialization, `defer` LIFO on block/return/break/continue, loop-condition temporary cleanup, `String` (escapes, methods, `+`, `==`/`!=`, `println`), `Vec[T]` (`int`, `bool`, `BoxInt`, `String`, structs; push/index/set/for, drops, bounds traps), `break`/`continue`. | Implemented and live-verified |
 | **M2 (ADTs & Generics)** | `enum` tagged unions, exhaustive `match` (`E0301`/`E0302`), `Option[T]`, `Result[T, E]`, `?` propagation with drop/defer unwinding, `[T]` generic monomorphization. | Implemented; verified by the M2 suite |
 | **M3 (Interfaces & Concurrency)** | Implicit `interface` (static bounds and non-escaping fat pointers), `scope`, `spawn`, `chan[T]`, `select`, `E0303`, `E0401`, TSan race checks. | Implemented; verified by the M3 suite and WSL GCC TSan/ASan |
-| **M4 (Tooling & FFI)** | `loom fmt`, `loom test`, `extern "C"` FFI, `Map[K, V]`, `Pool[T]`/`Id[T]` generational arena, file and network stdlib. | Specified, precondition-gated |
+| **M4 (Tooling & FFI)** | `extern "C"` FFI and repeatable `--link-c`, `Map[K, V]`, `Pool[T]`/`Id[T]` generational arena, CLI args (`args_len`/`args_get`), `file_read`/`file_write`, `assert`, `int_to_string`; `loom fmt`/`loom test` tooling delivered separately. | Core compiler/runtime implemented and live-verified; `loom fmt`/`loom test` staged separately |

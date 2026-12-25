@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
-    expr_path, format_path, paths_overlap, ArgMode, BinOp, CallArg, Diagnostic, Expr, Func,
-    ParamMode, Program, Span, Stmt, Type, UnaryOp,
+    expr_path, format_path, paths_overlap, ArgMode, BinOp, Builtin, CallArg, Diagnostic, Expr,
+    Func, ParamMode, Program, Span, Stmt, Type, UnaryOp,
 };
 
 #[derive(Debug, Clone)]
@@ -15,6 +15,7 @@ pub struct FnSig {
 pub struct StructDef {
     pub interface: bool,
     pub channel: bool,
+    pub builtin: Option<Builtin>,
     pub variants: Vec<crate::ast::Variant>,
     pub fields: Vec<(String, Type)>,
     pub span: Span,
@@ -23,6 +24,7 @@ pub struct StructDef {
 #[derive(Debug, Clone)]
 pub struct CheckInfo {
     pub sigs: BTreeMap<String, FnSig>,
+    pub externs: BTreeMap<String, FnSig>,
     pub methods: BTreeMap<String, BTreeMap<String, FnSig>>,
     pub structs: BTreeMap<String, StructDef>,
     pub struct_order: Vec<String>,
@@ -65,11 +67,15 @@ fn is_copy_ty_rec(
             }
             let res = structs
                 .get(name)
-                .map(|d| {
-                    !d.channel
-                        && d.fields
-                            .iter()
-                            .all(|(_, t)| is_copy_ty_rec(t, structs, visiting))
+                .map(|d| match &d.builtin {
+                    Some(Builtin::Id(_)) => true,
+                    Some(_) => false,
+                    None => {
+                        !d.channel
+                            && d.fields
+                                .iter()
+                                .all(|(_, t)| is_copy_ty_rec(t, structs, visiting))
+                    }
                 })
                 .unwrap_or(false);
             visiting.remove(name);
@@ -98,7 +104,7 @@ fn validate_type(
     match ty {
         Type::Int | Type::Bool | Type::BoxInt | Type::String => true,
         Type::Unit => {
-            if ctx == TypeCtx::Return {
+            if matches!(ctx, TypeCtx::Return | TypeCtx::StructField) {
                 true
             } else {
                 diags.push(Diagnostic::new(
@@ -227,6 +233,7 @@ fn satisfies(
 pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut sigs: BTreeMap<String, FnSig> = BTreeMap::new();
+    let mut externs: BTreeMap<String, FnSig> = BTreeMap::new();
     let mut methods: BTreeMap<String, BTreeMap<String, FnSig>> = BTreeMap::new();
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
 
@@ -305,6 +312,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
             StructDef {
                 channel: program.channels.contains_key(&decl.name),
                 interface: program.interfaces.contains(&decl.name),
+                builtin: decl.builtin.clone(),
                 variants: decl.variants.clone(),
                 fields,
                 span: decl.span,
@@ -440,6 +448,52 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         }
     }
 
+    // Extern declarations are callable FFI functions with scalar C types.
+    for e in &program.externs {
+        let mut ok = true;
+        if e.name == "main" || sigs.contains_key(&e.name) {
+            diags.push(Diagnostic::new(
+                "E0103",
+                format!("duplicate or reserved extern function '{}'", e.name),
+                file,
+                e.span,
+            ));
+            ok = false;
+        }
+        for p in &e.params {
+            if !matches!(p.ty, Type::Int | Type::Bool | Type::String) {
+                diags.push(Diagnostic::new(
+                    "E0101",
+                    format!("unsupported extern parameter type '{}'", p.ty),
+                    file,
+                    p.span,
+                ));
+                ok = false;
+            }
+        }
+        if !matches!(e.ret, Type::Int | Type::Bool | Type::Unit) {
+            diags.push(Diagnostic::new(
+                "E0101",
+                format!("unsupported extern return type '{}'", e.ret),
+                file,
+                e.span,
+            ));
+            ok = false;
+        }
+        if ok {
+            let sig = FnSig {
+                params: e
+                    .params
+                    .iter()
+                    .map(|p| (ParamMode::In, p.ty.clone()))
+                    .collect(),
+                ret: e.ret.clone(),
+            };
+            sigs.insert(e.name.clone(), sig.clone());
+            externs.insert(e.name.clone(), sig);
+        }
+    }
+
     for (ty, interface, span) in &program.obligations {
         if !satisfies(&methods, &structs, ty, interface) {
             diags.push(Diagnostic::new(
@@ -502,6 +556,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
     if diags.is_empty() {
         Ok(CheckInfo {
             sigs,
+            externs,
             methods,
             structs,
             struct_order,
@@ -1164,8 +1219,11 @@ impl<'a> FnChecker<'a> {
                 span,
             } => {
                 let struct_names: BTreeSet<String> = self.structs.keys().cloned().collect();
+                let synthetic = name.starts_with('@');
                 if let Some(ann) = ty {
-                    validate_type(ann, *span, TypeCtx::Let, &struct_names, &self.file, &mut self.diags);
+                    if !(synthetic && *ann == Type::Unit) {
+                        validate_type(ann, *span, TypeCtx::Let, &struct_names, &self.file, &mut self.diags);
+                    }
                 }
                 let init_ty = init
                     .as_ref()
@@ -1184,7 +1242,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 let final_ty = ty.clone().or(init_ty).unwrap_or(Type::Int);
-                if final_ty == Type::Unit {
+                if final_ty == Type::Unit && !synthetic {
                     self.err(
                         "E0101",
                         format!("cannot bind unit value '()' to '{}'", name),
@@ -2074,6 +2132,10 @@ impl<'a> FnChecker<'a> {
                 ty: Type::Bool,
                 borrowed: false,
             }),
+            Expr::UnitLit => Some(ExprInfo {
+                ty: Type::Unit,
+                borrowed: false,
+            }),
             Expr::StringLit(_) => Some(ExprInfo {
                 ty: Type::String,
                 borrowed: false,
@@ -2308,8 +2370,14 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                     BinOp::Eq | BinOp::Ne => {
+                        let id_equal = lt == rt
+                            && matches!(&lt, Type::Struct(n) if matches!(
+                                self.structs.get(n).and_then(|d| d.builtin.as_ref()),
+                                Some(Builtin::Id(_))
+                            ));
                         let ok = (lt == rt && matches!(lt, Type::Bool | Type::Int))
-                            || (lt == Type::String && rt == Type::String);
+                            || (lt == Type::String && rt == Type::String)
+                            || id_equal;
                         if ok {
                             Some(ExprInfo {
                                 ty: Type::Bool,

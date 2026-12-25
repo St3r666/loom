@@ -1,6 +1,6 @@
 use crate::ast::{
-    ArgMode, Arm, BinOp, CallArg, Diagnostic, Expr, FieldDecl, Func, MethodDecl, Param, ParamMode,
-    Program, Receive, Span, Stmt, StructDecl, Type, UnaryOp, Variant,
+    ArgMode, Arm, BinOp, CallArg, Diagnostic, Expr, ExternDecl, FieldDecl, Func, MethodDecl,
+    Param, ParamMode, Program, Receive, Span, Stmt, StructDecl, Type, UnaryOp, Variant,
 };
 use crate::lexer::{Token, TokenKind};
 
@@ -97,6 +97,7 @@ impl<'a> Parser<'a> {
         let mut functions = Vec::new();
         let mut structs = Vec::new();
         let mut methods = Vec::new();
+        let mut externs = Vec::new();
         while !matches!(self.peek().kind, TokenKind::Eof) {
             self.eat_semicolons();
             if matches!(self.peek().kind, TokenKind::Eof) {
@@ -130,22 +131,16 @@ impl<'a> Parser<'a> {
                 TokenKind::Interface => {
                     self.parse_impl_decl(&mut methods, Some((&mut interfaces, &mut structs)));
                 }
-                TokenKind::FutureKw(kw) => {
-                    let kw = kw.clone();
-                    let span = self.peek().span;
-                    self.err(
-                        "E0501",
-                        format!("construct '{}' is planned for a later milestone (not yet implemented in M3)", kw),
-                        span,
-                    );
-                    self.advance();
-                    self.sync_top_level();
+                TokenKind::Extern => {
+                    if self.parse_extern_block(&mut externs).is_none() {
+                        self.sync_top_level();
+                    }
                 }
                 _ => {
                     let span = self.peek().span;
                     self.err(
                         "E0002",
-                        "expected top-level declaration ('fn', 'struct', 'enum', or 'impl')",
+                        "expected top-level declaration ('fn', 'struct', 'enum', 'impl', or 'extern')",
                         span,
                     );
                     self.advance();
@@ -159,10 +154,112 @@ impl<'a> Parser<'a> {
             interfaces,
             obligations: vec![],
             applications: std::mem::take(&mut self.applications),
+            externs,
             functions,
             structs,
             methods,
         }
+    }
+
+    fn parse_extern_block(&mut self, externs: &mut Vec<ExternDecl>) -> Option<()> {
+        let span = self.advance().span;
+        let abi = match self.peek().kind.clone() {
+            TokenKind::StringLit(s) => {
+                self.advance();
+                s
+            }
+            _ => {
+                let s = self.peek().span;
+                self.err("E0002", "expected ABI string after 'extern'", s);
+                return None;
+            }
+        };
+        if abi != "C" {
+            self.err(
+                "E0002",
+                format!("unsupported extern ABI \"{}\"; only \"C\" is supported", abi),
+                span,
+            );
+        }
+        if !self.expect(TokenKind::LBrace, "'{' after extern ABI") {
+            return None;
+        }
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            self.eat_semicolons();
+            if matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                break;
+            }
+            if !matches!(self.peek().kind, TokenKind::Fn) {
+                let s = self.peek().span;
+                self.err("E0002", "expected 'fn' in extern \"C\" block", s);
+                self.advance();
+                continue;
+            }
+            let fspan = self.peek().span;
+            self.advance();
+            let name = self.parse_ident("expected extern function name")?;
+            if !self.expect(TokenKind::LParen, "'('") {
+                return None;
+            }
+            let mut params = Vec::new();
+            if !matches!(self.peek().kind, TokenKind::RParen) {
+                loop {
+                    let p_span = self.peek().span;
+                    let p_name = self.parse_ident("expected parameter name")?;
+                    if !self.expect(TokenKind::Colon, "':'") {
+                        return None;
+                    }
+                    let mode = match self.peek().kind {
+                        TokenKind::In => {
+                            self.advance();
+                            ParamMode::In
+                        }
+                        TokenKind::InOut => {
+                            self.advance();
+                            ParamMode::InOut
+                        }
+                        TokenKind::Sink => {
+                            self.advance();
+                            ParamMode::Sink
+                        }
+                        _ => ParamMode::In,
+                    };
+                    let ty = self.parse_type()?;
+                    params.push(Param {
+                        name: p_name,
+                        mode,
+                        ty,
+                        span: p_span,
+                    });
+                    if matches!(self.peek().kind, TokenKind::Comma) {
+                        self.advance();
+                        if matches!(self.peek().kind, TokenKind::RParen) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !self.expect(TokenKind::RParen, "')'") {
+                return None;
+            }
+            let ret = if matches!(self.peek().kind, TokenKind::Arrow) {
+                self.advance();
+                self.parse_type()?
+            } else {
+                Type::Unit
+            };
+            externs.push(ExternDecl {
+                name,
+                params,
+                ret,
+                span: fspan,
+            });
+            self.eat_semicolons();
+        }
+        self.expect(TokenKind::RBrace, "'}' to close extern block");
+        Some(())
     }
 
     fn sync_top_level(&mut self) {
@@ -173,7 +270,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::Enum
                 | TokenKind::Struct
                 | TokenKind::Impl
-                | TokenKind::FutureKw(_)
+                | TokenKind::Extern
         ) {
             self.advance();
         }
@@ -219,6 +316,7 @@ impl<'a> Parser<'a> {
             span,
             generics,
             variants: vec![],
+            builtin: None,
         })
     }
 
@@ -258,6 +356,7 @@ impl<'a> Parser<'a> {
                 variants: vec![],
                 generics: vec![],
                 span,
+                builtin: None,
             });
         }
         let Some(struct_name) = self.application(struct_name) else {
@@ -500,15 +599,6 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let inner = self.parse_type()?;
                 Some(Type::Borrow(ParamMode::InOut, Box::new(inner)))
-            }
-            TokenKind::FutureKw(kw) => {
-                self.err(
-                    "E0501",
-                    format!("type '{}' is not yet implemented in M3", kw),
-                    span,
-                );
-                self.advance();
-                None
             }
             _ => {
                 self.err(
@@ -798,16 +888,6 @@ impl<'a> Parser<'a> {
                 }
                 self.eat_semicolons();
                 Some(Stmt::Continue { span })
-            }
-            TokenKind::FutureKw(kw) => {
-                let kw = kw.clone();
-                self.err(
-                    "E0501",
-                    format!("construct '{}' is planned for a later milestone (not yet implemented in M3)", kw),
-                    span,
-                );
-                self.advance();
-                None
             }
             _ => {
                 let expr = self.parse_expr()?;
@@ -1126,6 +1206,10 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LParen => {
                 self.advance();
+                if matches!(self.peek().kind, TokenKind::RParen) {
+                    self.advance();
+                    return Some(Expr::UnitLit);
+                }
                 let saved = self.allow_struct_lit;
                 self.allow_struct_lit = true;
                 let res = self.parse_expr();
@@ -1135,15 +1219,6 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 Some(expr)
-            }
-            TokenKind::FutureKw(kw) => {
-                self.err(
-                    "E0501",
-                    format!("construct '{}' is planned for a later milestone (not yet implemented in M3)", kw),
-                    span,
-                );
-                self.advance();
-                None
             }
             _ => {
                 self.err("E0002", "expected expression", span);
@@ -1288,6 +1363,7 @@ impl<'a> Parser<'a> {
             variants,
             fields: vec![],
             span,
+            builtin: None,
         })
     }
 

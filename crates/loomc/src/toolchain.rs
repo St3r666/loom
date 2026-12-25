@@ -178,6 +178,7 @@ fn find_msvc_vcvars64() -> Option<PathBuf> {
 pub fn compile_c11(
     cc: &CCompiler,
     c_path: &Path,
+    extra_c: &[PathBuf],
     out_bin: &Path,
     scratch_dir: &Path,
     sanitize: SanitizeMode,
@@ -209,7 +210,11 @@ pub fn compile_c11(
             if cfg!(unix) {
                 cmd.arg("-pthread");
             }
-            cmd.arg(c_path).arg("-o").arg(out_bin);
+            cmd.arg(c_path);
+            for extra in extra_c {
+                cmd.arg(extra);
+            }
+            cmd.arg("-o").arg(out_bin);
             let output = cmd
                 .output()
                 .map_err(|e| format!("failed to invoke C compiler '{}': {}", program, e))?;
@@ -227,7 +232,10 @@ pub fn compile_c11(
             }
         }
         CCompiler::Msvc { vcvars64 } => {
-            let obj_path = scratch_dir.join("loom_out.obj");
+            let obj_dir = scratch_dir.join("loom_obj");
+            if let Err(e) = fs::create_dir_all(&obj_dir) {
+                return Err(format!("failed to create MSVC object dir: {}", e));
+            }
             let san_flags = match sanitize {
                 SanitizeMode::None => "/O2",
                 SanitizeMode::Address => "/Od /Zi /fsanitize=address",
@@ -240,13 +248,19 @@ pub fn compile_c11(
                 }
             };
             let bat_path = scratch_dir.join("loom_msvc_build.cmd");
+            let mut sources = format!("\"{}\"", c_path.display());
+            for extra in extra_c {
+                sources.push_str(&format!(" \"{}\"", extra.display()));
+            }
+            let bs = r"\\";
             let bat_content = format!(
-                "@echo off\r\ncall \"{}\" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c11 /W4 /WX {} \"/Fe:{}\" \"/Fo:{}\" \"{}\"\r\n",
+                "@echo off\r\ncall \"{}\" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c11 /W4 /WX {} \"/Fe:{}\" \"/Fo:{}{}\" {}\r\n",
                 vcvars64.display(),
                 san_flags,
                 out_bin.display(),
-                obj_path.display(),
-                c_path.display()
+                obj_dir.display(),
+                bs,
+                sources
             );
             fs::write(&bat_path, bat_content)
                 .map_err(|e| format!("failed to write MSVC build wrapper script: {}", e))?;
@@ -301,7 +315,7 @@ pub fn probe_capabilities(cc: &CCompiler) -> SanitizerProbes {
         let bin_name = if cfg!(windows) { "probe.exe" } else { "probe" };
         let bin_file = dir.join(bin_name);
         let ok = fs::write(&c_file, probe_src).is_ok()
-            && compile_c11(cc, &c_file, &bin_file, &dir, mode).is_ok()
+            && compile_c11(cc, &c_file, &[], &bin_file, &dir, mode).is_ok()
             && Command::new(&bin_file)
                 .output()
                 .map(|o| o.status.success())

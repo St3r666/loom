@@ -5,6 +5,7 @@ mod codegen;
 mod concurrency;
 mod lexer;
 mod parser;
+mod stdlib;
 mod toolchain;
 
 use std::env;
@@ -15,7 +16,7 @@ use std::process::{Command, ExitCode};
 use ast::{diagnostics_to_json, json_escape, Diagnostic};
 use toolchain::{compile_c11, discover_c_compiler, make_scratch_dir, probe_capabilities, SanitizeMode};
 
-const VERSION: &str = "0.4.0-m3";
+const VERSION: &str = "1.0.0-m4";
 const GIT_REV: &str = env!("LOOM_GIT_REV");
 const SRC_FINGERPRINT: &str = env!("LOOM_SRC_FINGERPRINT");
 
@@ -64,8 +65,8 @@ fn print_usage() {
            doctor [--json] [--cc <path>]                    Inspect compiler and C11 toolchain\n\
            check [--format text|json] <file.lm>             Parse, typecheck, and verify MVS safety\n\
            emit-c [--format text|json] <file.lm> [-o out.c] Emit deterministic C11\n\
-           build [options] <file.lm> -o <out_bin>           Compile .lm to a native executable\n\
-           run [options] <file.lm> [-- <args...>]           Compile and run in a disposable temp dir"
+           build [options] --link-c <file.c> <file.lm> -o <out_bin>  Compile .lm to a native executable\n\
+           run [options] --link-c <file.c> <file.lm> [-- <args...>]  Compile and run in a disposable temp dir"
     );
 }
 
@@ -120,7 +121,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     if json {
         println!(
-            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m3\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
+            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m4\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
             json_escape(VERSION),
             json_escape(GIT_REV),
             json_escape(SRC_FINGERPRINT),
@@ -155,6 +156,16 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(2)
+    }
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
     }
 }
 
@@ -361,6 +372,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut out_bin: Option<PathBuf> = None;
     let mut cc_override: Option<String> = None;
     let mut sanitize = SanitizeMode::None;
+    let mut link_c: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -407,6 +419,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
                         return ExitCode::from(2);
                     }
                 }
+                i += 2;
+            }
+            "--link-c" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --link-c requires a C source path");
+                    return ExitCode::from(2);
+                }
+                link_c.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             arg if arg.starts_with('-') => {
@@ -475,7 +495,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let res = compile_c11(&cc, &c_path, &out_bin_path, &scratch, sanitize);
+    let out_bin_abs = absolute_path(&out_bin_path);
+    let extra_c: Vec<PathBuf> = link_c.iter().map(|p| absolute_path(p)).collect();
+    let res = compile_c11(&cc, &c_path, &extra_c, &out_bin_abs, &scratch, sanitize);
     let _ = fs::remove_dir_all(&scratch);
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -491,6 +513,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut file: Option<PathBuf> = None;
     let mut cc_override: Option<String> = None;
     let mut sanitize = SanitizeMode::None;
+    let mut link_c: Vec<PathBuf> = Vec::new();
     let mut prog_args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -534,6 +557,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
                         return ExitCode::from(2);
                     }
                 }
+                i += 2;
+            }
+            "--link-c" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --link-c requires a C source path");
+                    return ExitCode::from(2);
+                }
+                link_c.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             arg if arg.starts_with('-') => {
@@ -592,7 +623,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    if let Err(e) = compile_c11(&cc, &c_path, &bin_path, &scratch, sanitize) {
+    let extra_c: Vec<PathBuf> = link_c.iter().map(|p| absolute_path(p)).collect();
+    if let Err(e) = compile_c11(&cc, &c_path, &extra_c, &bin_path, &scratch, sanitize) {
         let _ = fs::remove_dir_all(&scratch);
         eprintln!("error: {}", e);
         return ExitCode::from(2);
@@ -872,5 +904,167 @@ fn main() -> int {
         check_str(src).unwrap();
         let conflict = src.replace("Some(x) => x", "Some(y) => { x = 2; y }");
         assert!(check_str(&conflict).unwrap_err().iter().any(|d| d.code == "E0202"));
+    }
+
+    #[test]
+    fn map_codegen_and_checks() {
+        let src = r#"
+struct Pair { n: int, label: String }
+fn main() {
+    var m: Map[String, String] = Map[String, String].new()
+    let k = "red".clone()
+    let v = "one".clone()
+    m.set(move k, move v)
+    match m.get("red") { Some(s) => { println(s) } None => {} }
+    let had = m.contains("red")
+    let gone = m.remove("red")
+    let n = m.len()
+    let e = m.is_empty()
+    var p: Map[int, Pair] = Map[int, Pair].new()
+    p.set(1, Pair { n: 2, label: "x".clone() })
+    return
+}
+"#;
+        let c = check_str(src).expect("map should compile");
+        assert_eq!(c, check_str(src).unwrap());
+        assert!(c.contains("loom_hashmap"));
+        assert!(c.contains("loom_map_desc_"));
+        for (body, code) in [
+            ("let m: Map[String, String] = Map[String, String].new() let s = \"a\".clone() let v = \"b\".clone() m.set(move s, v)", "E0206"),
+            ("let m: Map[bool, int] = Map[bool, int].new()", "E0101"),
+            ("var m: Map[String, String] = Map[String, String].new() let s = \"a\".clone() let v = \"b\".clone() m.set(move s, v)", "E0206"),
+            ("struct Big { v: Vec[int] } var m: Map[int, Big] = Map[int, Big].new() let g = m.get(1)", "E0101"),
+            ("var m: Map[int, int] = Map[int, int].new() m.bogus()", "E0102"),
+        ] {
+            let src = if body.starts_with("struct Big") {
+                format!("{} fn main() {{ {} }}", &body[..body.find(" var m").unwrap()], &body[body.find(" var m").unwrap() + 1..])
+            } else {
+                format!("fn main() {{ {} }}", body)
+            };
+            let errors = check_str(&src).unwrap_err();
+            assert!(errors.iter().any(|d| d.code == code), "{src}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn pool_id_codegen_and_checks() {
+        let src = r#"
+struct Node { value: int, name: String }
+fn main() {
+    var p: Pool[int] = Pool[int].new()
+    let id: Id[int] = p.insert(5)
+    let same = id == id
+    let diff = id != id
+    let ok = p.set(id, 6)
+    let has = p.contains(id)
+    match p.get(id) { Some(v) => { print_int(v) } None => {} }
+    match p.remove(id) { Some(v) => { print_int(v) } None => {} }
+    let n = p.len()
+    let e = p.is_empty()
+    var q: Pool[Node] = Pool[Node].new()
+    let nid: Id[Node] = q.insert(Node { value: 1, name: "a".clone() })
+    return
+}
+"#;
+        let c = check_str(src).expect("pool should compile");
+        assert_eq!(c, check_str(src).unwrap());
+        assert!(c.contains("loom_pool"));
+        assert!(c.contains("loom_pool_desc_"));
+        assert!(c.contains("f_index") && c.contains("f_gen"));
+        for (src, code) in [
+            ("fn main() { let p: Pool[int] = Pool[int].new() let i = p.insert(1) }", "E0205"),
+            ("fn main() { var p: Pool[String] = Pool[String].new() let s = \"a\".clone() let i = p.insert(s) }", "E0206"),
+            ("fn main() { var p: Pool[int] = Pool[int].new() let i = p.insert(1) let x: Id[String] = i }", "E0101"),
+            ("fn main() { var p: Map[int, Map[int, int]] = Map[int, Map[int, int]].new() }", "E0101"),
+            ("struct Big { v: Vec[int] } fn main() { var p: Pool[Big] = Pool[Big].new() let i: Id[Big] = p.insert(Big { v: Vec[int].new() }) let g = p.get(i) }", "E0101"),
+            ("fn main() { var p: Pool[int] = Pool[int].new() let i = p.insert(1) p.nope() }", "E0102"),
+        ] {
+            let errors = check_str(src).unwrap_err();
+            assert!(errors.iter().any(|d| d.code == code), "{src}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn extern_c_parsing_and_codegen() {
+        let src = r#"
+extern "C" {
+    fn ext_add(a: int, b: int) -> int;
+    fn ext_flag(x: bool) -> bool
+    fn ext_puts(s: String) -> int
+    fn ext_noop(x: int)
+}
+fn main() {
+    let s = "hi".clone()
+    let r = ext_add(1, 2)
+    let b = ext_flag(true)
+    let p = ext_puts(s)
+    ext_noop(r)
+}
+"#;
+        let c = check_str(src).expect("extern should compile");
+        assert_eq!(c, check_str(src).unwrap());
+        assert!(c.contains("extern int64_t ext_add(int64_t, int64_t);"));
+        assert!(c.contains("extern bool ext_flag(bool);"));
+        assert!(c.contains("extern int64_t ext_puts(const char *);"));
+        assert!(c.contains("extern void ext_noop(int64_t);"));
+        assert!(c.matches("ext_add(").count() >= 2);
+        let libc = check_str("extern \"C\" { fn abs(n: int) -> int }\nfn main() { let x = abs(-5) }").unwrap();
+        assert!(!libc.contains("extern int64_t abs"));
+        for (src, code) in [
+            ("extern \"C\" { fn main() -> int } fn main() {}", "E0101"),
+            ("extern \"C\" { fn f(x: int) } extern \"C\" { fn f(y: int) } fn main() {}", "E0103"),
+            ("extern \"C\" { fn f(x: Vec[int]) } fn main() {}", "E0101"),
+            ("extern \"C\" { fn f[T](x: T) } fn main() {}", "E0002"),
+            ("extern \"C\" { fn f(x: int) -> int } fn f(x: int) -> int { return x } fn main() {}", "E0103"),
+            ("extern \"C\" { fn f(x: int) -> int } fn main() { f(1, 2) }", "E0101"),
+            ("extern \"C\" { fn f(x: int) -> int } fn main() { f(true) }", "E0101"),
+        ] {
+            let errors = match check_str(src) {
+                Err(e) => e,
+                Ok(_) => panic!("expected {code} for {src}"),
+            };
+            assert!(errors.iter().any(|d| d.code == code), "{src}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn io_args_assert_and_int_to_string() {
+        let src = r#"
+fn roundtrip() -> Result[(), String] {
+    file_write("tmp.txt", "abc")?
+    return Ok(())
+}
+fn load() -> Result[String, String] {
+    let s = file_read("tmp.txt")?
+    return Ok(s)
+}
+fn main() {
+    let n = args_len()
+    let first = args_get(0)
+    assert(n > 0)
+    let t = int_to_string(-42)
+    println(t)
+    let r = roundtrip()
+    return
+}
+"#;
+        let c = check_str(src).expect("io builtins should compile");
+        assert_eq!(c, check_str(src).unwrap());
+        assert!(c.contains("loom_argc") && c.contains("loom_argv"));
+        assert!(c.contains("loom_args_get") && c.contains("loom_int_to_string"));
+        assert!(c.contains("loom: assertion failed"));
+        assert!(c.contains("fopen_s") && c.contains("fopen("));
+        for (src, code) in [
+            ("fn main() { assert(1) }", "E0101"),
+            ("fn main() { let s = args_get(\"x\") }", "E0101"),
+            ("fn main() { let x: bool = args_len() }", "E0101"),
+            ("fn main() { let r = file_write(\"p\") }", "E0101"),
+            ("fn main() { let r = file_read(1) }", "E0101"),
+            ("fn main() { let s: String = int_to_string(true) }", "E0101"),
+            ("fn main() { let x: int = file_read(\"p\") }", "E0101"),
+        ] {
+            let errors = check_str(src).unwrap_err();
+            assert!(errors.iter().any(|d| d.code == code), "{src}: {errors:?}");
+        }
     }
 }
