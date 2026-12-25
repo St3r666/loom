@@ -12,22 +12,35 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    For,
     Return,
+    Defer,
+    Break,
+    Continue,
+    Struct,
+    Impl,
+    SelfKw,
     True,
     False,
     TyInt,
     TyBool,
     TyBoxInt,
+    TyString,
+    TyVec,
     FutureKw(String),
     Ident(String),
     IntLit(i64),
+    StringLit(String),
     LParen,
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Comma,
     Colon,
     Semicolon,
+    Dot,
     Arrow,
     Eq,
     EqEq,
@@ -148,17 +161,81 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
+                "for" => TokenKind::For,
                 "return" => TokenKind::Return,
+                "defer" => TokenKind::Defer,
+                "break" => TokenKind::Break,
+                "continue" => TokenKind::Continue,
+                "struct" => TokenKind::Struct,
+                "impl" => TokenKind::Impl,
+                "self" => TokenKind::SelfKw,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,
                 "int" => TokenKind::TyInt,
                 "bool" => TokenKind::TyBool,
                 "BoxInt" => TokenKind::TyBoxInt,
-                "struct" | "enum" | "match" | "interface" | "defer" | "scope" | "spawn"
-                | "chan" | "select" | "extern" => TokenKind::FutureKw(word),
+                "String" => TokenKind::TyString,
+                "Vec" => TokenKind::TyVec,
+                "enum" | "match" | "interface" | "scope" | "spawn" | "chan" | "select"
+                | "extern" => TokenKind::FutureKw(word),
                 _ => TokenKind::Ident(word),
             };
             tokens.push(Token { kind, span });
+            continue;
+        }
+
+        if ch == '"' {
+            let start = span;
+            i += 1;
+            col += 1;
+            let mut out = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '"' {
+                    i += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if c == '\n' {
+                    break;
+                }
+                if c == '\\' {
+                    if i + 1 >= chars.len() {
+                        break;
+                    }
+                    let esc = chars[i + 1];
+                    match esc {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        _ => {
+                            diags.push(Diagnostic::new(
+                                "E0001",
+                                format!("unknown escape sequence '\\{}' in string literal", esc),
+                                file,
+                                start,
+                            ));
+                        }
+                    }
+                    i += 2;
+                    col += 2;
+                    continue;
+                }
+                out.push(c);
+                i += 1;
+                col += 1;
+            }
+            if !closed {
+                diags.push(Diagnostic::new("E0001", "unterminated string literal", file, start));
+                continue;
+            }
+            tokens.push(Token {
+                kind: TokenKind::StringLit(out),
+                span,
+            });
             continue;
         }
 
@@ -185,9 +262,12 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             ')' => Some(TokenKind::RParen),
             '{' => Some(TokenKind::LBrace),
             '}' => Some(TokenKind::RBrace),
+            '[' => Some(TokenKind::LBracket),
+            ']' => Some(TokenKind::RBracket),
             ',' => Some(TokenKind::Comma),
             ':' => Some(TokenKind::Colon),
             ';' => Some(TokenKind::Semicolon),
+            '.' => Some(TokenKind::Dot),
             '=' => Some(TokenKind::Eq),
             '!' => Some(TokenKind::Bang),
             '<' => Some(TokenKind::Lt),

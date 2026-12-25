@@ -2,18 +2,32 @@
 
 This document is the authoritative contract for the Loom language, the `loomc` CLI, diagnostic codes, and staged implementation milestones.
 
+Current compiler: `loomc 0.2.0-m1` (`"milestone": "m1"` in `loomc doctor --json`).
+
 ## 1. Design goals
 
 Loom targets CLI tools, backend services, concurrent network programs, and general native utilities.
 
 1. Guarantee memory safety without garbage collection and without lifetime annotations (`'a`).
 2. Keep daily syntax low-ceremony, with `.` member and variant access and `[T]` generic syntax.
-3. Compile to readable, deterministic, strict C11 (`-std=c11 -Wall -Wextra -Werror` or MSVC `/std:c11 /W4 /WX`).
+3. Compile to readable, deterministic, strict C11 (`-std=c11 -Wall -Wextra -Werror -pedantic-errors` or MSVC `/std:c11 /W4 /WX`).
 4. Enforce fail-closed verification: every memory-safety rule has explicit negative compile-time or runtime tests.
 
 ## 2. Memory model (MVS and non-escaping borrows)
 
-Every value has a single owner. Values are either `Copy` (`int`, `bool`, fixed-width scalars) or linear owned values (`BoxInt`, `String`, `Vec[T]`, `Map[K, V]`, user `struct` containing owned fields).
+Every value has a single owner. Values are either `Copy` (`int`, `bool`, and `struct` values whose fields are all `Copy`) or linear owned values (`BoxInt`, `String`, `Vec[T]`, and user `struct` values containing owned fields).
+
+### Structs, fields, and methods (M1)
+
+- Declaration: `struct Point { x: int, y: int }` (trailing comma optional).
+- Construction: `Point { x: 1, y: 2 }`; every field must appear exactly once with the declared type. Struct literals are disallowed directly inside `if`/`while`/`for` header expressions to keep condition parsing unambiguous.
+- Field access: `p.x` reads or mutates a field. Mutation requires a mutable `var` binding or `inout` access; assigning a field through an immutable `let` binding is `E0205`.
+- Methods: `impl Point { fn sum(self) -> int { ... } fn bump(inout self, d: int) { ... } fn into_x(sink self) -> int { ... } }`.
+  - `self` is an `in` (read-only) borrow of the receiver.
+  - `inout self` requires a mutable receiver and participates in path exclusivity against every other argument at the call site.
+  - `sink self` transfers ownership of the receiver; non-`Copy` receivers require `move` semantics on the receiver binding and are dropped by the callee.
+- Drop: every non-`Copy` struct gets a deterministic `drop` that drops owned fields in reverse declaration order, recursively for nested owned structs, `String`, `Vec[T]`, and `BoxInt`. `Copy` structs have no drop.
+- Moves out of fields: `move p.a` transfers one field at a call site; remaining fields still drop normally, while the moved field is zeroed and not dropped again.
 
 ### Parameter passing modes
 
@@ -23,16 +37,32 @@ Every value has a single owner. Values are either `Copy` (`int`, `bool`, fixed-w
 | `inout` | `x: inout T` | `inout x` | Exclusive mutable non-escaping borrow. Caller keeps ownership and must bind `x` with `var`. |
 | `sink` | `x: sink T` | `move x` (non-`Copy`) or `x` (`Copy`) | Transfers ownership to callee. Non-`Copy` caller binding becomes moved and cannot be read, borrowed, or moved again until re-assigned. |
 
+Struct field paths may be passed at call sites: `inout pair.a`, `inout pair.b`, `pair.a` (read-only borrow), and `move pair.a`.
+
 ### Safety invariants
 
-1. **Law of Exclusivity.** Within a single call or active borrow scope, an `inout` path cannot overlap any other `in` or `inout` path rooted at the same binding. Disjoint struct fields (for example `p.x` and `p.y`) are allowed once structs land in M1.
-2. **Non-escaping borrows.** `in` and `inout` references are second-class. They cannot be stored in structs, enums, collections, or globals, and cannot be returned from functions.
-3. **Immutability by default.** `let` bindings cannot be reassigned or passed as `inout`. `var` bindings allow reassignment and `inout` borrows.
-4. **Deterministic cleanup.** Owned values run `drop` in reverse declaration order at scope exit, on `return`, on `?` early return, and before reassignment. Moved bindings are not dropped by the caller.
-5. **No null pointers.** Absence is represented by `Option[T]`.
-6. **Bounds safety.** Slice and vector indexing checks bounds at runtime and traps with exit code `102` on out-of-bounds access.
-7. **Checked integer arithmetic (zero C11 UB).** Signed 64-bit `+`, `-`, `*`, `/`, `%`, and unary `-` perform overflow and divide-by-zero checks in strictly conforming C11 before executing the operation. Overflow (`INT64_MAX + 1`, `INT64_MIN / -1`, `-INT64_MIN`) prints `loom: integer overflow` to stderr and exits `102`. Division or remainder by zero prints `loom: division by zero` to stderr and exits `102`.
-8. **Observable drop tracing.** Setting `LOOM_TRACE_DROPS=1` in the runtime environment causes owned heap allocations (`BoxInt` in M0) to emit `[loom-trace] alloc #<id> val=<v>`, `[loom-trace] drop #<id> val=<v>`, and an `atexit` `[loom-trace] summary allocs=<A> drops=<D> live=<L>` line to stderr without altering stdout.
+1. **Law of Exclusivity (path-based).** Within a single call or active borrow scope, exclusive accesses (`inout` or `move`) may not overlap another `in` or exclusive access rooted at the same binding. Paths are compared by prefix: a whole binding overlaps any of its fields, and identical field paths overlap, while disjoint struct fields (for example `inout pair.a` and `inout pair.b`, or `pair.a` and `inout pair.b`) are allowed. An active `for x in v` loop holds a read-only borrow of `v`; mutating, index-assigning, or moving `v` in the loop body is rejected with `E0202`.
+2. **Non-escaping borrows.** `in` and `inout` references are second-class. They cannot be stored in struct fields, enums, collections, or globals, cannot be returned from functions (including `-> in T` / `-> inout T` signatures), and moving out of an `in`/`inout` parameter or a field of a borrowed parameter is rejected with `E0203`.
+3. **Immutability by default.** `let` bindings cannot be reassigned or passed as `inout`. `var` bindings allow reassignment and `inout` borrows. An uninitialized typed `let x: T` may be initialized once (for example in both branches of an `if`); after initialization it is immutable.
+4. **Definite initialization.** Typed declarations without initializers (`var x: int`, `let x: int`, `var b: BoxInt`) are allowed. Reading, borrowing, or moving a possibly uninitialized binding fails with `E0204`. Assigning in both `if` and `else` branches marks the binding initialized after the `if`; assigning in only one branch leaves it possibly uninitialized (`E0204` on subsequent use).
+5. **Deterministic cleanup.** Owned locals run `drop` in reverse declaration order at scope exit, on `return`, and when leaving via `break` or `continue`. Struct fields drop in reverse declaration order; `Vec[T]` drops live elements from last to first and then frees its backing buffer. Moved bindings are not dropped by the caller.
+6. **`defer`.** `defer stmt` or `defer { ... }` registers cleanup that runs in strict LIFO order at scope exit, before owned locals of that scope are dropped. Defers run on normal block end, early `return`, `break`, and `continue`. `break`/`continue` outside a loop is a syntax error (`E0002`); `return` inside a `defer` is rejected (`E0002`).
+7. **Condition temporaries.** Temporary owned values created while evaluating an `if`, `while`, or `for` condition are dropped after the condition is evaluated on every iteration (including `while box_get(box_new(i)) < 3`), never hoisted out of the loop. Short-circuit `&&`/`||` right-hand-side temporaries are dropped at the end of the right-hand side evaluation.
+8. **No null pointers.** Absence is represented by `Option[T]`.
+9. **Bounds safety.** `Vec[T]` indexing `v[i]` and index assignment `v[i] = val` check `0 <= i < len` at runtime and trap with `loom: index out of bounds` on stderr and exit code `102`.
+10. **Checked integer arithmetic (zero C11 UB).** Signed 64-bit `+`, `-`, `*`, `/`, `%`, and unary `-` perform overflow and divide-by-zero checks in strictly conforming C11 before executing the operation. Overflow (`INT64_MAX + 1`, `INT64_MIN / -1`, `-INT64_MIN`) prints `loom: integer overflow` to stderr and exits `102`. Division or remainder by zero prints `loom: division by zero` to stderr and exits `102`.
+11. **Observable drop tracing.** Setting `LOOM_TRACE_DROPS=1` in the runtime environment causes owned heap allocations (`BoxInt`, `String`, `Vec[T]`) to emit `[loom-trace] alloc #<id> val=<v>`, `[loom-trace] drop #<id> val=<v>`, and an `atexit` `[loom-trace] summary allocs=<A> drops=<D> live=<L>` line to stderr without altering stdout. `BoxInt` values are their stored int, `String` values are UTF-8 byte lengths, and `Vec` values are their element counts at creation/drop time.
+
+### String and Vec types (M1)
+
+- `String`: owned heap UTF-8 string. String literals `"..."` support `\n`, `\t`, `\"`, and `\\` escapes.
+  - `s.len() -> int`, `s.is_empty() -> bool`, `s.clone() -> String`, `s.concat(other: String) -> String`
+  - `s1 + s2 -> String`, `s1 == s2 -> bool`, `s1 != s2 -> bool` (byte-for-byte content equality)
+  - `println(s: String)` prints the string followed by a newline.
+- `Vec[T]` for concrete element types `int`, `bool`, `BoxInt`, `String`, and user structs:
+  - `Vec[T].new()`, `v.push(val)` (takes ownership; non-`Copy` variables require `move v`), `v.len() -> int`, `v.is_empty() -> bool`
+  - `v[i]` read (non-`Copy` elements are read-only borrows; cannot be moved out by index) and `v[i] = val` (drops the old non-`Copy` element)
+  - `for x in v { ... }` read-only borrow of `v`; `x` is `Copy` by value or a read-only reference for owned elements.
 
 ## 3. CLI contract (`loomc`)
 
@@ -40,16 +70,16 @@ All commands operate on UTF-8 `.lm` source files.
 
 | Command | Purpose | Exit codes |
 | :--- | :--- | :--- |
-| `loomc --version` | Print compiler version, embedded git revision, and source fingerprint (`loomc <ver> (rev <rev>, fp <16-hex>)`). | `0` |
-| `loomc doctor [--json]` | Read-only environment check for `loomc` (including `git_rev` and 64-hex `source_fingerprint`), C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
-| `loomc check [--format text\|json] <file.lm>` | Lex, parse, typecheck, and run MVS ownership and exclusivity analysis. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
+| `loomc --version` | Print compiler version, embedded git revision, and source fingerprint (`loomc <ver> (rev <rev>, fp <16-hex>)`). Current version string: `loomc 0.2.0-m1 (rev <rev>, fp <16-hex>)`. | `0` |
+| `loomc doctor [--json]` | Read-only environment check for `loomc` (including `git_rev`, 64-hex `source_fingerprint`, and `"milestone":"m1"`), C11 compiler, and sanitizer capabilities. | `0` healthy, `2` missing C11 compiler or broken toolchain |
+| `loomc check [--format text\|json] <file.lm>` | Lex, parse, typecheck, and run MVS ownership, exclusivity, escape, and definite-initialization analysis. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc emit-c [--format text\|json] <file.lm> [-o <out.c>]` | Check and emit deterministic C11 source to `-o` or stdout. | `0` valid, `1` compile diagnostic, `2` CLI or I/O error |
 | `loomc build [--format text\|json] [--cc <path>] [--sanitize <mode>] <file.lm> -o <out_bin>` | Check, emit C11, compile with strict C11 flags into `<out_bin>`, and clean temp files. | `0` built, `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
 | `loomc run [--format text\|json] [--cc <path>] [--sanitize <mode>] <file.lm> [-- <args...>]` | Build in a disposable temp directory, run the binary forwarding stdout and stderr, clean temp files, and return the program's exit code. | Program exit code on run (`102` on Loom runtime trap), `1` compile diagnostic, `2` CLI, I/O, or C toolchain error |
 
 `--sanitize <mode>` accepts `none`, `address`, `undefined`, `thread`, or `rtc`. If the host C compiler does not support the requested sanitizer mode, `loomc build` and `loomc run` exit `2` with an explicit diagnostic and never silently downgrade to `none`.
 
-Exit code `101` indicates an unhandled Rust compiler panic and is always a compiler bug. Exit code `102` indicates a defined Loom runtime safety trap (integer overflow, division by zero, null box access, out-of-bounds access, or out-of-memory).
+Exit code `101` indicates an unhandled Rust compiler panic and is always a compiler bug. Exit code `102` indicates a defined Loom runtime safety trap (integer overflow, division by zero, null box access, out-of-bounds `Vec` access, or out-of-memory).
 
 ## 4. Diagnostic format
 
@@ -80,30 +110,30 @@ JSON format (`--format json`):
 
 ## 5. Error code registry
 
-- `E0001`: Lexer error (invalid character, invalid UTF-8, or malformed literal).
-- `E0002`: Parser syntax error.
-- `E0101`: Type or call arity mismatch.
-- `E0102`: Undefined variable or function.
-- `E0103`: Duplicate function or binding definition in the same scope.
+- `E0001`: Lexer error (invalid character, invalid UTF-8, or malformed/unknown string escape).
+- `E0002`: Parser syntax error, nesting depth guard, `break`/`continue` outside a loop, or `return` inside `defer`.
+- `E0101`: Type or call arity mismatch, invalid field/struct literal type.
+- `E0102`: Undefined variable, function, struct, field, or method.
+- `E0103`: Duplicate function, struct, method, field, or binding definition in the same scope.
 - `E0104`: Missing `main` function or invalid `main` signature (`fn main() -> int` or `fn main()`).
-- `E0201`: Use of moved value (read, borrow, or second move after `sink`/`move` or move assignment).
-- `E0202`: Law of Exclusivity violation (conflicting `inout`/`inout` or `in`/`inout` arguments referencing the same binding or overlapping paths).
-- `E0203`: Escaping borrow (storing or returning an `in` or `inout` reference).
-- `E0204`: Read of possibly uninitialized variable.
-- `E0205`: Mutation or `inout` borrow of an immutable `let` binding or `in` parameter.
-- `E0206`: Call-site mode marker mismatch (missing `inout` or `move`, or forbidden marker for an `in` parameter).
-- `E0301`: Non-exhaustive `match` expression.
-- `E0302`: Unreachable `match` arm.
-- `E0303`: Type does not satisfy required `interface`.
-- `E0401`: Concurrent data-race violation (illegal borrow capture in `spawn` or non-owned send on `chan`).
-- `E0501`: Unimplemented milestone feature encountered by current compiler stage.
+- `E0201`: Use of moved value (read, borrow, or second move after `sink`/`move`, partial-field move, or move assignment).
+- `E0202`: Law of Exclusivity violation (conflicting `inout`/`inout`, `in`/`inout`, `move`/`in` accesses across overlapping path prefixes or active `for`-loop borrows).
+- `E0203`: Escaping borrow (storing or returning an `in` or `inout` reference, or moving out of a borrowed parameter or borrowed parameter field).
+- `E0204`: Read, borrow, move, or field assignment of a possibly uninitialized binding.
+- `E0205`: Mutation or `inout` borrow of an immutable `let` binding, immutable struct field, or `in` parameter.
+- `E0206`: Call-site mode marker mismatch (missing `inout` or `move`, or forbidden marker for an `in` parameter), or non-variable receiver for a mutable operation.
+- `E0301`: Non-exhaustive `match` expression (M2).
+- `E0302`: Unreachable `match` arm (M2).
+- `E0303`: Type does not satisfy required `interface` (M3).
+- `E0401`: Concurrent data-race violation (illegal borrow capture in `spawn` or non-owned send on `chan`) (M3).
+- `E0501`: Unimplemented milestone feature encountered by current compiler stage (for example `enum`, `match`, `interface`, `scope`, `spawn`, `chan`, `select`, `extern`).
 
 ## 6. Staged milestones
 
 | Milestone | Scope | Verification status |
 | :--- | :--- | :--- |
 | **M0 (Bootstrap)** | `loomc` CLI (`--version`, `doctor`, `check`, `emit-c`, `build`, `run`), `fn`, `int`, `bool`, `BoxInt` (owned heap linear type with deterministic `drop`), `let`/`var`, `in`/`inout`/`sink`, `if`/`else`/`while`/`return`, `print_int`, `E0001`–`E0104`, `E0201`, `E0202`, `E0205`, `E0206`, `E0501`, deterministic C11 emission, strict C11 native build. | Implemented and live-verified |
-| **M1 (Composites & Ownership)** | `struct` values, disjoint field exclusivity (`inout p.x`, `inout p.y`), `E0203` borrow escape, `E0204` definite initialization, `defer`, `String`, `Vec[T]` with bounds traps. | Specified, precondition-gated |
+| **M1 (Composites & Ownership)** | `struct` values and literals, fields, `impl` methods (`self`/`inout self`/`sink self`), reverse-field recursive `drop`, path-based disjoint field exclusivity (`inout pair.a`/`inout pair.b`, `inout p.x`, `move p.a`), `E0203` borrow escape in fields/returns/borrowed fields, `E0204` definite initialization, `defer` LIFO on block/return/break/continue, loop-condition temporary cleanup, `String` (escapes, methods, `+`, `==`/`!=`, `println`), `Vec[T]` (`int`, `bool`, `BoxInt`, `String`, structs; push/index/set/for, drops, bounds traps), `break`/`continue`. | Implemented and live-verified |
 | **M2 (ADTs & Generics)** | `enum` tagged unions, exhaustive `match` (`E0301`/`E0302`), `Option[T]`, `Result[T, E]`, `?` propagation with drop/defer unwinding, `[T]` generic monomorphization. | Specified, precondition-gated |
 | **M3 (Interfaces & Concurrency)** | Implicit `interface` (static bounds and non-escaping fat pointers), `scope`, `spawn`, `chan[T]`, `select`, `E0303`, `E0401`, TSan race checks. | Specified, precondition-gated |
 | **M4 (Tooling & FFI)** | `loom fmt`, `loom test`, `extern "C"` FFI, `Map[K, V]`, `Pool[T]`/`Id[T]` generational arena, file and network stdlib. | Specified, precondition-gated |

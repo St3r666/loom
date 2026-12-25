@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::ast::{BinOp, Expr, Func, ParamMode, Program, Stmt, Type, UnaryOp};
-use crate::checker::FnSig;
+use crate::ast::{
+    expr_path, BinOp, CallArg, Expr, Func, ParamMode, PathExpr, Program, Stmt, Type, UnaryOp,
+};
+use crate::checker::CheckInfo;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ArithUsage {
     add: bool,
     sub: bool,
@@ -19,34 +21,311 @@ impl ArithUsage {
     }
 }
 
-pub fn emit_c11(program: &Program, sigs: &BTreeMap<String, FnSig>) -> String {
-    let uses_box = program_uses_box(program);
-    let uses_print = program_uses_callee(program, "print_int");
+#[derive(Default, Clone)]
+struct BoxOps {
+    new_: bool,
+    get: bool,
+    set: bool,
+    move_: bool,
+    drop: bool,
+}
+
+#[derive(Default, Clone)]
+struct StrOps {
+    new_: bool,
+    clone: bool,
+    concat: bool,
+    eq: bool,
+    drop: bool,
+    move_: bool,
+    println: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct VecOps {
+    new_: bool,
+    push: bool,
+    at: bool,
+    at_mut: bool,
+    set: bool,
+    drop: bool,
+    move_: bool,
+}
+
+#[derive(Default)]
+struct Usage {
+    box_ops: BoxOps,
+    str_ops: StrOps,
+    vec_ops: BTreeMap<Type, VecOps>,
+    vec_types: BTreeSet<Type>,
+    struct_drop: BTreeSet<String>,
+    struct_move: BTreeSet<String>,
+    print_int: bool,
+    trace: bool,
+    memset: bool,
+    trap_oob: bool,
+    trap_oom: bool,
+    uses_box: bool,
+    uses_string: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VecOp {
+    New,
+    Push,
+    At,
+    Set,
+    Drop,
+    Move,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Own,
+    Share,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    Local,
+    PtrReadOnly,
+    PtrInOut,
+}
+
+#[derive(Clone)]
+struct Var {
+    c_name: String,
+    ty: Type,
+    storage: Storage,
+}
+
+#[derive(Clone)]
+struct OwnedVar {
+    c_name: String,
+    ty: Type,
+}
+
+#[derive(Clone)]
+struct DeferEntry<'a> {
+    body: &'a [Stmt],
+    snapshot: HashMap<String, Var>,
+}
+
+#[derive(Clone)]
+struct Scope<'a> {
+    vars: HashMap<String, Var>,
+    owned: Vec<OwnedVar>,
+    temps: Vec<OwnedVar>,
+    defers: Vec<DeferEntry<'a>>,
+}
+
+impl<'a> Scope<'a> {
+    fn new() -> Self {
+        Self {
+            vars: HashMap::new(),
+            owned: Vec::new(),
+            temps: Vec::new(),
+            defers: Vec::new(),
+        }
+    }
+}
+
+struct UserFn {
+    header: String,
+    body: String,
+}
+
+fn is_scalar(ty: &Type) -> bool {
+    matches!(ty, Type::Int | Type::Bool)
+}
+
+fn elem_mangle(elem: &Type) -> String {
+    match elem {
+        Type::Int => "int".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::BoxInt => "boxint".to_string(),
+        Type::String => "string".to_string(),
+        Type::Struct(s) => format!("s_{}", s),
+        _ => "bad".to_string(),
+    }
+}
+
+fn vec_type_name(elem: &Type) -> String {
+    format!("loom_vec_{}", elem_mangle(elem))
+}
+
+fn c_type(ty: &Type) -> String {
+    match ty {
+        Type::Int => "int64_t".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::Unit => "void".to_string(),
+        Type::BoxInt => "loom_box_int".to_string(),
+        Type::String => "loom_string".to_string(),
+        Type::Vec(elem) => vec_type_name(elem),
+        Type::Struct(s) => format!("loom_s_{}", s),
+        Type::Borrow(_, _) => "void".to_string(),
+    }
+}
+
+fn drop_name_pure(info: &CheckInfo, ty: &Type) -> Option<String> {
+    match ty {
+        Type::BoxInt => Some("loom_box_int_drop".to_string()),
+        Type::String => Some("loom_string_drop".to_string()),
+        Type::Vec(elem) => Some(format!("loom_vec_{}_drop", elem_mangle(elem))),
+        Type::Struct(s) => {
+            if info.is_copy(ty) {
+                None
+            } else {
+                Some(format!("loom_s_{}_drop", s))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fn_header(f: &Func, c_name: &str) -> String {
+    let mut s = format!("static {} {}(", c_type(&f.ret), c_name);
+    if f.params.is_empty() {
+        s.push_str("void");
+    } else {
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| {
+                let pname = format!("loom_p_{}", p.name);
+                match p.mode {
+                    ParamMode::In => {
+                        if is_scalar(&p.ty) {
+                            format!("{} {}", c_type(&p.ty), pname)
+                        } else {
+                            format!("const {} *{}", c_type(&p.ty), pname)
+                        }
+                    }
+                    ParamMode::InOut => format!("{} *{}", c_type(&p.ty), pname),
+                    ParamMode::Sink => format!("{} {}", c_type(&p.ty), pname),
+                }
+            })
+            .collect();
+        s.push_str(&ps.join(", "));
+    }
+    s.push(')');
+    s
+}
+
+fn c_string_literal(s: &str) -> String {
+    let mut out = String::from("\"");
+    for &b in s.as_bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\{:03o}", b)),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn int_literal_c(v: i64) -> String {
+    if v == i64::MIN {
+        "(-9223372036854775807LL - 1LL)".to_string()
+    } else {
+        format!("{}LL", v)
+    }
+}
+
+fn push_ref(refs: &mut Vec<String>, name: &str) {
+    if !refs.iter().any(|r| r == name) {
+        refs.push(name.to_string());
+    }
+}
+
+pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     let arith = collect_arith_usage(program);
+    let mut usage = Usage::default();
+    collect_types_program(program, &mut usage);
+
+    let mut user_fns: Vec<UserFn> = Vec::new();
+    let mut user_c_names: Vec<String> = Vec::new();
+
+    for f in &program.functions {
+        let c_name = format!("loom_fn_{}", f.name);
+        let header = fn_header(f, &c_name);
+        let body = {
+            let mut em = Emitter::new(info, &mut usage);
+            em.emit_func(f, &header)
+        };
+        user_c_names.push(c_name.clone());
+        user_fns.push(UserFn { header, body });
+    }
+    for md in &program.methods {
+        let c_name = format!("loom_m_{}_{}", md.struct_name, md.func.name);
+        let header = fn_header(&md.func, &c_name);
+        let body = {
+            let mut em = Emitter::new(info, &mut usage);
+            em.emit_func(&md.func, &header)
+        };
+        user_c_names.push(c_name.clone());
+        user_fns.push(UserFn { header, body });
+    }
 
     let mut out = String::new();
-    out.push_str("/* Generated by loomc 0.1.0-m0 (deterministic C11) */\n");
+    let mut refs: Vec<String> = Vec::new();
+    out.push_str("/* Generated by loomc 0.2.0-m1 (deterministic C11) */\n");
     out.push_str("#include <stdbool.h>\n");
     out.push_str("#include <stdint.h>\n");
-    if uses_box || uses_print || arith.any() {
-        out.push_str("#include <stdio.h>\n");
-    }
-    if uses_box || arith.any() {
-        out.push_str("#include <stdlib.h>\n");
-    }
-    out.push('\n');
+    out.push_str("#include <stdio.h>\n");
+    out.push_str("#include <stdlib.h>\n");
+    out.push_str("#include <string.h>\n\n");
 
+    // Forward struct typedefs.
+    for name in &info.struct_order {
+        out.push_str(&format!(
+            "typedef struct loom_s_{n} loom_s_{n};\n",
+            n = name
+        ));
+    }
+    if !info.struct_order.is_empty() {
+        out.push('\n');
+    }
+
+    if usage.uses_box {
+        out.push_str("typedef struct {\n    int64_t *ptr;\n    uint64_t id;\n} loom_box_int;\n\n");
+    }
+    if usage.uses_string {
+        out.push_str("typedef struct {\n    char *ptr;\n    int64_t len;\n    uint64_t id;\n} loom_string;\n\n");
+    }
+
+    // Traps and checked arithmetic.
     if arith.any() {
         out.push_str("static void loom_trap_overflow(void) {\n");
         out.push_str("    fprintf(stderr, \"loom: integer overflow\\n\");\n");
         out.push_str("    exit(102);\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_trap_overflow");
     }
     if arith.div || arith.rem {
         out.push_str("static void loom_trap_div_zero(void) {\n");
         out.push_str("    fprintf(stderr, \"loom: division by zero\\n\");\n");
         out.push_str("    exit(102);\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_trap_div_zero");
+    }
+    if usage.trap_oob {
+        out.push_str("static void loom_trap_oob(void) {\n");
+        out.push_str("    fprintf(stderr, \"loom: index out of bounds\\n\");\n");
+        out.push_str("    exit(102);\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_trap_oob");
+    }
+    if usage.trap_oom {
+        out.push_str("static void loom_trap_oom(void) {\n");
+        out.push_str("    fprintf(stderr, \"loom: out of memory\\n\");\n");
+        out.push_str("    exit(102);\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_trap_oom");
     }
     if arith.add {
         out.push_str("static int64_t loom_checked_add(int64_t a, int64_t b) {\n");
@@ -55,6 +334,7 @@ pub fn emit_c11(program: &Program, sigs: &BTreeMap<String, FnSig>) -> String {
         out.push_str("    }\n");
         out.push_str("    return a + b;\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_checked_add");
     }
     if arith.sub {
         out.push_str("static int64_t loom_checked_sub(int64_t a, int64_t b) {\n");
@@ -63,6 +343,7 @@ pub fn emit_c11(program: &Program, sigs: &BTreeMap<String, FnSig>) -> String {
         out.push_str("    }\n");
         out.push_str("    return a - b;\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_checked_sub");
     }
     if arith.neg {
         out.push_str("static int64_t loom_checked_neg(int64_t a) {\n");
@@ -71,6 +352,7 @@ pub fn emit_c11(program: &Program, sigs: &BTreeMap<String, FnSig>) -> String {
         out.push_str("    }\n");
         out.push_str("    return -a;\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_checked_neg");
     }
     if arith.mul {
         out.push_str("static int64_t loom_checked_mul(int64_t a, int64_t b) {\n");
@@ -89,6 +371,7 @@ pub fn emit_c11(program: &Program, sigs: &BTreeMap<String, FnSig>) -> String {
         out.push_str("    }\n");
         out.push_str("    return a * b;\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_checked_mul");
     }
     if arith.div {
         out.push_str("static int64_t loom_checked_div(int64_t a, int64_t b) {\n");
@@ -96,6 +379,7 @@ pub fn emit_c11(program: &Program, sigs: &BTreeMap<String, FnSig>) -> String {
         out.push_str("    if (a == INT64_MIN && b == -1) { loom_trap_overflow(); }\n");
         out.push_str("    return a / b;\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_checked_div");
     }
     if arith.rem {
         out.push_str("static int64_t loom_checked_mod(int64_t a, int64_t b) {\n");
@@ -103,11 +387,11 @@ pub fn emit_c11(program: &Program, sigs: &BTreeMap<String, FnSig>) -> String {
         out.push_str("    if (a == INT64_MIN && b == -1) { loom_trap_overflow(); }\n");
         out.push_str("    return a % b;\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_checked_mod");
     }
 
-    if uses_box {
-        out.push_str("typedef struct {\n    int64_t *ptr;\n    uint64_t id;\n} loom_box_int;\n\n");
-        out.push_str("static uint64_t loom_next_box_id = 0;\n");
+    if usage.trace {
+        out.push_str("static uint64_t loom_next_obj_id = 0;\n");
         out.push_str("static uint64_t loom_alloc_count = 0;\n");
         out.push_str("static uint64_t loom_drop_count = 0;\n");
         out.push_str("static int loom_trace_state = -1;\n\n");
@@ -140,91 +424,405 @@ pub fn emit_c11(program: &Program, sigs: &BTreeMap<String, FnSig>) -> String {
         out.push_str("#endif\n");
         out.push_str("    return loom_trace_state;\n");
         out.push_str("}\n\n");
+        out.push_str("static uint64_t loom_trace_alloc(int64_t val) {\n");
+        out.push_str("    uint64_t id;\n");
+        out.push_str("    loom_next_obj_id += 1;\n");
+        out.push_str("    id = loom_next_obj_id;\n");
+        out.push_str("    loom_alloc_count += 1;\n");
+        out.push_str("    if (loom_trace_enabled()) {\n");
+        out.push_str("        fprintf(stderr, \"[loom-trace] alloc #%llu val=%lld\\n\", (unsigned long long)id, (long long)val);\n");
+        out.push_str("    }\n");
+        out.push_str("    return id;\n");
+        out.push_str("}\n\n");
+        out.push_str("static void loom_trace_drop(uint64_t id, int64_t val) {\n");
+        out.push_str("    if (id == 0) { return; }\n");
+        out.push_str("    loom_drop_count += 1;\n");
+        out.push_str("    if (loom_trace_enabled()) {\n");
+        out.push_str("        fprintf(stderr, \"[loom-trace] drop #%llu val=%lld\\n\", (unsigned long long)id, (long long)val);\n");
+        out.push_str("    }\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_trace_alloc");
+        push_ref(&mut refs, "loom_trace_drop");
+    }
+
+    if usage.box_ops.new_ {
         out.push_str("static loom_box_int loom_box_int_new(int64_t v) {\n");
         out.push_str("    int64_t *p = (int64_t *)malloc(sizeof(int64_t));\n");
-        out.push_str("    if (p == NULL) {\n");
-        out.push_str("        fprintf(stderr, \"loom: out of memory\\n\");\n");
-        out.push_str("        exit(102);\n");
-        out.push_str("    }\n");
+        out.push_str("    if (p == NULL) { loom_trap_oom(); }\n");
         out.push_str("    *p = v;\n");
-        out.push_str("    loom_next_box_id += 1;\n");
-        out.push_str("    loom_alloc_count += 1;\n");
         out.push_str("    loom_box_int b;\n");
         out.push_str("    b.ptr = p;\n");
-        out.push_str("    b.id = loom_next_box_id;\n");
-        out.push_str("    if (loom_trace_enabled()) {\n");
-        out.push_str("        fprintf(stderr, \"[loom-trace] alloc #%llu val=%lld\\n\", (unsigned long long)b.id, (long long)v);\n");
-        out.push_str("    }\n");
+        out.push_str("    b.id = loom_trace_alloc(v);\n");
         out.push_str("    return b;\n");
         out.push_str("}\n\n");
-        if program_uses_callee(program, "box_get") {
-            out.push_str("static int64_t loom_box_int_get(const loom_box_int *b) {\n");
-            out.push_str("    if (b == NULL || b->ptr == NULL) {\n");
-            out.push_str("        fprintf(stderr, \"loom: null box dereference\\n\");\n");
-            out.push_str("        exit(102);\n");
-            out.push_str("    }\n");
-            out.push_str("    return *b->ptr;\n");
-            out.push_str("}\n\n");
-        }
-        if program_uses_callee(program, "box_set") {
-            out.push_str("static void loom_box_int_set(loom_box_int *b, int64_t v) {\n");
-            out.push_str("    if (b == NULL || b->ptr == NULL) {\n");
-            out.push_str("        fprintf(stderr, \"loom: null box dereference\\n\");\n");
-            out.push_str("        exit(102);\n");
-            out.push_str("    }\n");
-            out.push_str("    *b->ptr = v;\n");
-            out.push_str("}\n\n");
-        }
+        push_ref(&mut refs, "loom_box_int_new");
+    }
+    if usage.box_ops.get {
+        out.push_str("static int64_t loom_box_int_get(const loom_box_int *b) {\n");
+        out.push_str("    if (b == NULL || b->ptr == NULL) {\n");
+        out.push_str("        fprintf(stderr, \"loom: null box dereference\\n\");\n");
+        out.push_str("        exit(102);\n");
+        out.push_str("    }\n");
+        out.push_str("    return *b->ptr;\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_box_int_get");
+    }
+    if usage.box_ops.set {
+        out.push_str("static void loom_box_int_set(loom_box_int *b, int64_t v) {\n");
+        out.push_str("    if (b == NULL || b->ptr == NULL) {\n");
+        out.push_str("        fprintf(stderr, \"loom: null box dereference\\n\");\n");
+        out.push_str("        exit(102);\n");
+        out.push_str("    }\n");
+        out.push_str("    *b->ptr = v;\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_box_int_set");
+    }
+    if usage.box_ops.move_ {
         out.push_str("static loom_box_int loom_box_int_move(loom_box_int *b) {\n");
         out.push_str("    loom_box_int moved = *b;\n");
         out.push_str("    b->ptr = NULL;\n");
         out.push_str("    b->id = 0;\n");
         out.push_str("    return moved;\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_box_int_move");
+    }
+    if usage.box_ops.drop {
         out.push_str("static void loom_box_int_drop(loom_box_int *b) {\n");
         out.push_str("    if (b != NULL && b->ptr != NULL) {\n");
         out.push_str("        int64_t v = *b->ptr;\n");
         out.push_str("        uint64_t id = b->id;\n");
-        out.push_str("        loom_drop_count += 1;\n");
-        out.push_str("        if (loom_trace_enabled()) {\n");
-        out.push_str("            fprintf(stderr, \"[loom-trace] drop #%llu val=%lld\\n\", (unsigned long long)id, (long long)v);\n");
-        out.push_str("        }\n");
+        out.push_str("        loom_trace_drop(id, v);\n");
         out.push_str("        free(b->ptr);\n");
         out.push_str("        b->ptr = NULL;\n");
         out.push_str("        b->id = 0;\n");
         out.push_str("    }\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_box_int_drop");
     }
 
-    if uses_print {
-        out.push_str("static void loom_print_int(int64_t v) {\n");
-        out.push_str("    printf(\"%lld\\n\", (long long)v);\n");
+    if usage.str_ops.new_ {
+        out.push_str("static loom_string loom_string_new(const char *src, int64_t len) {\n");
+        out.push_str("    char *p = (char *)malloc((size_t)len + 1);\n");
+        out.push_str("    if (p == NULL) { loom_trap_oom(); }\n");
+        out.push_str("    if (len > 0) { memcpy(p, src, (size_t)len); }\n");
+        out.push_str("    p[(size_t)len] = '\\0';\n");
+        out.push_str("    loom_string s;\n");
+        out.push_str("    s.ptr = p;\n");
+        out.push_str("    s.len = len;\n");
+        out.push_str("    s.id = loom_trace_alloc(len);\n");
+        out.push_str("    return s;\n");
         out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_string_new");
+    }
+    if usage.str_ops.clone {
+        out.push_str("static loom_string loom_string_clone(const loom_string *s) {\n");
+        out.push_str("    return loom_string_new(s->ptr != NULL ? s->ptr : \"\", s->len);\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_string_clone");
+    }
+    if usage.str_ops.concat {
+        out.push_str("static loom_string loom_string_concat(const loom_string *a, const loom_string *b) {\n");
+        out.push_str("    int64_t total;\n");
+        out.push_str("    char *p;\n");
+        out.push_str("    loom_string s;\n");
+        out.push_str("    if (b->len > INT64_MAX - a->len - 1) { loom_trap_oom(); }\n");
+        out.push_str("    total = a->len + b->len;\n");
+        out.push_str("    p = (char *)malloc((size_t)total + 1);\n");
+        out.push_str("    if (p == NULL) { loom_trap_oom(); }\n");
+        out.push_str("    if (a->len > 0) { memcpy(p, a->ptr, (size_t)a->len); }\n");
+        out.push_str("    if (b->len > 0) { memcpy(p + (size_t)a->len, b->ptr, (size_t)b->len); }\n");
+        out.push_str("    p[(size_t)total] = '\\0';\n");
+        out.push_str("    s.ptr = p;\n");
+        out.push_str("    s.len = total;\n");
+        out.push_str("    s.id = loom_trace_alloc(total);\n");
+        out.push_str("    return s;\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_string_concat");
+    }
+    if usage.str_ops.eq {
+        out.push_str("static bool loom_string_eq(const loom_string *a, const loom_string *b) {\n");
+        out.push_str("    if (a->len != b->len) { return false; }\n");
+        out.push_str("    if (a->len == 0) { return true; }\n");
+        out.push_str("    return memcmp(a->ptr, b->ptr, (size_t)a->len) == 0;\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_string_eq");
+    }
+    if usage.str_ops.move_ {
+        out.push_str("static loom_string loom_string_move(loom_string *s) {\n");
+        out.push_str("    loom_string moved = *s;\n");
+        out.push_str("    memset(s, 0, sizeof(*s));\n");
+        out.push_str("    return moved;\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_string_move");
+    }
+    if usage.str_ops.drop {
+        out.push_str("static void loom_string_drop(loom_string *s) {\n");
+        out.push_str("    if (s != NULL && s->ptr != NULL) {\n");
+        out.push_str("        loom_trace_drop(s->id, s->len);\n");
+        out.push_str("        free(s->ptr);\n");
+        out.push_str("        s->ptr = NULL;\n");
+        out.push_str("        s->len = 0;\n");
+        out.push_str("        s->id = 0;\n");
+        out.push_str("    }\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_string_drop");
+    }
+    if usage.str_ops.println {
+        out.push_str("static void loom_println_string(const loom_string *s) {\n");
+        out.push_str("    if (s->len > 0 && s->ptr != NULL) {\n");
+        out.push_str("        fwrite(s->ptr, 1, (size_t)s->len, stdout);\n");
+        out.push_str("    }\n");
+        out.push_str("    fputc('\\n', stdout);\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_println_string");
     }
 
-    for f in &program.functions {
-        out.push_str(&fn_header(f));
-        out.push_str(";\n");
+    // Vec typedefs.
+    let vec_type_list: Vec<Type> = usage.vec_types.iter().cloned().collect();
+    let mut any_vec = false;
+    for ty in &vec_type_list {
+        if let Type::Vec(elem) = ty {
+            let ct = c_type(elem);
+            let vn = vec_type_name(elem);
+            out.push_str(&format!(
+                "typedef struct {{\n    {} *data;\n    int64_t len;\n    int64_t cap;\n    uint64_t id;\n}} {};\n\n",
+                ct, vn
+            ));
+            any_vec = true;
+        }
     }
-    out.push('\n');
+    let _ = any_vec;
 
-    for f in &program.functions {
-        let mut emitter = FnEmitter {
-            sigs,
-            out: String::new(),
-            indent: 1,
-            tmp_id: 0,
-            scopes: vec![Vec::new()],
-            types: vec![HashMap::new()],
-            param_modes: HashMap::new(),
-        };
-        emitter.emit_func(f);
-        out.push_str(&emitter.out);
+    // Struct definitions in topological order.
+    for name in &info.struct_order {
+        if let Some(def) = info.structs.get(name) {
+            out.push_str(&format!("struct loom_s_{} {{\n", name));
+            for (fname, fty) in &def.fields {
+                out.push_str(&format!("    {} f_{};\n", c_type(fty), fname));
+            }
+            out.push_str("};\n\n");
+        }
+    }
+
+    // Prototypes for Vec helpers and struct drop/move.
+    for (elem, ops) in &usage.vec_ops {
+        let ct = c_type(elem);
+        let vn = vec_type_name(elem);
+        if ops.new_ {
+            out.push_str(&format!("static {} {}_new(void);\n", vn, vn));
+            push_ref(&mut refs, &format!("{}_new", vn));
+        }
+        if ops.push {
+            out.push_str(&format!("static void {}_push({} *v, {} val);\n", vn, vn, ct));
+            push_ref(&mut refs, &format!("{}_push", vn));
+        }
+        if ops.at {
+            out.push_str(&format!(
+                "static const {} *{}_at(const {} *v, int64_t i);\n",
+                ct, vn, vn
+            ));
+            push_ref(&mut refs, &format!("{}_at", vn));
+        }
+        if ops.at_mut {
+            out.push_str(&format!(
+                "static {} *{}_at_mut({} *v, int64_t i);\n",
+                ct, vn, vn
+            ));
+            push_ref(&mut refs, &format!("{}_at_mut", vn));
+        }
+        if ops.set {
+            out.push_str(&format!(
+                "static void {}_set({} *v, int64_t i, {} val);\n",
+                vn, vn, ct
+            ));
+            push_ref(&mut refs, &format!("{}_set", vn));
+        }
+        if ops.drop {
+            out.push_str(&format!("static void {}_drop({} *v);\n", vn, vn));
+            push_ref(&mut refs, &format!("{}_drop", vn));
+        }
+        if ops.move_ {
+            out.push_str(&format!("static {} {}_move({} *v);\n", vn, vn, vn));
+            push_ref(&mut refs, &format!("{}_move", vn));
+        }
+    }
+    for name in &usage.struct_drop {
+        out.push_str(&format!(
+            "static void loom_s_{}_drop(loom_s_{} *v);\n",
+            name, name
+        ));
+        push_ref(&mut refs, &format!("loom_s_{}_drop", name));
+    }
+    for name in &usage.struct_move {
+        out.push_str(&format!(
+            "static loom_s_{0} loom_s_{0}_move(loom_s_{0} *v);\n",
+            name
+        ));
+        push_ref(&mut refs, &format!("loom_s_{}_move", name));
+    }
+    if !usage.vec_ops.is_empty() || !usage.struct_drop.is_empty() || !usage.struct_move.is_empty() {
         out.push('\n');
     }
 
-    let main_ret = sigs.get("main").map(|s| s.ret).unwrap_or(Type::Unit);
+    // Vec helper definitions.
+    for (elem, ops) in &usage.vec_ops {
+        let ct = c_type(elem);
+        let vn = vec_type_name(elem);
+        let copy = info.is_copy(elem);
+        if ops.new_ {
+            out.push_str(&format!("static {} {}_new(void) {{\n", vn, vn));
+            out.push_str(&format!("    {} v;\n", vn));
+            out.push_str("    memset(&v, 0, sizeof(v));\n");
+            out.push_str("    v.id = loom_trace_alloc(0);\n");
+            out.push_str("    return v;\n");
+            out.push_str("}\n\n");
+        }
+        if ops.push {
+            out.push_str(&format!(
+                "static void {}_push({} *v, {} val) {{\n",
+                vn, vn, ct
+            ));
+            out.push_str("    if (v->len == v->cap) {\n");
+            out.push_str("        int64_t new_cap;\n");
+            out.push_str(&format!("        {} *nd;\n", ct));
+            out.push_str("        if (v->cap > (INT64_MAX / 2) - 1) { loom_trap_oom(); }\n");
+            out.push_str("        new_cap = v->cap == 0 ? 4 : v->cap * 2;\n");
+            out.push_str(&format!(
+                "        nd = ({} *)realloc(v->data, (size_t)new_cap * sizeof({}));\n",
+                ct, ct
+            ));
+            out.push_str("        if (nd == NULL) { loom_trap_oom(); }\n");
+            out.push_str("        v->data = nd;\n");
+            out.push_str("        v->cap = new_cap;\n");
+            out.push_str("    }\n");
+            out.push_str("    v->data[v->len] = val;\n");
+            out.push_str("    v->len += 1;\n");
+            out.push_str("}\n\n");
+        }
+        if ops.at {
+            out.push_str(&format!(
+                "static const {} *{}_at(const {} *v, int64_t i) {{\n",
+                ct, vn, vn
+            ));
+            out.push_str("    if (i < 0 || i >= v->len) { loom_trap_oob(); }\n");
+            out.push_str("    return &v->data[i];\n");
+            out.push_str("}\n\n");
+        }
+        if ops.at_mut {
+            out.push_str(&format!(
+                "static {} *{}_at_mut({} *v, int64_t i) {{\n",
+                ct, vn, vn
+            ));
+            out.push_str("    if (i < 0 || i >= v->len) { loom_trap_oob(); }\n");
+            out.push_str("    return &v->data[i];\n");
+            out.push_str("}\n\n");
+        }
+        if ops.set {
+            out.push_str(&format!(
+                "static void {}_set({} *v, int64_t i, {} val) {{\n",
+                vn, vn, ct
+            ));
+            out.push_str("    if (i < 0 || i >= v->len) { loom_trap_oob(); }\n");
+            if !copy {
+                if let Some(df) = drop_name_pure(info, elem) {
+                    out.push_str(&format!("    {}(&v->data[i]);\n", df));
+                }
+            }
+            out.push_str("    v->data[i] = val;\n");
+            out.push_str("}\n\n");
+        }
+        if ops.drop {
+            out.push_str(&format!("static void {}_drop({} *v) {{\n", vn, vn));
+            out.push_str("    if (v == NULL) { return; }\n");
+            out.push_str("    if (v->data != NULL) {\n");
+            if !copy {
+                if let Some(df) = drop_name_pure(info, elem) {
+                    out.push_str("        for (int64_t i = v->len - 1; i >= 0; i -= 1) {\n");
+                    out.push_str(&format!("            {}(&v->data[i]);\n", df));
+                    out.push_str("        }\n");
+                }
+            }
+            out.push_str("        free(v->data);\n");
+            out.push_str("    }\n");
+            out.push_str("    if (v->id != 0) {\n");
+            out.push_str("        loom_trace_drop(v->id, v->len);\n");
+            out.push_str("    }\n");
+            out.push_str("    v->data = NULL;\n");
+            out.push_str("    v->len = 0;\n");
+            out.push_str("    v->cap = 0;\n");
+            out.push_str("    v->id = 0;\n");
+            out.push_str("}\n\n");
+        }
+        if ops.move_ {
+            out.push_str(&format!("static {} {}_move({} *v) {{\n", vn, vn, vn));
+            out.push_str(&format!("    {} moved = *v;\n", vn));
+            out.push_str("    memset(v, 0, sizeof(*v));\n");
+            out.push_str("    return moved;\n");
+            out.push_str("}\n\n");
+        }
+    }
+
+    // Struct drop/move definitions.
+    for name in &usage.struct_drop {
+        let def = match info.structs.get(name) {
+            Some(d) => d,
+            None => continue,
+        };
+        out.push_str(&format!(
+            "static void loom_s_{}_drop(loom_s_{} *v) {{\n",
+            name, name
+        ));
+        out.push_str("    if (v == NULL) { return; }\n");
+        for (fname, fty) in def.fields.iter().rev() {
+            if let Some(df) = drop_name_pure(info, fty) {
+                out.push_str(&format!("    {}(&v->f_{});\n", df, fname));
+            }
+        }
+        out.push_str("}\n\n");
+    }
+    for name in &usage.struct_move {
+        out.push_str(&format!(
+            "static loom_s_{0} loom_s_{0}_move(loom_s_{0} *v) {{\n",
+            name
+        ));
+        out.push_str(&format!("    loom_s_{} moved = *v;\n", name));
+        out.push_str("    memset(v, 0, sizeof(*v));\n");
+        out.push_str("    return moved;\n");
+        out.push_str("}\n\n");
+    }
+
+    if usage.print_int {
+        out.push_str("static void loom_print_int(int64_t v) {\n");
+        out.push_str("    printf(\"%lld\\n\", (long long)v);\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_print_int");
+    }
+
+    // User function prototypes and definitions.
+    for uf in &user_fns {
+        out.push_str(&uf.header);
+        out.push_str(";\n");
+    }
+    if !user_fns.is_empty() {
+        out.push('\n');
+    }
+    for uf in &user_fns {
+        out.push_str(&uf.body);
+        out.push('\n');
+    }
+    for cname in &user_c_names {
+        push_ref(&mut refs, cname);
+    }
+
+    let main_ret = info
+        .sigs
+        .get("main")
+        .map(|s| s.ret.clone())
+        .unwrap_or(Type::Unit);
     out.push_str("int main(void) {\n");
+    for r in &refs {
+        out.push_str(&format!("    (void){};\n", r));
+    }
     if main_ret == Type::Int {
         out.push_str("    return (int)loom_fn_main();\n");
     } else {
@@ -232,58 +830,42 @@ pub fn emit_c11(program: &Program, sigs: &BTreeMap<String, FnSig>) -> String {
         out.push_str("    return 0;\n");
     }
     out.push_str("}\n");
-
     out
 }
 
-fn c_type(ty: Type) -> &'static str {
-    match ty {
-        Type::Int => "int64_t",
-        Type::Bool => "bool",
-        Type::Unit => "void",
-        Type::BoxInt => "loom_box_int",
-    }
-}
-
-fn c_param_type(mode: ParamMode, ty: Type) -> String {
-    match (mode, ty) {
-        (ParamMode::In, Type::BoxInt) => "const loom_box_int *".to_string(),
-        (ParamMode::InOut, Type::BoxInt) => "loom_box_int *".to_string(),
-        (ParamMode::InOut, t) => format!("{} *", c_type(t)),
-        (_, t) => format!("{} ", c_type(t)),
-    }
-}
-
-fn fn_header(f: &Func) -> String {
-    let mut s = format!("static {} loom_fn_{}(", c_type(f.ret), f.name);
-    if f.params.is_empty() {
-        s.push_str("void");
-    } else {
-        let ps: Vec<String> = f
-            .params
-            .iter()
-            .map(|p| format!("{}loom_v_{}", c_param_type(p.mode, p.ty), p.name))
-            .collect();
-        s.push_str(&ps.join(", "));
-    }
-    s.push(')');
-    s
-}
-
-struct FnEmitter<'a> {
-    sigs: &'a BTreeMap<String, FnSig>,
+struct Emitter<'a, 'b> {
+    info: &'b CheckInfo,
+    usage: &'b mut Usage,
     out: String,
     indent: usize,
     tmp_id: usize,
-    scopes: Vec<Vec<String>>,
-    types: Vec<HashMap<String, Type>>,
-    param_modes: HashMap<String, ParamMode>,
+    local_id: usize,
+    scopes: Vec<Scope<'a>>,
+    loop_scopes: Vec<usize>,
 }
 
-impl<'a> FnEmitter<'a> {
+impl<'a, 'b> Emitter<'a, 'b> {
+    fn new(info: &'b CheckInfo, usage: &'b mut Usage) -> Self {
+        Self {
+            info,
+            usage,
+            out: String::new(),
+            indent: 1,
+            tmp_id: 0,
+            local_id: 0,
+            scopes: vec![Scope::new()],
+            loop_scopes: Vec::new(),
+        }
+    }
+
     fn next_tmp(&mut self) -> String {
         self.tmp_id += 1;
         format!("loom_t_{}", self.tmp_id)
+    }
+
+    fn next_local(&mut self, name: &str) -> String {
+        self.local_id += 1;
+        format!("loom_v_{}_{}", name, self.local_id)
     }
 
     fn push_line(&mut self, line: &str) {
@@ -294,64 +876,315 @@ impl<'a> FnEmitter<'a> {
         self.out.push('\n');
     }
 
-    fn lookup_type(&self, name: &str) -> Option<Type> {
-        for scope in self.types.iter().rev() {
-            if let Some(t) = scope.get(name) {
-                return Some(*t);
+    fn lookup_var(&self, name: &str) -> Option<Var> {
+        for sc in self.scopes.iter().rev() {
+            if let Some(v) = sc.vars.get(name) {
+                return Some(v.clone());
             }
         }
         None
     }
 
-    fn emit_drops_for_top_scope(&mut self) {
-        if let Some(owned) = self.scopes.last().cloned() {
-            for var in owned.into_iter().rev() {
-                self.push_line(&format!("loom_box_int_drop(&{});", var));
+    fn is_copy(&self, ty: &Type) -> bool {
+        self.info.is_copy(ty)
+    }
+
+    fn field_type(&self, ty: &Type, field: &str) -> Option<Type> {
+        match ty {
+            Type::Struct(s) => self.info.field_type(s, field),
+            _ => None,
+        }
+    }
+
+    fn require_box_new(&mut self) {
+        self.usage.uses_box = true;
+        self.usage.box_ops.new_ = true;
+        self.usage.trace = true;
+        self.usage.trap_oom = true;
+    }
+
+    fn require_box_get(&mut self) {
+        self.usage.uses_box = true;
+        self.usage.box_ops.get = true;
+    }
+
+    fn require_box_set(&mut self) {
+        self.usage.uses_box = true;
+        self.usage.box_ops.set = true;
+    }
+
+    fn require_string_new(&mut self) {
+        self.usage.uses_string = true;
+        self.usage.str_ops.new_ = true;
+        self.usage.trace = true;
+        self.usage.trap_oom = true;
+    }
+
+    fn require_string_clone(&mut self) {
+        self.usage.uses_string = true;
+        self.usage.str_ops.clone = true;
+        self.usage.str_ops.new_ = true;
+        self.usage.trace = true;
+        self.usage.trap_oom = true;
+    }
+
+    fn require_string_concat(&mut self) {
+        self.usage.uses_string = true;
+        self.usage.str_ops.concat = true;
+        self.usage.trace = true;
+        self.usage.trap_oom = true;
+    }
+
+    fn require_string_eq(&mut self) {
+        self.usage.uses_string = true;
+        self.usage.str_ops.eq = true;
+    }
+
+    fn require_vec_op(&mut self, elem: &Type, op: VecOp) {
+        self.usage
+            .vec_types
+            .insert(Type::Vec(Box::new(elem.clone())));
+        if contains_box(elem) {
+            self.usage.uses_box = true;
+        }
+        if contains_string(elem) {
+            self.usage.uses_string = true;
+        }
+        let mut need_drop = false;
+        {
+            let entry = self.usage.vec_ops.entry(elem.clone()).or_default();
+            match op {
+                VecOp::New => {
+                    entry.new_ = true;
+                    self.usage.trace = true;
+                }
+                VecOp::Push => {
+                    entry.push = true;
+                    self.usage.trap_oom = true;
+                }
+                VecOp::At => {
+                    entry.at = true;
+                    self.usage.trap_oob = true;
+                }
+                VecOp::Set => {
+                    entry.set = true;
+                    self.usage.trap_oob = true;
+                    need_drop = true;
+                }
+                VecOp::Drop => {
+                    entry.drop = true;
+                    self.usage.trace = true;
+                    need_drop = true;
+                }
+                VecOp::Move => {
+                    entry.move_ = true;
+                }
+            }
+        }
+        if need_drop && !self.is_copy(elem) {
+            self.require_drop(elem);
+        }
+    }
+
+    fn require_drop(&mut self, ty: &Type) -> Option<String> {
+        match ty {
+            Type::Int | Type::Bool | Type::Unit | Type::Borrow(_, _) => None,
+            Type::BoxInt => {
+                self.usage.uses_box = true;
+                self.usage.box_ops.drop = true;
+                self.usage.trace = true;
+                Some("loom_box_int_drop".to_string())
+            }
+            Type::String => {
+                self.usage.uses_string = true;
+                self.usage.str_ops.drop = true;
+                self.usage.trace = true;
+                Some("loom_string_drop".to_string())
+            }
+            Type::Vec(elem) => {
+                let elem = (**elem).clone();
+                self.require_vec_op(&elem, VecOp::Drop);
+                Some(format!("loom_vec_{}_drop", elem_mangle(&elem)))
+            }
+            Type::Struct(s) => {
+                if self.is_copy(ty) {
+                    return None;
+                }
+                if self.usage.struct_drop.insert(s.clone()) {
+                    let fields = self
+                        .info
+                        .structs
+                        .get(s)
+                        .map(|d| d.fields.clone())
+                        .unwrap_or_default();
+                    for (_, ft) in fields {
+                        self.require_drop(&ft);
+                    }
+                }
+                Some(format!("loom_s_{}_drop", s))
             }
         }
     }
 
-    fn emit_drops_all_scopes(&mut self) {
-        let all = self.scopes.clone();
-        for scope in all.into_iter().rev() {
-            for var in scope.into_iter().rev() {
-                self.push_line(&format!("loom_box_int_drop(&{});", var));
+    fn require_move(&mut self, ty: &Type) -> Option<String> {
+        match ty {
+            Type::Int | Type::Bool | Type::Unit | Type::Borrow(_, _) => None,
+            Type::BoxInt => {
+                self.usage.uses_box = true;
+                self.usage.box_ops.move_ = true;
+                Some("loom_box_int_move".to_string())
+            }
+            Type::String => {
+                self.usage.uses_string = true;
+                self.usage.str_ops.move_ = true;
+                Some("loom_string_move".to_string())
+            }
+            Type::Vec(elem) => {
+                let elem = (**elem).clone();
+                self.require_vec_op(&elem, VecOp::Move);
+                Some(format!("loom_vec_{}_move", elem_mangle(&elem)))
+            }
+            Type::Struct(s) => {
+                if self.is_copy(ty) {
+                    return None;
+                }
+                self.usage.struct_move.insert(s.clone());
+                Some(format!("loom_s_{}_move", s))
             }
         }
     }
 
-    fn emit_func(&mut self, f: &Func) {
-        self.out.push_str(&fn_header(f));
+    fn flush_temps(&mut self) {
+        let temps = {
+            let sc = match self.scopes.last_mut() {
+                Some(s) => s,
+                None => return,
+            };
+            std::mem::take(&mut sc.temps)
+        };
+        for t in temps.into_iter().rev() {
+            if let Some(df) = self.require_drop(&t.ty) {
+                self.push_line(&format!("{}(&{});", df, t.c_name));
+            }
+        }
+    }
+
+    fn emit_scope_exit(&mut self, idx: usize) {
+        let (defers, temps, owned) = match self.scopes.get(idx) {
+            Some(sc) => (sc.defers.clone(), sc.temps.clone(), sc.owned.clone()),
+            None => return,
+        };
+        for d in defers.into_iter().rev() {
+            self.emit_defer(&d);
+        }
+        for t in temps.into_iter().rev() {
+            if let Some(df) = self.require_drop(&t.ty) {
+                self.push_line(&format!("{}(&{});", df, t.c_name));
+            }
+        }
+        for o in owned.into_iter().rev() {
+            if let Some(df) = self.require_drop(&o.ty) {
+                self.push_line(&format!("{}(&{});", df, o.c_name));
+            }
+        }
+    }
+
+    fn cleanup_all_scopes(&mut self) {
+        for idx in (0..self.scopes.len()).rev() {
+            self.emit_scope_exit(idx);
+        }
+    }
+
+    fn cleanup_from(&mut self, min_idx: usize) {
+        for idx in (min_idx..self.scopes.len()).rev() {
+            self.emit_scope_exit(idx);
+        }
+    }
+
+    fn emit_defer(&mut self, entry: &DeferEntry<'a>) {
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_loops = std::mem::take(&mut self.loop_scopes);
+        let mut snap_scope = Scope::new();
+        snap_scope.vars = entry.snapshot.clone();
+        self.scopes.push(snap_scope);
+        self.push_line("{");
+        self.indent += 1;
+        self.scopes.push(Scope::new());
+        let exits = self.emit_stmts(entry.body);
+        if !exits {
+            let idx = self.scopes.len() - 1;
+            self.emit_scope_exit(idx);
+        }
+        self.scopes.pop();
+        self.indent -= 1;
+        self.push_line("}");
+        self.scopes = saved_scopes;
+        self.loop_scopes = saved_loops;
+    }
+
+    fn emit_func(&mut self, f: &'a Func, header: &str) -> String {
+        self.out.push_str(header);
         self.out.push_str(" {\n");
         for p in &f.params {
-            self.types[0].insert(p.name.clone(), p.ty);
-            self.param_modes.insert(p.name.clone(), p.mode);
-            if p.mode == ParamMode::Sink && p.ty == Type::BoxInt {
-                self.scopes[0].push(format!("loom_v_{}", p.name));
+            let c_name = format!("loom_p_{}", p.name);
+            let storage = match p.mode {
+                ParamMode::In => {
+                    if is_scalar(&p.ty) {
+                        Storage::Local
+                    } else {
+                        Storage::PtrReadOnly
+                    }
+                }
+                ParamMode::InOut => Storage::PtrInOut,
+                ParamMode::Sink => Storage::Local,
+            };
+            self.scopes[0].vars.insert(
+                p.name.clone(),
+                Var {
+                    c_name: c_name.clone(),
+                    ty: p.ty.clone(),
+                    storage,
+                },
+            );
+            self.push_line(&format!("(void){};", c_name));
+            if p.mode == ParamMode::Sink && !self.is_copy(&p.ty) {
+                self.require_drop(&p.ty);
+                self.scopes[0].owned.push(OwnedVar {
+                    c_name: c_name.clone(),
+                    ty: p.ty.clone(),
+                });
             }
         }
-        for p in &f.params {
-            self.push_line(&format!("(void)loom_v_{};", p.name));
-        }
-
-        let ended_with_ret = self.emit_stmts(&f.body);
-        if !ended_with_ret {
-            self.emit_drops_for_top_scope();
+        let exits = self.emit_stmts(&f.body);
+        if !exits {
+            self.emit_scope_exit(0);
         }
         self.out.push_str("}\n");
+        std::mem::take(&mut self.out)
     }
 
-    fn emit_stmts(&mut self, stmts: &[Stmt]) -> bool {
-        let mut returned = false;
+    fn emit_stmts(&mut self, stmts: &'a [Stmt]) -> bool {
         for stmt in stmts {
-            if self.emit_stmt(stmt) {
-                returned = true;
+            self.emit_stmt(stmt);
+            if stmt_always_exits(stmt) {
+                return true;
             }
         }
-        returned
+        false
     }
 
-    fn emit_stmt(&mut self, stmt: &Stmt) -> bool {
+    fn emit_scoped_stmts(&mut self, stmts: &'a [Stmt]) -> bool {
+        self.scopes.push(Scope::new());
+        let exits = self.emit_stmts(stmts);
+        if !exits {
+            let idx = self.scopes.len() - 1;
+            self.emit_scope_exit(idx);
+        }
+        self.scopes.pop();
+        exits
+    }
+
+    fn emit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
             Stmt::Let {
                 name,
@@ -359,244 +1192,902 @@ impl<'a> FnEmitter<'a> {
                 init,
                 ..
             } => {
-                let expr_ty = ty.unwrap_or_else(|| self.infer_expr_type(init));
-                let val_c = self.emit_expr(init, expr_ty == Type::BoxInt);
-                self.push_line(&format!("{} loom_v_{} = {};", c_type(expr_ty), name, val_c));
-                self.push_line(&format!("(void)loom_v_{};", name));
-                self.types.last_mut().expect("scope").insert(name.clone(), expr_ty);
-                if expr_ty == Type::BoxInt {
-                    self.scopes.last_mut().expect("scope").push(format!("loom_v_{}", name));
-                }
-                false
-            }
-            Stmt::Assign { name, value, .. } => {
-                let target_ty = self.lookup_type(name).unwrap_or(Type::Int);
-                let val_c = self.emit_expr(value, target_ty == Type::BoxInt);
-                if target_ty == Type::BoxInt {
-                    let tmp = self.next_tmp();
-                    self.push_line(&format!("loom_box_int {} = {};", tmp, val_c));
-                    if self.is_ptr_param(name) {
-                        self.push_line(&format!("loom_box_int_drop(loom_v_{});", name));
-                        self.push_line(&format!("*loom_v_{} = {};", name, tmp));
-                    } else {
-                        self.push_line(&format!("loom_box_int_drop(&loom_v_{});", name));
-                        self.push_line(&format!("loom_v_{} = {};", name, tmp));
+                let c_name = self.next_local(name);
+                let final_ty;
+                match init {
+                    Some(init_expr) => {
+                        let (code, init_ty) = self.lower_expr(init_expr, Want::Own);
+                        let ty_final = ty.clone().unwrap_or(init_ty);
+                        let ct = c_type(&ty_final);
+                        self.push_line(&format!("{} {} = {};", ct, c_name, code));
+                        self.push_line(&format!("(void){};", c_name));
+                        final_ty = ty_final;
                     }
-                } else if self.is_ptr_param(name) {
-                    self.push_line(&format!("*loom_v_{} = {};", name, val_c));
-                } else {
-                    self.push_line(&format!("loom_v_{} = {};", name, val_c));
-                }
-                false
-            }
-            Stmt::Return { value, .. } => {
-                match value {
                     None => {
-                        self.emit_drops_all_scopes();
-                        self.push_line("return;");
-                    }
-                    Some(expr) => {
-                        let ty = self.infer_expr_type(expr);
-                        let val_c = self.emit_expr(expr, ty == Type::BoxInt);
-                        let ret_tmp = self.next_tmp();
-                        self.push_line(&format!("{} {} = {};", c_type(ty), ret_tmp, val_c));
-                        self.emit_drops_all_scopes();
-                        self.push_line(&format!("return {};", ret_tmp));
+                        let ty_final = ty.clone().unwrap_or(Type::Int);
+                        let ct = c_type(&ty_final);
+                        self.push_line(&format!("{} {};", ct, c_name));
+                        self.usage.memset = true;
+                        self.push_line(&format!(
+                            "memset(&{}, 0, sizeof({}));",
+                            c_name, c_name
+                        ));
+                        self.push_line(&format!("(void){};", c_name));
+                        final_ty = ty_final;
                     }
                 }
-                true
+                self.scopes.last_mut().expect("scope").vars.insert(
+                    name.clone(),
+                    Var {
+                        c_name: c_name.clone(),
+                        ty: final_ty.clone(),
+                        storage: Storage::Local,
+                    },
+                );
+                if !self.is_copy(&final_ty) {
+                    self.require_drop(&final_ty);
+                    self.scopes.last_mut().expect("scope").owned.push(OwnedVar {
+                        c_name: c_name.clone(),
+                        ty: final_ty,
+                    });
+                }
+                self.flush_temps();
             }
+            Stmt::Assign { target, value, .. } => {
+                if let Expr::Index { base, index, .. } = target {
+                    let base_lval = if let Some(bp) = expr_path(base) {
+                        match self.path_lvalue(&bp) {
+                            Some((l, _, _)) => l,
+                            None => self.lower_place(base),
+                        }
+                    } else {
+                        self.lower_place(base)
+                    };
+                    let elem = match self.expr_type(base) {
+                        Some(Type::Vec(e)) => *e,
+                        _ => {
+                            self.flush_temps();
+                            return;
+                        }
+                    };
+                    let (idx_code, _) = self.lower_expr(index, Want::Share);
+                    let idx_tmp = self.next_tmp();
+                    self.push_line(&format!("int64_t {} = {};", idx_tmp, idx_code));
+                    self.push_line(&format!("(void){};", idx_tmp));
+                    let (val_code, _) = self.lower_expr(value, Want::Own);
+                    let val_expr = if self.is_copy(&elem) {
+                        val_code
+                    } else {
+                        let vt = self.next_tmp();
+                        let ct = c_type(&elem);
+                        self.push_line(&format!("{} {} = {};", ct, vt, val_code));
+                        self.push_line(&format!("(void){};", vt));
+                        vt
+                    };
+                    self.require_vec_op(&elem, VecOp::Set);
+                    self.push_line(&format!(
+                        "loom_vec_{}_set(&({}), {}, {});",
+                        elem_mangle(&elem),
+                        base_lval,
+                        idx_tmp,
+                        val_expr
+                    ));
+                    self.flush_temps();
+                    return;
+                }
+                if let Some(p) = expr_path(target) {
+                    if let Some((lval, ty, _)) = self.path_lvalue(&p) {
+                        let (val_code, _) = self.lower_expr(value, Want::Own);
+                        if self.is_copy(&ty) {
+                            self.push_line(&format!("{} = {};", lval, val_code));
+                        } else {
+                            let tmp = self.next_tmp();
+                            let ct = c_type(&ty);
+                            self.push_line(&format!("{} {} = {};", ct, tmp, val_code));
+                            self.push_line(&format!("(void){};", tmp));
+                            if let Some(df) = self.require_drop(&ty) {
+                                self.push_line(&format!("{}(&({}));", df, lval));
+                            }
+                            self.push_line(&format!("{} = {};", lval, tmp));
+                        }
+                    }
+                }
+                self.flush_temps();
+            }
+            Stmt::Return { value, .. } => match value {
+                None => {
+                    self.cleanup_all_scopes();
+                    self.push_line("return;");
+                }
+                Some(expr) => {
+                    let (code, ty) = self.lower_expr(expr, Want::Own);
+                    let ret_tmp = self.next_tmp();
+                    let ct = c_type(&ty);
+                    self.push_line(&format!("{} {} = {};", ct, ret_tmp, code));
+                    self.push_line(&format!("(void){};", ret_tmp));
+                    self.flush_temps();
+                    self.cleanup_all_scopes();
+                    self.push_line(&format!("return {};", ret_tmp));
+                }
+            },
             Stmt::If {
                 cond,
                 then_body,
                 else_body,
                 ..
             } => {
-                let cond_c = self.emit_expr(cond, false);
-                self.push_line(&format!("if ({}) {{", cond_c));
+                let (cond_code, _) = self.lower_expr(cond, Want::Share);
+                let ctmp = self.next_tmp();
+                self.push_line(&format!("bool {} = {};", ctmp, cond_code));
+                self.push_line(&format!("(void){};", ctmp));
+                self.flush_temps();
+                self.push_line(&format!("if ({}) {{", ctmp));
                 self.indent += 1;
-                self.scopes.push(Vec::new());
-                self.types.push(HashMap::new());
-                let then_ret = self.emit_stmts(then_body);
-                if !then_ret {
-                    self.emit_drops_for_top_scope();
-                }
-                self.scopes.pop();
-                self.types.pop();
+                let _ = self.emit_scoped_stmts(then_body);
                 self.indent -= 1;
                 if else_body.is_empty() {
                     self.push_line("}");
-                    false
                 } else {
                     self.push_line("} else {");
                     self.indent += 1;
-                    self.scopes.push(Vec::new());
-                    self.types.push(HashMap::new());
-                    let else_ret = self.emit_stmts(else_body);
-                    if !else_ret {
-                        self.emit_drops_for_top_scope();
-                    }
-                    self.scopes.pop();
-                    self.types.pop();
+                    let _ = self.emit_scoped_stmts(else_body);
                     self.indent -= 1;
                     self.push_line("}");
-                    then_ret && else_ret
                 }
             }
             Stmt::While { cond, body, .. } => {
-                let cond_c = self.emit_expr(cond, false);
-                self.push_line(&format!("while ({}) {{", cond_c));
+                self.push_line("for (;;) {");
                 self.indent += 1;
-                self.scopes.push(Vec::new());
-                self.types.push(HashMap::new());
-                let body_ret = self.emit_stmts(body);
-                if !body_ret {
-                    self.emit_drops_for_top_scope();
+                let (cond_code, _) = self.lower_expr(cond, Want::Share);
+                let ctmp = self.next_tmp();
+                self.push_line(&format!("bool {} = {};", ctmp, cond_code));
+                self.push_line(&format!("(void){};", ctmp));
+                self.flush_temps();
+                self.push_line(&format!("if (!{}) {{ break; }}", ctmp));
+                self.scopes.push(Scope::new());
+                let body_idx = self.scopes.len() - 1;
+                self.loop_scopes.push(body_idx);
+                let exits = self.emit_stmts(body);
+                self.loop_scopes.pop();
+                if !exits {
+                    self.emit_scope_exit(body_idx);
                 }
                 self.scopes.pop();
-                self.types.pop();
                 self.indent -= 1;
                 self.push_line("}");
-                false
             }
-            Stmt::ExprStmt { expr, .. } => {
-                let ty = self.infer_expr_type(expr);
-                let c = self.emit_expr(expr, false);
-                if ty == Type::BoxInt {
-                    let tmp = self.next_tmp();
-                    self.push_line(&format!("loom_box_int {} = {};", tmp, c));
-                    self.push_line(&format!("loom_box_int_drop(&{});", tmp));
-                } else if ty == Type::Unit {
-                    self.push_line(&format!("{};", c));
+            Stmt::For { var, iter, body, .. } => {
+                let p = match expr_path(iter) {
+                    Some(p) => p,
+                    None => return,
+                };
+                let (iter_lval, iter_ty, _) = match self.path_lvalue(&p) {
+                    Some(x) => x,
+                    None => return,
+                };
+                let elem = match iter_ty {
+                    Type::Vec(e) => *e,
+                    _ => return,
+                };
+                let idx = self.next_tmp();
+                self.push_line(&format!(
+                    "for (int64_t {} = 0; {} < ({}).len; {} += 1) {{",
+                    idx, idx, iter_lval, idx
+                ));
+                self.indent += 1;
+                self.scopes.push(Scope::new());
+                let body_idx = self.scopes.len() - 1;
+                let x_name = self.next_local(var);
+                let ect = c_type(&elem);
+                if self.is_copy(&elem) {
+                    self.push_line(&format!(
+                        "{} {} = ({}).data[{}];",
+                        ect, x_name, iter_lval, idx
+                    ));
+                    self.push_line(&format!("(void){};", x_name));
+                    self.scopes.last_mut().expect("scope").vars.insert(
+                        var.clone(),
+                        Var {
+                            c_name: x_name,
+                            ty: elem,
+                            storage: Storage::Local,
+                        },
+                    );
                 } else {
-                    self.push_line(&format!("(void)({});", c));
+                    self.push_line(&format!(
+                        "const {} *{} = &(({}).data[{}]);",
+                        ect, x_name, iter_lval, idx
+                    ));
+                    self.push_line(&format!("(void){};", x_name));
+                    self.scopes.last_mut().expect("scope").vars.insert(
+                        var.clone(),
+                        Var {
+                            c_name: x_name,
+                            ty: elem,
+                            storage: Storage::PtrReadOnly,
+                        },
+                    );
                 }
-                false
-            }
-        }
-    }
-
-    fn is_ptr_param(&self, name: &str) -> bool {
-        if let Some(mode) = self.param_modes.get(name) {
-            if let Some(ty) = self.lookup_type(name) {
-                return matches!((mode, ty), (ParamMode::InOut, _) | (ParamMode::In, Type::BoxInt));
-            }
-        }
-        false
-    }
-
-    fn infer_expr_type(&self, expr: &Expr) -> Type {
-        match expr {
-            Expr::IntLit(_) => Type::Int,
-            Expr::BoolLit(_) => Type::Bool,
-            Expr::Ident(name, _) => self.lookup_type(name).unwrap_or(Type::Int),
-            Expr::Unary { op, .. } => match op {
-                UnaryOp::Neg => Type::Int,
-                UnaryOp::Not => Type::Bool,
-            },
-            Expr::Binary { op, .. } => match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => Type::Int,
-                _ => Type::Bool,
-            },
-            Expr::Call { callee, .. } => self.sigs.get(callee).map(|s| s.ret).unwrap_or(Type::Unit),
-        }
-    }
-
-    fn emit_expr(&mut self, expr: &Expr, move_owned: bool) -> String {
-        match expr {
-            Expr::IntLit(v) => {
-                if *v == i64::MIN {
-                    "(-9223372036854775807LL - 1LL)".to_string()
-                } else {
-                    format!("{}LL", v)
+                self.loop_scopes.push(body_idx);
+                let exits = self.emit_stmts(body);
+                self.loop_scopes.pop();
+                if !exits {
+                    self.emit_scope_exit(body_idx);
                 }
+                self.scopes.pop();
+                self.indent -= 1;
+                self.push_line("}");
             }
-            Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
-            Expr::Ident(name, _) => {
-                let ty = self.lookup_type(name).unwrap_or(Type::Int);
-                if ty == Type::BoxInt && move_owned {
-                    format!("loom_box_int_move(&loom_v_{})", name)
-                } else if self.is_ptr_param(name) {
-                    format!("(*loom_v_{})", name)
-                } else {
-                    format!("loom_v_{}", name)
-                }
-            }
-            Expr::Unary { op, expr, .. } => {
-                let inner = self.emit_expr(expr, false);
-                match op {
-                    UnaryOp::Neg => format!("loom_checked_neg({})", inner),
-                    UnaryOp::Not => format!("(!({}))", inner),
-                }
-            }
-            Expr::Binary { op, left, right, .. } => {
-                let l = self.emit_expr(left, false);
-                let r = self.emit_expr(right, false);
-                match op {
-                    BinOp::Add => format!("loom_checked_add({}, {})", l, r),
-                    BinOp::Sub => format!("loom_checked_sub({}, {})", l, r),
-                    BinOp::Mul => format!("loom_checked_mul({}, {})", l, r),
-                    BinOp::Div => format!("loom_checked_div({}, {})", l, r),
-                    BinOp::Mod => format!("loom_checked_mod({}, {})", l, r),
-                    BinOp::Eq => format!("(({}) == ({}))", l, r),
-                    BinOp::Ne => format!("(({}) != ({}))", l, r),
-                    BinOp::Lt => format!("(({}) < ({}))", l, r),
-                    BinOp::Le => format!("(({}) <= ({}))", l, r),
-                    BinOp::Gt => format!("(({}) > ({}))", l, r),
-                    BinOp::Ge => format!("(({}) >= ({}))", l, r),
-                    BinOp::And => format!("(({}) && ({}))", l, r),
-                    BinOp::Or => format!("(({}) || ({}))", l, r),
-                }
-            }
-            Expr::Call { callee, args, .. } => {
-                let sig = self.sigs.get(callee).cloned().expect("checked callee");
-                let mut c_args = Vec::new();
-                for (arg, (pmode, pty)) in args.iter().zip(sig.params.iter()) {
-                    match (pmode, pty) {
-                        (ParamMode::In, Type::BoxInt) => {
-                            if let Expr::Ident(name, _) = &arg.expr {
-                                if self.is_ptr_param(name) {
-                                    c_args.push(format!("loom_v_{}", name));
-                                } else {
-                                    c_args.push(format!("&loom_v_{}", name));
-                                }
-                            } else {
-                                let tmp = self.next_tmp();
-                                let val = self.emit_expr(&arg.expr, true);
-                                self.push_line(&format!("loom_box_int {} = {};", tmp, val));
-                                self.scopes.last_mut().expect("scope").push(tmp.clone());
-                                c_args.push(format!("&{}", tmp));
-                            }
-                        }
-                        (ParamMode::InOut, _) => {
-                            if let Expr::Ident(name, _) = &arg.expr {
-                                if self.is_ptr_param(name) {
-                                    c_args.push(format!("loom_v_{}", name));
-                                } else {
-                                    c_args.push(format!("&loom_v_{}", name));
-                                }
-                            }
-                        }
-                        (ParamMode::Sink, Type::BoxInt) => {
-                            let v = self.emit_expr(&arg.expr, true);
-                            c_args.push(v);
-                        }
-                        _ => {
-                            let v = self.emit_expr(&arg.expr, false);
-                            c_args.push(v);
-                        }
+            Stmt::Defer { body, .. } => {
+                let mut snap = HashMap::new();
+                for sc in &self.scopes {
+                    for (k, v) in &sc.vars {
+                        snap.insert(k.clone(), v.clone());
                     }
                 }
-                let c_name = match callee.as_str() {
-                    "box_new" => "loom_box_int_new".to_string(),
-                    "box_get" => "loom_box_int_get".to_string(),
-                    "box_set" => "loom_box_int_set".to_string(),
-                    "print_int" => "loom_print_int".to_string(),
-                    other => format!("loom_fn_{}", other),
-                };
-                format!("{}({})", c_name, c_args.join(", "))
+                self.scopes
+                    .last_mut()
+                    .expect("scope")
+                    .defers
+                    .push(DeferEntry {
+                        body,
+                        snapshot: snap,
+                    });
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {
+                if let Some(&min_idx) = self.loop_scopes.last() {
+                    self.cleanup_from(min_idx);
+                }
+                if matches!(stmt, Stmt::Break { .. }) {
+                    self.push_line("break;");
+                } else {
+                    self.push_line("continue;");
+                }
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                let (code, ty) = self.lower_expr(expr, Want::Share);
+                if ty == Type::Unit {
+                    self.push_line(&format!("{};", code));
+                } else {
+                    self.push_line(&format!("(void)({});", code));
+                }
+                self.flush_temps();
             }
         }
+    }
+
+    fn path_lvalue(&self, p: &PathExpr) -> Option<(String, Type, Storage)> {
+        let var = self.lookup_var(&p.root)?;
+        let mut code = match var.storage {
+            Storage::Local => var.c_name.clone(),
+            Storage::PtrReadOnly | Storage::PtrInOut => format!("(*{})", var.c_name),
+        };
+        let mut ty = var.ty.clone();
+        for f in &p.fields {
+            let ft = self.field_type(&ty, f)?;
+            code = format!("(({}).f_{})", code, f);
+            ty = ft;
+        }
+        Some((code, ty, var.storage))
+    }
+
+    fn lower_place(&mut self, expr: &'a Expr) -> String {
+        if let Some(p) = expr_path(expr) {
+            if let Some((lval, _, _)) = self.path_lvalue(&p) {
+                return lval;
+            }
+        }
+        let (code, _) = self.lower_expr(expr, Want::Share);
+        code
+    }
+
+    fn expr_type(&self, expr: &Expr) -> Option<Type> {
+        match expr {
+            Expr::IntLit(_) => Some(Type::Int),
+            Expr::BoolLit(_) => Some(Type::Bool),
+            Expr::StringLit(_) => Some(Type::String),
+            Expr::Ident(name, _) => self.lookup_var(name).map(|v| v.ty),
+            Expr::Unary { op, .. } => match op {
+                UnaryOp::Neg => Some(Type::Int),
+                UnaryOp::Not => Some(Type::Bool),
+            },
+            Expr::Binary {
+                op, left, right, ..
+            } => {
+                let lt = self.expr_type(left)?;
+                let rt = self.expr_type(right)?;
+                match op {
+                    BinOp::Add => {
+                        if lt == Type::String && rt == Type::String {
+                            Some(Type::String)
+                        } else {
+                            Some(Type::Int)
+                        }
+                    }
+                    BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => Some(Type::Int),
+                    _ => Some(Type::Bool),
+                }
+            }
+            Expr::Call { callee, .. } => self.info.sigs.get(callee).map(|s| s.ret.clone()),
+            Expr::Field { base, field, .. } => {
+                let bt = self.expr_type(base)?;
+                self.field_type(&bt, field)
+            }
+            Expr::MethodCall {
+                receiver, method, ..
+            } => {
+                let rt = self.expr_type(receiver)?;
+                match rt {
+                    Type::String => match method.as_str() {
+                        "len" => Some(Type::Int),
+                        "is_empty" => Some(Type::Bool),
+                        "clone" | "concat" => Some(Type::String),
+                        _ => None,
+                    },
+                    Type::Vec(_) => match method.as_str() {
+                        "len" => Some(Type::Int),
+                        "is_empty" => Some(Type::Bool),
+                        "push" => Some(Type::Unit),
+                        _ => None,
+                    },
+                    Type::Struct(s) => self
+                        .info
+                        .method_sig(&s, method)
+                        .map(|m| m.ret.clone()),
+                    _ => None,
+                }
+            }
+            Expr::StructLit { name, .. } => Some(Type::Struct(name.clone())),
+            Expr::Index { base, .. } => match self.expr_type(base)? {
+                Type::Vec(e) => Some(*e),
+                _ => None,
+            },
+            Expr::VecNew { elem, .. } => Some(Type::Vec(Box::new(elem.clone()))),
+        }
+    }
+
+    fn finish_owned(&mut self, ty: &Type, raw: String, want: Want) -> (String, Type) {
+        if *ty == Type::Unit || want == Want::Own || is_scalar(ty) {
+            return (raw, ty.clone());
+        }
+        let tmp = self.next_tmp();
+        let ct = c_type(ty);
+        self.push_line(&format!("{} {} = {};", ct, tmp, raw));
+        self.push_line(&format!("(void){};", tmp));
+        if !self.is_copy(ty) {
+            self.require_drop(ty);
+            self.scopes
+                .last_mut()
+                .expect("scope")
+                .temps
+                .push(OwnedVar {
+                    c_name: tmp.clone(),
+                    ty: ty.clone(),
+                });
+        }
+        (tmp, ty.clone())
+    }
+
+    fn lower_path(&mut self, p: &PathExpr, want: Want) -> (String, Type) {
+        let (lval, ty, _) = match self.path_lvalue(p) {
+            Some(x) => x,
+            None => return ("0".to_string(), Type::Int),
+        };
+        if want == Want::Own && !self.is_copy(&ty) {
+            if let Some(mf) = self.require_move(&ty) {
+                return (format!("{}(&({}))", mf, lval), ty);
+            }
+        }
+        (lval, ty)
+    }
+
+    fn lower_call_arg(&mut self, arg: &'a CallArg, mode: ParamMode, ty: &Type) -> String {
+        match mode {
+            ParamMode::In => {
+                let (code, _) = self.lower_expr(&arg.expr, Want::Share);
+                if is_scalar(ty) {
+                    code
+                } else {
+                    format!("&({})", code)
+                }
+            }
+            ParamMode::InOut => {
+                let lval = self.lower_place(&arg.expr);
+                format!("&({})", lval)
+            }
+            ParamMode::Sink => {
+                let (code, _) = self.lower_expr(&arg.expr, Want::Own);
+                code
+            }
+        }
+    }
+
+    fn lower_expr(&mut self, expr: &'a Expr, want: Want) -> (String, Type) {
+        match expr {
+            Expr::IntLit(v) => (int_literal_c(*v), Type::Int),
+            Expr::BoolLit(b) => (if *b { "true" } else { "false" }.to_string(), Type::Bool),
+            Expr::StringLit(s) => {
+                self.require_string_new();
+                let lit = c_string_literal(s);
+                let len = s.as_bytes().len();
+                let raw = format!("loom_string_new({}, {}LL)", lit, len);
+                self.finish_owned(&Type::String, raw, want)
+            }
+            Expr::Ident(_, _) | Expr::Field { .. } => {
+                if let Some(p) = expr_path(expr) {
+                    return self.lower_path(&p, want);
+                }
+                if let Expr::Field { base, field, .. } = expr {
+                    let (base_code, base_ty) = self.lower_expr(base, Want::Share);
+                    let fty = match self.field_type(&base_ty, field) {
+                        Some(t) => t,
+                        None => return ("0".to_string(), Type::Int),
+                    };
+                    let code = format!("(({}).f_{})", base_code, field);
+                    if want == Want::Own && !self.is_copy(&fty) {
+                        if let Some(mf) = self.require_move(&fty) {
+                            return (format!("{}(&({}))", mf, code), fty);
+                        }
+                    }
+                    return (code, fty);
+                }
+                ("0".to_string(), Type::Int)
+            }
+            Expr::Index { base, index, .. } => {
+                let (base_code, base_ty) = self.lower_expr(base, Want::Share);
+                let elem = match base_ty {
+                    Type::Vec(e) => *e,
+                    _ => return ("0".to_string(), Type::Int),
+                };
+                let (idx_code, _) = self.lower_expr(index, Want::Share);
+                self.require_vec_op(&elem, VecOp::At);
+                let code = format!(
+                    "(*loom_vec_{}_at(&({}), {}))",
+                    elem_mangle(&elem),
+                    base_code,
+                    idx_code
+                );
+                (code, elem)
+            }
+            Expr::VecNew { elem, .. } => {
+                let ty = Type::Vec(Box::new(elem.clone()));
+                self.require_vec_op(elem, VecOp::New);
+                let raw = format!("loom_vec_{}_new()", elem_mangle(elem));
+                self.finish_owned(&ty, raw, want)
+            }
+            Expr::Unary { op, expr: inner, .. } => {
+                let (code, _) = self.lower_expr(inner, Want::Share);
+                match op {
+                    UnaryOp::Neg => (format!("loom_checked_neg({})", code), Type::Int),
+                    UnaryOp::Not => (format!("(!({}))", code), Type::Bool),
+                }
+            }
+            Expr::Binary {
+                op, left, right, ..
+            } => match op {
+                BinOp::And | BinOp::Or => {
+                    let (lcode, _) = self.lower_expr(left, Want::Share);
+                    let lhs_tmp = self.next_tmp();
+                    self.push_line(&format!("bool {} = {};", lhs_tmp, lcode));
+                    let res_tmp = self.next_tmp();
+                    if *op == BinOp::And {
+                        self.push_line(&format!("bool {} = false;", res_tmp));
+                        self.push_line(&format!("if ({}) {{", lhs_tmp));
+                    } else {
+                        self.push_line(&format!("bool {} = true;", res_tmp));
+                        self.push_line(&format!("if (!{}) {{", lhs_tmp));
+                    }
+                    self.indent += 1;
+                    self.scopes.push(Scope::new());
+                    let (rcode, _) = self.lower_expr(right, Want::Share);
+                    self.push_line(&format!("{} = {};", res_tmp, rcode));
+                    self.flush_temps();
+                    self.scopes.pop();
+                    self.indent -= 1;
+                    self.push_line("}");
+                    (res_tmp, Type::Bool)
+                }
+                BinOp::Add => {
+                    let lt = self.expr_type(left);
+                    if lt == Some(Type::String) {
+                        let (lcode, _) = self.lower_expr(left, Want::Share);
+                        let (rcode, _) = self.lower_expr(right, Want::Share);
+                        self.require_string_concat();
+                        let raw = format!(
+                            "loom_string_concat(&({}), &({}))",
+                            lcode, rcode
+                        );
+                        self.finish_owned(&Type::String, raw, want)
+                    } else {
+                        let (lcode, _) = self.lower_expr(left, Want::Share);
+                        let (rcode, _) = self.lower_expr(right, Want::Share);
+                        (format!("loom_checked_add({}, {})", lcode, rcode), Type::Int)
+                    }
+                }
+                BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    let (lcode, _) = self.lower_expr(left, Want::Share);
+                    let (rcode, _) = self.lower_expr(right, Want::Share);
+                    let cname = match op {
+                        BinOp::Sub => "loom_checked_sub",
+                        BinOp::Mul => "loom_checked_mul",
+                        BinOp::Div => "loom_checked_div",
+                        _ => "loom_checked_mod",
+                    };
+                    (format!("{}({}, {})", cname, lcode, rcode), Type::Int)
+                }
+                BinOp::Eq | BinOp::Ne => {
+                    let lt = self.expr_type(left);
+                    if lt == Some(Type::String) {
+                        let (lcode, _) = self.lower_expr(left, Want::Share);
+                        let (rcode, _) = self.lower_expr(right, Want::Share);
+                        self.require_string_eq();
+                        let raw = format!("loom_string_eq(&({}), &({}))", lcode, rcode);
+                        let code = if *op == BinOp::Ne {
+                            format!("(!({}))", raw)
+                        } else {
+                            raw
+                        };
+                        (code, Type::Bool)
+                    } else {
+                        let (lcode, _) = self.lower_expr(left, Want::Share);
+                        let (rcode, _) = self.lower_expr(right, Want::Share);
+                        let cmp = if *op == BinOp::Eq { "==" } else { "!=" };
+                        (format!("(({}) {} ({}))", lcode, cmp, rcode), Type::Bool)
+                    }
+                }
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    let (lcode, _) = self.lower_expr(left, Want::Share);
+                    let (rcode, _) = self.lower_expr(right, Want::Share);
+                    let cmp = match op {
+                        BinOp::Lt => "<",
+                        BinOp::Le => "<=",
+                        BinOp::Gt => ">",
+                        _ => ">=",
+                    };
+                    (format!("(({}) {} ({}))", lcode, cmp, rcode), Type::Bool)
+                }
+            },
+            Expr::Call { callee, args, .. } => {
+                match callee.as_str() {
+                    "box_new" => {
+                        let v = if args.is_empty() {
+                            "0".to_string()
+                        } else {
+                            self.lower_call_arg(&args[0], ParamMode::In, &Type::Int)
+                        };
+                        self.require_box_new();
+                        let raw = format!("loom_box_int_new({})", v);
+                        self.finish_owned(&Type::BoxInt, raw, want)
+                    }
+                    "box_get" => {
+                        let p = if args.is_empty() {
+                            "NULL".to_string()
+                        } else {
+                            self.lower_call_arg(&args[0], ParamMode::In, &Type::BoxInt)
+                        };
+                        self.require_box_get();
+                        (format!("loom_box_int_get({})", p), Type::Int)
+                    }
+                    "box_set" => {
+                        let p = if args.is_empty() {
+                            "NULL".to_string()
+                        } else {
+                            self.lower_call_arg(&args[0], ParamMode::InOut, &Type::BoxInt)
+                        };
+                        let v = if args.len() > 1 {
+                            self.lower_call_arg(&args[1], ParamMode::In, &Type::Int)
+                        } else {
+                            "0".to_string()
+                        };
+                        self.require_box_set();
+                        (format!("loom_box_int_set({}, {})", p, v), Type::Unit)
+                    }
+                    "print_int" => {
+                        let v = if args.is_empty() {
+                            "0".to_string()
+                        } else {
+                            self.lower_call_arg(&args[0], ParamMode::In, &Type::Int)
+                        };
+                        self.usage.print_int = true;
+                        (format!("loom_print_int({})", v), Type::Unit)
+                    }
+                    "println" => {
+                        let p = if args.is_empty() {
+                            "NULL".to_string()
+                        } else {
+                            self.lower_call_arg(&args[0], ParamMode::In, &Type::String)
+                        };
+                        self.usage.uses_string = true;
+                        self.usage.str_ops.println = true;
+                        (format!("loom_println_string({})", p), Type::Unit)
+                    }
+                    _ => {
+                        let sig = match self.info.sigs.get(callee) {
+                            Some(s) => s.clone(),
+                            None => return ("0".to_string(), Type::Int),
+                        };
+                        let mut c_args = Vec::new();
+                        for (arg, (pmode, pty)) in args.iter().zip(sig.params.iter()) {
+                            c_args.push(self.lower_call_arg(arg, *pmode, pty));
+                        }
+                        let raw = format!("loom_fn_{}({})", callee, c_args.join(", "));
+                        self.finish_owned(&sig.ret, raw, want)
+                    }
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let rty = match self.expr_type(receiver) {
+                    Some(t) => t,
+                    None => return ("0".to_string(), Type::Int),
+                };
+                match rty {
+                    Type::String => match method.as_str() {
+                        "len" => {
+                            let (recv, _) = self.lower_expr(receiver, Want::Share);
+                            (format!("(({}).len)", recv), Type::Int)
+                        }
+                        "is_empty" => {
+                            let (recv, _) = self.lower_expr(receiver, Want::Share);
+                            (format!("((({}).len) == 0)", recv), Type::Bool)
+                        }
+                        "clone" => {
+                            let (recv, _) = self.lower_expr(receiver, Want::Share);
+                            self.require_string_clone();
+                            let raw = format!("loom_string_clone(&({}))", recv);
+                            self.finish_owned(&Type::String, raw, want)
+                        }
+                        "concat" => {
+                            let (recv, _) = self.lower_expr(receiver, Want::Share);
+                            let arg = if args.is_empty() {
+                                "&loom_empty_string".to_string()
+                            } else {
+                                self.lower_call_arg(&args[0], ParamMode::In, &Type::String)
+                            };
+                            self.require_string_concat();
+                            let raw = format!("loom_string_concat(&({}), {})", recv, arg);
+                            self.finish_owned(&Type::String, raw, want)
+                        }
+                        _ => ("0".to_string(), Type::Int),
+                    },
+                    Type::Vec(elem) => {
+                        let elem = *elem;
+                        match method.as_str() {
+                            "len" => {
+                                let (recv, _) = self.lower_expr(receiver, Want::Share);
+                                (format!("(({}).len)", recv), Type::Int)
+                            }
+                            "is_empty" => {
+                                let (recv, _) = self.lower_expr(receiver, Want::Share);
+                                (format!("((({}).len) == 0)", recv), Type::Bool)
+                            }
+                            "push" => {
+                                let recv = self.lower_place(receiver);
+                                let val = if args.is_empty() {
+                                    "0".to_string()
+                                } else {
+                                    self.lower_call_arg(&args[0], ParamMode::Sink, &elem)
+                                };
+                                self.require_vec_op(&elem, VecOp::Push);
+                                let m = elem_mangle(&elem);
+                                (
+                                    format!("loom_vec_{}_push(&({}), {})", m, recv, val),
+                                    Type::Unit,
+                                )
+                            }
+                            _ => ("0".to_string(), Type::Int),
+                        }
+                    }
+                    Type::Struct(s) => {
+                        let sig = match self.info.method_sig(&s, method) {
+                            Some(sig) => sig.clone(),
+                            None => return ("0".to_string(), Type::Int),
+                        };
+                        let self_mode = sig.params.first().map(|p| p.0).unwrap_or(ParamMode::In);
+                        let mut c_args = Vec::new();
+                        match self_mode {
+                            ParamMode::In => {
+                                let (recv, _) = self.lower_expr(receiver, Want::Share);
+                                c_args.push(format!("&({})", recv));
+                            }
+                            ParamMode::InOut => {
+                                let recv = self.lower_place(receiver);
+                                c_args.push(format!("&({})", recv));
+                            }
+                            ParamMode::Sink => {
+                                let (recv, _) = self.lower_expr(receiver, Want::Own);
+                                c_args.push(recv);
+                            }
+                        }
+                        for (arg, (pmode, pty)) in args.iter().zip(sig.params.iter().skip(1)) {
+                            c_args.push(self.lower_call_arg(arg, *pmode, pty));
+                        }
+                        let raw = format!(
+                            "loom_m_{}_{}({})",
+                            s,
+                            method,
+                            c_args.join(", ")
+                        );
+                        self.finish_owned(&sig.ret, raw, want)
+                    }
+                    _ => ("0".to_string(), Type::Int),
+                }
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let ty = Type::Struct(name.clone());
+                let tmp = self.next_tmp();
+                let ct = c_type(&ty);
+                self.push_line(&format!("{} {};", ct, tmp));
+                self.usage.memset = true;
+                self.push_line(&format!("memset(&{}, 0, sizeof({}));", tmp, tmp));
+                for (fname, fexpr, _) in fields {
+                    let (vcode, _) = self.lower_expr(fexpr, Want::Own);
+                    self.push_line(&format!("(({}).f_{}) = {};", tmp, fname, vcode));
+                }
+                if want == Want::Share && !self.is_copy(&ty) {
+                    self.require_drop(&ty);
+                    self.scopes
+                        .last_mut()
+                        .expect("scope")
+                        .temps
+                        .push(OwnedVar {
+                            c_name: tmp.clone(),
+                            ty: ty.clone(),
+                        });
+                }
+                (tmp, ty)
+            }
+        }
+    }
+}
+
+fn stmt_always_exits(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => block_always_exits(then_body) && block_always_exits(else_body),
+        _ => false,
+    }
+}
+
+fn block_always_exits(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_always_exits)
+}
+
+fn contains_box(ty: &Type) -> bool {
+    match ty {
+        Type::BoxInt => true,
+        Type::Vec(inner) => contains_box(inner),
+        _ => false,
+    }
+}
+
+fn contains_string(ty: &Type) -> bool {
+    match ty {
+        Type::String => true,
+        Type::Vec(inner) => contains_string(inner),
+        _ => false,
+    }
+}
+
+fn collect_types_program(program: &Program, usage: &mut Usage) {
+    for sd in &program.structs {
+        for f in &sd.fields {
+            collect_type(&f.ty, usage);
+        }
+    }
+    for f in &program.functions {
+        collect_func_types(f, usage);
+    }
+    for md in &program.methods {
+        collect_func_types(&md.func, usage);
+    }
+}
+
+fn collect_func_types(f: &Func, usage: &mut Usage) {
+    for p in &f.params {
+        collect_type(&p.ty, usage);
+    }
+    collect_type(&f.ret, usage);
+    collect_stmt_types(&f.body, usage);
+}
+
+fn collect_type(ty: &Type, usage: &mut Usage) {
+    match ty {
+        Type::BoxInt => usage.uses_box = true,
+        Type::String => usage.uses_string = true,
+        Type::Vec(inner) => {
+            usage.vec_types.insert(ty.clone());
+            collect_type(inner, usage);
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_types(stmts: &[Stmt], usage: &mut Usage) {
+    for s in stmts {
+        match s {
+            Stmt::Let { ty, init, .. } => {
+                if let Some(t) = ty {
+                    collect_type(t, usage);
+                }
+                if let Some(e) = init {
+                    collect_expr_types(e, usage);
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_expr_types(target, usage);
+                collect_expr_types(value, usage);
+            }
+            Stmt::Return { value: Some(e), .. } | Stmt::ExprStmt { expr: e, .. } => {
+                collect_expr_types(e, usage);
+            }
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => {}
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_expr_types(cond, usage);
+                collect_stmt_types(then_body, usage);
+                collect_stmt_types(else_body, usage);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_expr_types(cond, usage);
+                collect_stmt_types(body, usage);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_expr_types(iter, usage);
+                collect_stmt_types(body, usage);
+            }
+            Stmt::Defer { body, .. } => collect_stmt_types(body, usage),
+        }
+    }
+}
+
+fn collect_expr_types(expr: &Expr, usage: &mut Usage) {
+    match expr {
+        Expr::Unary { expr, .. } => collect_expr_types(expr, usage),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_types(left, usage);
+            collect_expr_types(right, usage);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_expr_types(&a.expr, usage);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_types(receiver, usage);
+            for a in args {
+                collect_expr_types(&a.expr, usage);
+            }
+        }
+        Expr::Field { base, .. } => collect_expr_types(base, usage),
+        Expr::StructLit { fields, .. } => {
+            for (_, e, _) in fields {
+                collect_expr_types(e, usage);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            collect_expr_types(base, usage);
+            collect_expr_types(index, usage);
+        }
+        Expr::VecNew { elem, .. } => {
+            usage.vec_types.insert(Type::Vec(Box::new(elem.clone())));
+            collect_type(elem, usage);
+        }
+        _ => {}
     }
 }
 
@@ -605,14 +2096,21 @@ fn collect_arith_usage(program: &Program) -> ArithUsage {
     for f in &program.functions {
         collect_arith_stmts(&f.body, &mut u);
     }
+    for md in &program.methods {
+        collect_arith_stmts(&md.func.body, &mut u);
+    }
     u
 }
 
 fn collect_arith_stmts(stmts: &[Stmt], u: &mut ArithUsage) {
     for s in stmts {
         match s {
-            Stmt::Let { init, .. } => collect_arith_expr(init, u),
-            Stmt::Assign { value, .. } => collect_arith_expr(value, u),
+            Stmt::Let { init: Some(e), .. } => collect_arith_expr(e, u),
+            Stmt::Let { init: None, .. } => {}
+            Stmt::Assign { target, value, .. } => {
+                collect_arith_expr(target, u);
+                collect_arith_expr(value, u);
+            }
             Stmt::Return { value: Some(e), .. } | Stmt::ExprStmt { expr: e, .. } => {
                 collect_arith_expr(e, u);
             }
@@ -630,7 +2128,14 @@ fn collect_arith_stmts(stmts: &[Stmt], u: &mut ArithUsage) {
                 collect_arith_expr(cond, u);
                 collect_arith_stmts(body, u);
             }
-            Stmt::Return { value: None, .. } => {}
+            Stmt::For { iter, body, .. } => {
+                collect_arith_expr(iter, u);
+                collect_arith_stmts(body, u);
+            }
+            Stmt::Defer { body, .. } => collect_arith_stmts(body, u),
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => {}
         }
     }
 }
@@ -643,7 +2148,9 @@ fn collect_arith_expr(expr: &Expr, u: &mut ArithUsage) {
             }
             collect_arith_expr(expr, u);
         }
-        Expr::Binary { op, left, right, .. } => {
+        Expr::Binary {
+            op, left, right, ..
+        } => {
             match op {
                 BinOp::Add => u.add = true,
                 BinOp::Sub => u.sub = true,
@@ -660,119 +2167,22 @@ fn collect_arith_expr(expr: &Expr, u: &mut ArithUsage) {
                 collect_arith_expr(&a.expr, u);
             }
         }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_arith_expr(receiver, u);
+            for a in args {
+                collect_arith_expr(&a.expr, u);
+            }
+        }
+        Expr::Field { base, .. } => collect_arith_expr(base, u),
+        Expr::StructLit { fields, .. } => {
+            for (_, e, _) in fields {
+                collect_arith_expr(e, u);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            collect_arith_expr(base, u);
+            collect_arith_expr(index, u);
+        }
         _ => {}
-    }
-}
-
-fn program_uses_box(program: &Program) -> bool {
-    for f in &program.functions {
-        if f.ret == Type::BoxInt || f.params.iter().any(|p| p.ty == Type::BoxInt) {
-            return true;
-        }
-        if stmts_use_box(&f.body) {
-            return true;
-        }
-    }
-    false
-}
-
-fn stmts_use_box(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        match s {
-            Stmt::Let { ty, init, .. } => {
-                if *ty == Some(Type::BoxInt) || expr_uses_callee(init, "box_new") {
-                    return true;
-                }
-            }
-            Stmt::Assign { value, .. } => {
-                if expr_uses_callee(value, "box_new") {
-                    return true;
-                }
-            }
-            Stmt::Return { value: Some(e), .. } | Stmt::ExprStmt { expr: e, .. } => {
-                if expr_uses_callee(e, "box_new") {
-                    return true;
-                }
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                if expr_uses_callee(cond, "box_new")
-                    || stmts_use_box(then_body)
-                    || stmts_use_box(else_body)
-                {
-                    return true;
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                if expr_uses_callee(cond, "box_new") || stmts_use_box(body) {
-                    return true;
-                }
-            }
-            Stmt::Return { value: None, .. } => {}
-        }
-    }
-    false
-}
-
-fn program_uses_callee(program: &Program, name: &str) -> bool {
-    program.functions.iter().any(|f| stmts_use_callee(&f.body, name))
-}
-
-fn stmts_use_callee(stmts: &[Stmt], name: &str) -> bool {
-    for s in stmts {
-        match s {
-            Stmt::Let { init, .. } => {
-                if expr_uses_callee(init, name) {
-                    return true;
-                }
-            }
-            Stmt::Assign { value, .. } => {
-                if expr_uses_callee(value, name) {
-                    return true;
-                }
-            }
-            Stmt::Return { value: Some(e), .. } | Stmt::ExprStmt { expr: e, .. } => {
-                if expr_uses_callee(e, name) {
-                    return true;
-                }
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                if expr_uses_callee(cond, name)
-                    || stmts_use_callee(then_body, name)
-                    || stmts_use_callee(else_body, name)
-                {
-                    return true;
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                if expr_uses_callee(cond, name) || stmts_use_callee(body, name) {
-                    return true;
-                }
-            }
-            Stmt::Return { value: None, .. } => {}
-        }
-    }
-    false
-}
-
-fn expr_uses_callee(expr: &Expr, name: &str) -> bool {
-    match expr {
-        Expr::Call { callee, args, .. } => {
-            callee == name || args.iter().any(|a| expr_uses_callee(&a.expr, name))
-        }
-        Expr::Unary { expr, .. } => expr_uses_callee(expr, name),
-        Expr::Binary { left, right, .. } => {
-            expr_uses_callee(left, name) || expr_uses_callee(right, name)
-        }
-        _ => false,
     }
 }

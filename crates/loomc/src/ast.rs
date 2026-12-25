@@ -68,18 +68,16 @@ pub fn diagnostics_to_json(diags: &[Diagnostic]) -> String {
     format!("{{\"ok\":{},\"diagnostics\":[{}]}}", diags.is_empty(), items.join(","))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Type {
     Int,
     Bool,
     Unit,
     BoxInt,
-}
-
-impl Type {
-    pub fn is_copy(self) -> bool {
-        !matches!(self, Type::BoxInt)
-    }
+    String,
+    Vec(Box<Type>),
+    Struct(String),
+    Borrow(ParamMode, Box<Type>),
 }
 
 impl fmt::Display for Type {
@@ -89,11 +87,15 @@ impl fmt::Display for Type {
             Type::Bool => write!(f, "bool"),
             Type::Unit => write!(f, "()"),
             Type::BoxInt => write!(f, "BoxInt"),
+            Type::String => write!(f, "String"),
+            Type::Vec(inner) => write!(f, "Vec[{}]", inner),
+            Type::Struct(name) => write!(f, "{}", name),
+            Type::Borrow(mode, inner) => write!(f, "{} {}", mode, inner),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ParamMode {
     In,
     InOut,
@@ -126,8 +128,31 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct MethodDecl {
+    pub struct_name: String,
+    pub func: Func,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Program {
     pub functions: Vec<Func>,
+    pub structs: Vec<StructDecl>,
+    pub methods: Vec<MethodDecl>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,11 +170,11 @@ pub enum Stmt {
         name: String,
         mutable: bool,
         ty: Option<Type>,
-        init: Expr,
+        init: Option<Expr>,
         span: Span,
     },
     Assign {
-        name: String,
+        target: Expr,
         value: Expr,
         span: Span,
     },
@@ -166,6 +191,22 @@ pub enum Stmt {
     While {
         cond: Expr,
         body: Vec<Stmt>,
+        span: Span,
+    },
+    For {
+        var: String,
+        iter: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Defer {
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Break {
+        span: Span,
+    },
+    Continue {
         span: Span,
     },
     ExprStmt {
@@ -208,6 +249,7 @@ pub struct CallArg {
 pub enum Expr {
     IntLit(i64),
     BoolLit(bool),
+    StringLit(String),
     Ident(String, Span),
     Unary {
         op: UnaryOp,
@@ -225,4 +267,68 @@ pub enum Expr {
         args: Vec<CallArg>,
         span: Span,
     },
+    Field {
+        base: Box<Expr>,
+        field: String,
+        span: Span,
+    },
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr, Span)>,
+        span: Span,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
+    VecNew {
+        elem: Type,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PathExpr {
+    pub root: String,
+    pub fields: Vec<String>,
+    pub span: Span,
+}
+
+pub fn expr_path(expr: &Expr) -> Option<PathExpr> {
+    match expr {
+        Expr::Ident(name, span) => Some(PathExpr {
+            root: name.clone(),
+            fields: Vec::new(),
+            span: *span,
+        }),
+        Expr::Field { base, field, .. } => {
+            let mut p = expr_path(base)?;
+            p.fields.push(field.clone());
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
+pub fn format_path(root: &str, fields: &[String]) -> String {
+    if fields.is_empty() {
+        root.to_string()
+    } else {
+        format!("{}.{}", root, fields.join("."))
+    }
+}
+
+pub fn paths_overlap(a_root: &str, a_fields: &[String], b_root: &str, b_fields: &[String]) -> bool {
+    if a_root != b_root {
+        return false;
+    }
+    let n = a_fields.len().min(b_fields.len());
+    a_fields[..n] == b_fields[..n]
 }

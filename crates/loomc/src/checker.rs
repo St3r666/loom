@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
-    ArgMode, BinOp, Diagnostic, Expr, Func, ParamMode, Program, Span, Stmt, Type, UnaryOp,
+    expr_path, format_path, paths_overlap, ArgMode, BinOp, CallArg, Diagnostic, Expr, Func,
+    ParamMode, Program, Span, Stmt, Type, UnaryOp,
 };
 
 #[derive(Debug, Clone)]
@@ -11,16 +12,189 @@ pub struct FnSig {
 }
 
 #[derive(Debug, Clone)]
-struct Binding {
-    ty: Type,
-    mutable: bool,
-    borrow_mode: Option<ParamMode>,
-    moved: bool,
+pub struct StructDef {
+    pub fields: Vec<(String, Type)>,
+    pub span: Span,
 }
 
-pub fn check(program: &Program, file: &str) -> Result<BTreeMap<String, FnSig>, Vec<Diagnostic>> {
-    let mut sigs = BTreeMap::new();
-    let mut diags = Vec::new();
+#[derive(Debug, Clone)]
+pub struct CheckInfo {
+    pub sigs: BTreeMap<String, FnSig>,
+    pub methods: BTreeMap<String, BTreeMap<String, FnSig>>,
+    pub structs: BTreeMap<String, StructDef>,
+    pub struct_order: Vec<String>,
+}
+
+impl CheckInfo {
+    pub fn is_copy(&self, ty: &Type) -> bool {
+        is_copy_ty(ty, &self.structs)
+    }
+
+    pub fn field_type(&self, struct_name: &str, field: &str) -> Option<Type> {
+        self.structs
+            .get(struct_name)
+            .and_then(|s| s.fields.iter().find(|(n, _)| n == field))
+            .map(|(_, t)| t.clone())
+    }
+
+    pub fn method_sig(&self, struct_name: &str, method: &str) -> Option<&FnSig> {
+        self.methods.get(struct_name).and_then(|m| m.get(method))
+    }
+}
+
+pub fn is_copy_ty(ty: &Type, structs: &BTreeMap<String, StructDef>) -> bool {
+    let mut visiting = HashSet::new();
+    is_copy_ty_rec(ty, structs, &mut visiting)
+}
+
+fn is_copy_ty_rec(
+    ty: &Type,
+    structs: &BTreeMap<String, StructDef>,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    match ty {
+        Type::Int | Type::Bool | Type::Unit => true,
+        Type::BoxInt | Type::String | Type::Vec(_) => false,
+        Type::Borrow(_, _) => false,
+        Type::Struct(name) => {
+            if !visiting.insert(name.clone()) {
+                return false;
+            }
+            let res = structs
+                .get(name)
+                .map(|d| {
+                    d.fields
+                        .iter()
+                        .all(|(_, t)| is_copy_ty_rec(t, structs, visiting))
+                })
+                .unwrap_or(false);
+            visiting.remove(name);
+            res
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeCtx {
+    StructField,
+    Return,
+    Param,
+    Let,
+    VecElem,
+}
+
+fn validate_type(
+    ty: &Type,
+    span: Span,
+    ctx: TypeCtx,
+    struct_names: &BTreeSet<String>,
+    file: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    match ty {
+        Type::Int | Type::Bool | Type::BoxInt | Type::String => true,
+        Type::Unit => {
+            if ctx == TypeCtx::Return {
+                true
+            } else {
+                diags.push(Diagnostic::new(
+                    "E0101",
+                    "unit type '()' is not allowed here",
+                    file,
+                    span,
+                ));
+                false
+            }
+        }
+        Type::Borrow(mode, inner) => {
+            let b = Type::Borrow(*mode, inner.clone());
+            let msg = match ctx {
+                TypeCtx::StructField => format!(
+                    "non-escaping borrow '{}' cannot be stored in a struct field",
+                    b
+                ),
+                TypeCtx::Return => format!("cannot return a borrow '{}' from a function", b),
+                TypeCtx::Param => format!(
+                    "borrow type '{}' is not allowed in parameter type position; use parameter mode syntax",
+                    b
+                ),
+                TypeCtx::Let => format!(
+                    "non-escaping borrow '{}' cannot be stored in a local binding",
+                    b
+                ),
+                TypeCtx::VecElem => format!(
+                    "non-escaping borrow '{}' cannot be stored in a Vec element type",
+                    b
+                ),
+            };
+            diags.push(Diagnostic::new("E0203", msg, file, span));
+            false
+        }
+        Type::Struct(name) => {
+            if !struct_names.contains(name) {
+                diags.push(Diagnostic::new(
+                    "E0102",
+                    format!("undefined type '{}'", name),
+                    file,
+                    span,
+                ));
+                false
+            } else {
+                true
+            }
+        }
+        Type::Vec(inner) => match inner.as_ref() {
+            Type::Borrow(mode, inner2) => {
+                let b = Type::Borrow(*mode, inner2.clone());
+                diags.push(Diagnostic::new(
+                    "E0203",
+                    format!("non-escaping borrow '{}' cannot be stored in a Vec element type", b),
+                    file,
+                    span,
+                ));
+                false
+            }
+            Type::Unit => {
+                diags.push(Diagnostic::new(
+                    "E0101",
+                    "Vec element type cannot be '()'",
+                    file,
+                    span,
+                ));
+                false
+            }
+            Type::Vec(_) => {
+                diags.push(Diagnostic::new(
+                    "E0101",
+                    "Vec element type must be a concrete M1 type (int, bool, BoxInt, String, or a struct)",
+                    file,
+                    span,
+                ));
+                false
+            }
+            Type::Struct(name) => {
+                if !struct_names.contains(name) {
+                    diags.push(Diagnostic::new(
+                        "E0102",
+                        format!("undefined type '{}'", name),
+                        file,
+                        span,
+                    ));
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        },
+    }
+}
+
+pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>> {
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let mut sigs: BTreeMap<String, FnSig> = BTreeMap::new();
+    let mut methods: BTreeMap<String, BTreeMap<String, FnSig>> = BTreeMap::new();
+    let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
 
     sigs.insert(
         "box_new".to_string(),
@@ -50,8 +224,98 @@ pub fn check(program: &Program, file: &str) -> Result<BTreeMap<String, FnSig>, V
             ret: Type::Unit,
         },
     );
+    sigs.insert(
+        "println".to_string(),
+        FnSig {
+            params: vec![(ParamMode::In, Type::String)],
+            ret: Type::Unit,
+        },
+    );
 
+    // Pass 1: collect struct declarations.
+    for decl in &program.structs {
+        if structs.contains_key(&decl.name) {
+            diags.push(Diagnostic::new(
+                "E0103",
+                format!("duplicate struct definition '{}'", decl.name),
+                file,
+                decl.span,
+            ));
+            continue;
+        }
+        let mut fields = Vec::new();
+        let mut seen = HashSet::new();
+        for f in &decl.fields {
+            if !seen.insert(f.name.clone()) {
+                diags.push(Diagnostic::new(
+                    "E0103",
+                    format!("duplicate field '{}' in struct '{}'", f.name, decl.name),
+                    file,
+                    f.span,
+                ));
+                continue;
+            }
+            fields.push((f.name.clone(), f.ty.clone()));
+        }
+        structs.insert(
+            decl.name.clone(),
+            StructDef {
+                fields,
+                span: decl.span,
+            },
+        );
+    }
+    let struct_names: BTreeSet<String> = structs.keys().cloned().collect();
+
+    // Validate struct field types (including borrow escape).
+    for decl in &program.structs {
+        if structs.get(&decl.name).map(|d| d.span) != Some(decl.span) {
+            continue;
+        }
+        for f in &decl.fields {
+            validate_type(&f.ty, f.span, TypeCtx::StructField, &struct_names, file, &mut diags);
+        }
+    }
+
+    // Direct struct cycle detection and topological order for C emission.
+    let mut state: BTreeMap<String, u8> = BTreeMap::new();
+    let mut struct_order: Vec<String> = Vec::new();
+    let mut reported_cycles: BTreeSet<String> = BTreeSet::new();
+    for name in structs.keys() {
+        struct_visit(
+            name,
+            &structs,
+            &mut state,
+            &mut struct_order,
+            &mut reported_cycles,
+            file,
+            &mut diags,
+        );
+    }
+
+    // Pass 2: collect function signatures.
     for f in &program.functions {
+        let mut param_seen = HashSet::new();
+        for p in &f.params {
+            if !param_seen.insert(p.name.clone()) {
+                diags.push(Diagnostic::new(
+                    "E0103",
+                    format!("duplicate parameter '{}'", p.name),
+                    file,
+                    p.span,
+                ));
+            }
+            if p.ty == Type::Unit {
+                diags.push(Diagnostic::new(
+                    "E0101",
+                    format!("parameter '{}' cannot have type '()'", p.name),
+                    file,
+                    p.span,
+                ));
+            }
+            validate_type(&p.ty, p.span, TypeCtx::Param, &struct_names, file, &mut diags);
+        }
+        validate_type(&f.ret, f.span, TypeCtx::Return, &struct_names, file, &mut diags);
         if sigs.contains_key(&f.name) {
             diags.push(Diagnostic::new(
                 "E0103",
@@ -64,12 +328,73 @@ pub fn check(program: &Program, file: &str) -> Result<BTreeMap<String, FnSig>, V
         sigs.insert(
             f.name.clone(),
             FnSig {
-                params: f.params.iter().map(|p| (p.mode, p.ty)).collect(),
-                ret: f.ret,
+                params: f.params.iter().map(|p| (p.mode, p.ty.clone())).collect(),
+                ret: f.ret.clone(),
             },
         );
     }
 
+    // Pass 3: collect method signatures.
+    for md in &program.methods {
+        let target_ok = structs.contains_key(&md.struct_name);
+        if !target_ok {
+            diags.push(Diagnostic::new(
+                "E0102",
+                format!("impl for undefined struct '{}'", md.struct_name),
+                file,
+                md.span,
+            ));
+        }
+        let f = &md.func;
+        let mut param_seen = HashSet::new();
+        for (i, p) in f.params.iter().enumerate() {
+            if !param_seen.insert(p.name.clone()) {
+                diags.push(Diagnostic::new(
+                    "E0103",
+                    format!("duplicate parameter '{}'", p.name),
+                    file,
+                    p.span,
+                ));
+            }
+            if i == 0 && p.name == "self" {
+                continue;
+            }
+            if p.ty == Type::Unit {
+                diags.push(Diagnostic::new(
+                    "E0101",
+                    format!("parameter '{}' cannot have type '()'", p.name),
+                    file,
+                    p.span,
+                ));
+            }
+            validate_type(&p.ty, p.span, TypeCtx::Param, &struct_names, file, &mut diags);
+        }
+        validate_type(&f.ret, f.span, TypeCtx::Return, &struct_names, file, &mut diags);
+        if target_ok {
+            let entry = methods.entry(md.struct_name.clone()).or_default();
+            if entry.contains_key(&f.name) {
+                diags.push(Diagnostic::new(
+                    "E0103",
+                    format!(
+                        "duplicate method '{}' on struct '{}'",
+                        f.name, md.struct_name
+                    ),
+                    file,
+                    md.span,
+                ));
+            } else {
+                entry.insert(
+                    f.name.clone(),
+                    FnSig {
+                        params: f.params.iter().map(|p| (p.mode, p.ty.clone())).collect(),
+                        ret: f.ret.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    // Entry point check.
     match sigs.get("main") {
         None => {
             diags.push(Diagnostic::new(
@@ -97,36 +422,216 @@ pub fn check(program: &Program, file: &str) -> Result<BTreeMap<String, FnSig>, V
         }
     }
 
+    // Pass 4: check bodies.
     for f in &program.functions {
-        let mut checker = FnChecker {
-            file: file.to_string(),
-            sigs: &sigs,
-            ret_ty: f.ret,
-            scopes: vec![HashMap::new()],
-            diags: Vec::new(),
-        };
+        let mut checker = FnChecker::new(
+            file,
+            &sigs,
+            &methods,
+            &structs,
+            f.ret.clone(),
+        );
         checker.check_func(f);
+        diags.extend(checker.diags);
+    }
+    for md in &program.methods {
+        let mut checker = FnChecker::new(
+            file,
+            &sigs,
+            &methods,
+            &structs,
+            md.func.ret.clone(),
+        );
+        checker.check_func(&md.func);
         diags.extend(checker.diags);
     }
 
     if diags.is_empty() {
-        Ok(sigs)
+        Ok(CheckInfo {
+            sigs,
+            methods,
+            structs,
+            struct_order,
+        })
     } else {
         Err(diags)
     }
 }
 
+fn struct_visit(
+    name: &str,
+    structs: &BTreeMap<String, StructDef>,
+    state: &mut BTreeMap<String, u8>,
+    order: &mut Vec<String>,
+    reported_cycles: &mut BTreeSet<String>,
+    file: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let st = *state.get(name).unwrap_or(&0);
+    if st == 2 {
+        return;
+    }
+    if st == 1 {
+        return;
+    }
+    state.insert(name.to_string(), 1);
+    if let Some(def) = structs.get(name) {
+        for (_, ft) in &def.fields {
+            if let Type::Struct(child) = ft {
+                if !structs.contains_key(child) {
+                    continue;
+                }
+                let child_state = *state.get(child).unwrap_or(&0);
+                if child == name || child_state == 1 {
+                    if reported_cycles.insert(name.to_string()) {
+                        diags.push(Diagnostic::new(
+                            "E0101",
+                            format!("recursive struct type '{}' cannot contain itself by value", name),
+                            file,
+                            def.span,
+                        ));
+                    }
+                } else {
+                    struct_visit(
+                        child,
+                        structs,
+                        state,
+                        order,
+                        reported_cycles,
+                        file,
+                        diags,
+                    );
+                }
+            }
+        }
+    }
+    state.insert(name.to_string(), 2);
+    if !order.iter().any(|n| n == name) {
+        order.push(name.to_string());
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Binding {
+    ty: Type,
+    mutable: bool,
+    borrowed: Option<ParamMode>,
+    initialized: bool,
+    moved: bool,
+    moved_fields: BTreeSet<String>,
+}
+
+fn path_moved(b: &Binding, fields: &[String]) -> bool {
+    if b.moved {
+        return true;
+    }
+    if fields.is_empty() {
+        return !b.moved_fields.is_empty();
+    }
+    for i in 1..=fields.len() {
+        let pref = fields[..i].join(".");
+        if b.moved_fields.contains(&pref) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+struct PathKey {
+    root: String,
+    fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessMode {
+    In,
+    InOut,
+    Move,
+}
+
+impl AccessMode {
+    fn exclusive(self) -> bool {
+        matches!(self, AccessMode::InOut | AccessMode::Move)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PathAccess {
+    root: String,
+    fields: Vec<String>,
+    mode: AccessMode,
+    span: Span,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Flow {
+    falls: bool,
+    continues: bool,
+    breaks: bool,
+    returns: bool,
+}
+
+impl Flow {
+    fn fall() -> Self {
+        Self {
+            falls: true,
+            continues: false,
+            breaks: false,
+            returns: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    Share,
+    Own,
+}
+
+#[derive(Debug, Clone)]
+struct ExprInfo {
+    ty: Type,
+    borrowed: bool,
+}
+
 struct FnChecker<'a> {
     file: String,
     sigs: &'a BTreeMap<String, FnSig>,
+    methods: &'a BTreeMap<String, BTreeMap<String, FnSig>>,
+    structs: &'a BTreeMap<String, StructDef>,
     ret_ty: Type,
     scopes: Vec<HashMap<String, Binding>>,
+    locks: Vec<PathKey>,
     diags: Vec<Diagnostic>,
 }
 
 impl<'a> FnChecker<'a> {
+    fn new(
+        file: &str,
+        sigs: &'a BTreeMap<String, FnSig>,
+        methods: &'a BTreeMap<String, BTreeMap<String, FnSig>>,
+        structs: &'a BTreeMap<String, StructDef>,
+        ret_ty: Type,
+    ) -> Self {
+        Self {
+            file: file.to_string(),
+            sigs,
+            methods,
+            structs,
+            ret_ty,
+            scopes: vec![HashMap::new()],
+            locks: Vec::new(),
+            diags: Vec::new(),
+        }
+    }
+
     fn err(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
         self.diags.push(Diagnostic::new(code, msg, &self.file, span));
+    }
+
+    fn is_copy(&self, ty: &Type) -> bool {
+        is_copy_ty(ty, self.structs)
     }
 
     fn lookup(&self, name: &str) -> Option<&Binding> {
@@ -147,6 +652,12 @@ impl<'a> FnChecker<'a> {
         None
     }
 
+    fn lock_conflict(&self, root: &str, fields: &[String]) -> bool {
+        self.locks
+            .iter()
+            .any(|l| paths_overlap(&l.root, &l.fields, root, fields))
+    }
+
     fn check_func(&mut self, func: &Func) {
         for p in &func.params {
             if self.scopes[0].contains_key(&p.name) {
@@ -157,7 +668,7 @@ impl<'a> FnChecker<'a> {
                 );
                 continue;
             }
-            let (mutable, borrow_mode) = match p.mode {
+            let (mutable, borrowed) = match p.mode {
                 ParamMode::In => (false, Some(ParamMode::In)),
                 ParamMode::InOut => (true, Some(ParamMode::InOut)),
                 ParamMode::Sink => (true, None),
@@ -165,35 +676,329 @@ impl<'a> FnChecker<'a> {
             self.scopes[0].insert(
                 p.name.clone(),
                 Binding {
-                    ty: p.ty,
+                    ty: p.ty.clone(),
                     mutable,
-                    borrow_mode,
+                    borrowed,
+                    initialized: true,
                     moved: false,
+                    moved_fields: BTreeSet::new(),
                 },
             );
         }
-
-        let always_returns = self.check_stmts(&func.body);
-        if self.ret_ty != Type::Unit && !always_returns {
+        let flow = self.check_stmts(&func.body);
+        if self.ret_ty != Type::Unit && flow.falls {
             self.err(
                 "E0101",
-                format!("function '{}' must return a value of type '{}'", func.name, self.ret_ty),
+                format!(
+                    "function '{}' must return a value of type '{}'",
+                    func.name, self.ret_ty
+                ),
                 func.span,
             );
         }
     }
 
-    fn check_stmts(&mut self, stmts: &[Stmt]) -> bool {
-        let mut guaranteed_return = false;
+    fn check_stmts(&mut self, stmts: &[Stmt]) -> Flow {
+        let mut acc = Flow::fall();
+        let mut live = true;
         for stmt in stmts {
-            if self.check_stmt(stmt) {
-                guaranteed_return = true;
+            if !live {
+                let saved = self.scopes.clone();
+                let _ = self.check_stmt(stmt);
+                self.scopes = saved;
+                continue;
+            }
+            let f = self.check_stmt(stmt);
+            acc.continues = acc.continues || (acc.falls && f.continues);
+            acc.breaks = acc.breaks || (acc.falls && f.breaks);
+            acc.returns = acc.returns || (acc.falls && f.returns);
+            acc.falls = acc.falls && f.falls;
+            if !f.falls {
+                live = false;
             }
         }
-        guaranteed_return
+        acc
     }
 
-    fn check_stmt(&mut self, stmt: &Stmt) -> bool {
+    fn walk_type(&mut self, base_ty: &Type, fields: &[String], span: Span) -> Option<Type> {
+        let mut ty = base_ty.clone();
+        for f in fields {
+            match &ty {
+                Type::Struct(s) => {
+                    let found = self
+                        .structs
+                        .get(s)
+                        .and_then(|d| d.fields.iter().find(|(n, _)| n == f))
+                        .map(|(_, t)| t.clone());
+                    match found {
+                        Some(ft) => ty = ft,
+                        None => {
+                            self.err(
+                                "E0102",
+                                format!("unknown field '{}' on type '{}'", f, ty),
+                                span,
+                            );
+                            return None;
+                        }
+                    }
+                }
+                other => {
+                    self.err(
+                        "E0102",
+                        format!("cannot access field '{}' on type '{}'", f, other),
+                        span,
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(ty)
+    }
+
+    fn resolve_path_type(&mut self, root: &str, fields: &[String], span: Span) -> Option<Type> {
+        let b = match self.lookup(root) {
+            Some(b) => b.clone(),
+            None => {
+                self.err("E0102", format!("undefined variable '{}'", root), span);
+                return None;
+            }
+        };
+        self.walk_type(&b.ty, fields, span)
+    }
+
+    fn check_path_share(&mut self, root: &str, fields: &[String], span: Span) -> Option<Type> {
+        let b = match self.lookup(root) {
+            Some(b) => b.clone(),
+            None => {
+                self.err("E0102", format!("undefined variable '{}'", root), span);
+                return None;
+            }
+        };
+        let ty = self.walk_type(&b.ty, fields, span)?;
+        let disp = format_path(root, fields);
+        if !b.initialized {
+            self.err(
+                "E0204",
+                format!("use of possibly uninitialized value '{}'", disp),
+                span,
+            );
+            return None;
+        }
+        if path_moved(&b, fields) {
+            self.err("E0201", format!("use of moved value '{}'", disp), span);
+            return None;
+        }
+        Some(ty)
+    }
+
+    fn check_path_move(&mut self, root: &str, fields: &[String], span: Span) -> Option<Type> {
+        let b = match self.lookup(root) {
+            Some(b) => b.clone(),
+            None => {
+                self.err("E0102", format!("undefined variable '{}'", root), span);
+                return None;
+            }
+        };
+        let ty = self.walk_type(&b.ty, fields, span)?;
+        let disp = format_path(root, fields);
+        if !b.initialized {
+            self.err(
+                "E0204",
+                format!("use of possibly uninitialized value '{}'", disp),
+                span,
+            );
+            return None;
+        }
+        if path_moved(&b, fields) {
+            self.err("E0201", format!("use of moved value '{}'", disp), span);
+            return None;
+        }
+        if self.is_copy(&ty) {
+            return Some(ty);
+        }
+        if self.lock_conflict(root, fields) {
+            self.err(
+                "E0202",
+                format!(
+                    "exclusivity violation: cannot move '{}' while it is borrowed by an active 'for' loop",
+                    disp
+                ),
+                span,
+            );
+        }
+        if b.borrowed.is_some() {
+            self.err(
+                "E0203",
+                format!("cannot move out of borrowed '{}'", disp),
+                span,
+            );
+            return Some(ty);
+        }
+        if let Some(bm) = self.lookup_mut(root) {
+            if fields.is_empty() {
+                bm.moved = true;
+                bm.moved_fields.clear();
+            } else {
+                bm.moved_fields.insert(fields.join("."));
+            }
+        }
+        Some(ty)
+    }
+
+    fn check_path_inout(&mut self, root: &str, fields: &[String], span: Span) -> Option<Type> {
+        let b = match self.lookup(root) {
+            Some(b) => b.clone(),
+            None => {
+                self.err("E0102", format!("undefined variable '{}'", root), span);
+                return None;
+            }
+        };
+        let ty = self.walk_type(&b.ty, fields, span)?;
+        let disp = format_path(root, fields);
+        if !b.initialized {
+            self.err(
+                "E0204",
+                format!("use of possibly uninitialized value '{}'", disp),
+                span,
+            );
+            return None;
+        }
+        if path_moved(&b, fields) {
+            self.err("E0201", format!("use of moved value '{}'", disp), span);
+            return None;
+        }
+        if self.lock_conflict(root, fields) {
+            self.err(
+                "E0202",
+                format!(
+                    "exclusivity violation: cannot mutate '{}' while it is borrowed by an active 'for' loop",
+                    disp
+                ),
+                span,
+            );
+        }
+        if !b.mutable {
+            self.err(
+                "E0205",
+                format!("cannot pass immutable binding '{}' as 'inout'", disp),
+                span,
+            );
+        }
+        Some(ty)
+    }
+
+    fn check_path_mutate_assign(
+        &mut self,
+        root: &str,
+        fields: &[String],
+        pspan: Span,
+        span: Span,
+    ) -> Option<Type> {
+        let b = match self.lookup(root) {
+            Some(b) => b.clone(),
+            None => {
+                self.err("E0102", format!("undefined variable '{}'", root), pspan);
+                return None;
+            }
+        };
+        let ty = self.walk_type(&b.ty, fields, pspan)?;
+        let disp = format_path(root, fields);
+        if !b.initialized {
+            if fields.is_empty() {
+                if self.lock_conflict(root, fields) {
+                    self.err(
+                        "E0202",
+                        format!(
+                            "exclusivity violation: cannot assign '{}' while it is borrowed by an active 'for' loop",
+                            disp
+                        ),
+                        span,
+                    );
+                }
+                return Some(ty);
+            } else {
+                self.err(
+                    "E0204",
+                    format!("cannot assign to '{}' before it is initialized", disp),
+                    span,
+                );
+                return None;
+            }
+        }
+        if fields.is_empty() {
+            if self.lock_conflict(root, fields) {
+                self.err(
+                    "E0202",
+                    format!(
+                        "exclusivity violation: cannot assign '{}' while it is borrowed by an active 'for' loop",
+                        disp
+                    ),
+                    span,
+                );
+            }
+            if !b.mutable {
+                self.err(
+                    "E0205",
+                    format!("cannot assign to immutable binding '{}'", root),
+                    span,
+                );
+            }
+            return Some(ty);
+        }
+        if self.lock_conflict(root, fields) {
+            self.err(
+                "E0202",
+                format!(
+                    "exclusivity violation: cannot assign '{}' while it is borrowed by an active 'for' loop",
+                    disp
+                ),
+                span,
+            );
+        }
+        if b.moved {
+            self.err("E0201", format!("use of moved value '{}'", root), pspan);
+            return None;
+        }
+        for i in 1..fields.len() {
+            let pref = fields[..i].join(".");
+            if b.moved_fields.contains(&pref) {
+                self.err(
+                    "E0201",
+                    format!("cannot assign to '{}': '{}' was moved", disp, pref),
+                    span,
+                );
+                return None;
+            }
+        }
+        if !b.mutable {
+            self.err(
+                "E0205",
+                format!(
+                    "cannot assign to field '{}': binding '{}' is immutable",
+                    disp, root
+                ),
+                span,
+            );
+        }
+        Some(ty)
+    }
+
+    fn mark_assigned(&mut self, root: &str, fields: &[String]) {
+        if let Some(b) = self.lookup_mut(root) {
+            if fields.is_empty() {
+                b.initialized = true;
+                b.moved = false;
+                b.moved_fields.clear();
+            } else {
+                let key = fields.join(".");
+                b.moved_fields.remove(&key);
+                let prefix = format!("{}.", key);
+                b.moved_fields.retain(|k| !k.starts_with(&prefix));
+            }
+        }
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) -> Flow {
         match stmt {
             Stmt::Let {
                 name,
@@ -202,19 +1007,33 @@ impl<'a> FnChecker<'a> {
                 init,
                 span,
             } => {
-                let init_ty = self.check_expr(init, true);
-                if let (Some(ann), Some(actual)) = (*ty, init_ty) {
+                let struct_names: BTreeSet<String> = self.structs.keys().cloned().collect();
+                if let Some(ann) = ty {
+                    validate_type(ann, *span, TypeCtx::Let, &struct_names, &self.file, &mut self.diags);
+                }
+                let init_ty = init
+                    .as_ref()
+                    .and_then(|e| self.check_expr(e, Ctx::Own))
+                    .map(|i| i.ty);
+                if let (Some(ann), Some(actual)) = (ty, &init_ty) {
                     if ann != actual {
                         self.err(
                             "E0101",
-                            format!("type mismatch in binding '{}': expected '{}', got '{}'", name, ann, actual),
+                            format!(
+                                "type mismatch in binding '{}': expected '{}', got '{}'",
+                                name, ann, actual
+                            ),
                             *span,
                         );
                     }
                 }
-                let final_ty = ty.or(init_ty).unwrap_or(Type::Int);
+                let final_ty = ty.clone().or(init_ty).unwrap_or(Type::Int);
                 if final_ty == Type::Unit {
-                    self.err("E0101", format!("cannot bind unit value '()' to '{}'", name), *span);
+                    self.err(
+                        "E0101",
+                        format!("cannot bind unit value '()' to '{}'", name),
+                        *span,
+                    );
                 }
                 let current = self.scopes.last_mut().expect("scope");
                 if current.contains_key(name) {
@@ -229,44 +1048,101 @@ impl<'a> FnChecker<'a> {
                         Binding {
                             ty: final_ty,
                             mutable: *mutable,
-                            borrow_mode: None,
+                            borrowed: None,
+                            initialized: init.is_some(),
                             moved: false,
+                            moved_fields: BTreeSet::new(),
                         },
                     );
                 }
-                false
+                Flow::fall()
             }
-            Stmt::Assign { name, value, span } => {
-                let val_ty = self.check_expr(value, true);
-                let target_info = self.lookup(name).cloned();
-                match target_info {
-                    None => self.err("E0102", format!("undefined variable '{}'", name), *span),
-                    Some(b) => {
-                        if !b.mutable {
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                if let Expr::Index { base, index, .. } = target {
+                    if let Some(bp) = expr_path(base) {
+                        let mut elem_opt: Option<Type> = None;
+                        if let Some(bty) = self.resolve_path_type(&bp.root, &bp.fields, bp.span) {
+                            match bty {
+                                Type::Vec(elem) => {
+                                    let _ = self.check_path_inout(&bp.root, &bp.fields, *span);
+                                    if let Some(it) = self.check_expr(index, Ctx::Share) {
+                                        if it.ty != Type::Int {
+                                            self.err(
+                                                "E0101",
+                                                format!(
+                                                    "Vec index must be 'int', got '{}'",
+                                                    it.ty
+                                                ),
+                                                *span,
+                                            );
+                                        }
+                                    }
+                                    elem_opt = Some(*elem);
+                                }
+                                other => {
+                                    self.err(
+                                        "E0101",
+                                        format!("cannot index-assign value of type '{}'", other),
+                                        *span,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(vt) = self.check_expr(value, Ctx::Own) {
+                            if let Some(elem) = &elem_opt {
+                                if &vt.ty != elem {
+                                    self.err(
+                                        "E0101",
+                                        format!(
+                                            "cannot assign '{}' to Vec element of type '{}'",
+                                            vt.ty, elem
+                                        ),
+                                        *span,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        self.err(
+                            "E0206",
+                            "Vec index assignment requires a mutable Vec variable or field path",
+                            *span,
+                        );
+                    }
+                    return Flow::fall();
+                }
+                if let Some(p) = expr_path(target) {
+                    let target_ty =
+                        self.check_path_mutate_assign(&p.root, &p.fields, p.span, *span);
+                    let val_ty = self.check_expr(value, Ctx::Own).map(|i| i.ty);
+                    if let (Some(tt), Some(vt)) = (&target_ty, &val_ty) {
+                        if tt != vt {
                             self.err(
-                                "E0205",
-                                format!("cannot assign to immutable binding '{}'", name),
+                                "E0101",
+                                format!(
+                                    "cannot assign '{}' to '{}' of type '{}'",
+                                    vt,
+                                    format_path(&p.root, &p.fields),
+                                    tt
+                                ),
                                 *span,
                             );
                         }
-                        if let Some(vt) = val_ty {
-                            if vt != b.ty {
-                                self.err(
-                                    "E0101",
-                                    format!("cannot assign '{}' to '{}' of type '{}'", vt, name, b.ty),
-                                    *span,
-                                );
-                            }
-                        }
-                        if let Some(bm) = self.lookup_mut(name) {
-                            bm.moved = false;
-                        }
                     }
+                    if target_ty.is_some() {
+                        self.mark_assigned(&p.root, &p.fields);
+                    }
+                } else {
+                    self.err("E0002", "invalid assignment target", *span);
                 }
-                false
+                Flow::fall()
             }
             Stmt::Return { value, span } => {
-                match (self.ret_ty, value) {
+                match (&self.ret_ty, value) {
                     (Type::Unit, None) => {}
                     (Type::Unit, Some(_)) => {
                         self.err("E0101", "cannot return a value from unit function", *span);
@@ -279,18 +1155,27 @@ impl<'a> FnChecker<'a> {
                         );
                     }
                     (expected, Some(expr)) => {
-                        if let Some(actual) = self.check_expr(expr, true) {
-                            if actual != expected {
+                        let expected = expected.clone();
+                        if let Some(actual) = self.check_expr(expr, Ctx::Own) {
+                            if actual.ty != expected {
                                 self.err(
                                     "E0101",
-                                    format!("return type mismatch: expected '{}', got '{}'", expected, actual),
+                                    format!(
+                                        "return type mismatch: expected '{}', got '{}'",
+                                        expected, actual.ty
+                                    ),
                                     *span,
                                 );
                             }
                         }
                     }
                 }
-                true
+                Flow {
+                    falls: false,
+                    continues: false,
+                    breaks: false,
+                    returns: true,
+                }
             }
             Stmt::If {
                 cond,
@@ -298,119 +1183,949 @@ impl<'a> FnChecker<'a> {
                 else_body,
                 span,
             } => {
-                if let Some(ct) = self.check_expr(cond, false) {
-                    if ct != Type::Bool {
+                if let Some(ci) = self.check_expr(cond, Ctx::Share) {
+                    if ci.ty != Type::Bool {
                         self.err(
                             "E0101",
-                            format!("'if' condition must be 'bool', got '{}'", ct),
+                            format!("'if' condition must be 'bool', got '{}'", ci.ty),
                             *span,
                         );
                     }
                 }
                 let before = self.scopes.clone();
-
                 self.scopes.push(HashMap::new());
-                let then_ret = self.check_stmts(then_body);
+                let then_flow = self.check_stmts(then_body);
                 self.scopes.pop();
                 let after_then = self.scopes.clone();
 
-                self.scopes = before;
+                self.scopes = before.clone();
                 self.scopes.push(HashMap::new());
-                let else_ret = self.check_stmts(else_body);
+                let else_flow = self.check_stmts(else_body);
                 self.scopes.pop();
                 let after_else = self.scopes.clone();
 
-                for (depth, scope) in self.scopes.iter_mut().enumerate() {
-                    for (name, binding) in scope.iter_mut() {
-                        let m_then = after_then[depth].get(name).map(|b| b.moved).unwrap_or(false);
-                        let m_else = after_else[depth].get(name).map(|b| b.moved).unwrap_or(false);
-                        binding.moved = match (then_ret, else_ret) {
-                            (true, false) => m_else,
-                            (false, true) => m_then,
-                            _ => m_then || m_else,
+                let then_carries = then_flow.falls || then_flow.continues || then_flow.breaks;
+                let else_carries = else_flow.falls || else_flow.continues || else_flow.breaks;
+
+                self.scopes = before.clone();
+                for (depth, scope) in before.iter().enumerate() {
+                    for name in scope.keys() {
+                        let bt = after_then[depth].get(name);
+                        let be = after_else[depth].get(name);
+                        let chosen = match (then_carries, else_carries) {
+                            (true, true) => match (bt, be) {
+                                (Some(t), Some(e)) => {
+                                    let mut moved_fields = t.moved_fields.clone();
+                                    for f in &e.moved_fields {
+                                        moved_fields.insert(f.clone());
+                                    }
+                                    Some((
+                                        t.initialized && e.initialized,
+                                        t.moved || e.moved,
+                                        moved_fields,
+                                    ))
+                                }
+                                (Some(t), None) => {
+                                    Some((t.initialized, t.moved, t.moved_fields.clone()))
+                                }
+                                (None, Some(e)) => {
+                                    Some((e.initialized, e.moved, e.moved_fields.clone()))
+                                }
+                                (None, None) => None,
+                            },
+                            (true, false) => {
+                                bt.map(|t| (t.initialized, t.moved, t.moved_fields.clone()))
+                            }
+                            (false, true) => {
+                                be.map(|e| (e.initialized, e.moved, e.moved_fields.clone()))
+                            }
+                            (false, false) => None,
                         };
+                        if let Some((initialized, moved, moved_fields)) = chosen {
+                            if let Some(b) = self.scopes[depth].get_mut(name) {
+                                b.initialized = initialized;
+                                b.moved = moved;
+                                b.moved_fields = moved_fields;
+                            }
+                        }
                     }
                 }
-                then_ret && else_ret
+
+                Flow {
+                    falls: then_flow.falls || else_flow.falls,
+                    continues: then_flow.continues || else_flow.continues,
+                    breaks: then_flow.breaks || else_flow.breaks,
+                    returns: then_flow.returns || else_flow.returns,
+                }
             }
             Stmt::While { cond, body, span } => {
-                if let Some(ct) = self.check_expr(cond, false) {
-                    if ct != Type::Bool {
+                if let Some(ci) = self.check_expr(cond, Ctx::Share) {
+                    if ci.ty != Type::Bool {
                         self.err(
                             "E0101",
-                            format!("'while' condition must be 'bool', got '{}'", ct),
+                            format!("'while' condition must be 'bool', got '{}'", ci.ty),
                             *span,
                         );
                     }
                 }
                 let before = self.scopes.clone();
                 self.scopes.push(HashMap::new());
+                let body_flow = self.check_stmts(body);
+                self.scopes.pop();
+                let after_body = self.scopes.clone();
+                self.loop_move_analysis(&before, &after_body, "while", *span);
+                self.merge_loop_state(&before, &after_body);
+                Flow {
+                    falls: true,
+                    continues: false,
+                    breaks: false,
+                    returns: body_flow.returns,
+                }
+            }
+            Stmt::For {
+                var,
+                iter,
+                body,
+                span,
+            } => {
+                let p = match expr_path(iter) {
+                    Some(p) => p,
+                    None => {
+                        self.err(
+                            "E0101",
+                            "'for' loop iterator must be a Vec variable or field path",
+                            *span,
+                        );
+                        return Flow::fall();
+                    }
+                };
+                let iter_ty = match self.resolve_path_type(&p.root, &p.fields, p.span) {
+                    Some(t) => t,
+                    None => return Flow::fall(),
+                };
+                let elem = match iter_ty {
+                    Type::Vec(elem) => *elem,
+                    other => {
+                        self.err(
+                            "E0101",
+                            format!("'for' loop requires a Vec iterator, got '{}'", other),
+                            p.span,
+                        );
+                        return Flow::fall();
+                    }
+                };
+                let _ = self.check_path_share(&p.root, &p.fields, p.span);
+                let before = self.scopes.clone();
+                self.locks.push(PathKey {
+                    root: p.root.clone(),
+                    fields: p.fields.clone(),
+                });
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().expect("scope").insert(
+                    var.clone(),
+                    Binding {
+                        ty: elem,
+                        mutable: false,
+                        borrowed: Some(ParamMode::In),
+                        initialized: true,
+                        moved: false,
+                        moved_fields: BTreeSet::new(),
+                    },
+                );
+                let body_flow = self.check_stmts(body);
+                self.scopes.pop();
+                self.locks.pop();
+                let after_body = self.scopes.clone();
+                self.loop_move_analysis(&before, &after_body, "for", *span);
+                self.merge_loop_state(&before, &after_body);
+                Flow {
+                    falls: true,
+                    continues: false,
+                    breaks: false,
+                    returns: body_flow.returns,
+                }
+            }
+            Stmt::Defer { body, span } => {
+                let _ = span;
+                self.scopes.push(HashMap::new());
                 let _ = self.check_stmts(body);
                 self.scopes.pop();
-
-                let mut moved_in_loop = Vec::new();
-                for (depth, scope) in self.scopes.iter().enumerate() {
-                    for (name, after_b) in scope {
-                        let was_moved = before[depth].get(name).map(|b| b.moved).unwrap_or(false);
-                        if !was_moved && after_b.moved {
-                            moved_in_loop.push(name.clone());
-                        }
-                    }
+                Flow::fall()
+            }
+            Stmt::Break { span } | Stmt::Continue { span } => {
+                let _ = span;
+                Flow {
+                    falls: false,
+                    continues: matches!(stmt, Stmt::Continue { .. }),
+                    breaks: matches!(stmt, Stmt::Break { .. }),
+                    returns: false,
                 }
-                for name in moved_in_loop {
-                    self.err(
-                        "E0201",
-                        format!("value '{}' moved inside 'while' loop without re-initialization", name),
-                        *span,
-                    );
-                }
-                false
             }
             Stmt::ExprStmt { expr, .. } => {
-                let _ = self.check_expr(expr, false);
-                false
+                let _ = self.check_expr(expr, Ctx::Share);
+                Flow::fall()
             }
         }
     }
 
-    fn check_expr(&mut self, expr: &Expr, move_if_non_copy: bool) -> Option<Type> {
-        match expr {
-            Expr::IntLit(_) => Some(Type::Int),
-            Expr::BoolLit(_) => Some(Type::Bool),
-            Expr::Ident(name, span) => {
-                let binding = self.lookup(name).cloned();
-                match binding {
-                    None => {
-                        self.err("E0102", format!("undefined variable '{}'", name), *span);
-                        None
-                    }
-                    Some(b) => {
-                        if b.moved {
-                            self.err("E0201", format!("use of moved value '{}'", name), *span);
-                            return Some(b.ty);
-                        }
-                        if move_if_non_copy && !b.ty.is_copy() {
-                            if b.borrow_mode.is_some() {
-                                self.err(
-                                    "E0203",
-                                    format!("cannot move out of borrowed parameter '{}'", name),
-                                    *span,
-                                );
-                            } else if let Some(bm) = self.lookup_mut(name) {
-                                bm.moved = true;
-                            }
-                        }
-                        Some(b.ty)
+    fn loop_move_analysis(
+        &mut self,
+        before: &[HashMap<String, Binding>],
+        after_body: &[HashMap<String, Binding>],
+        kind: &str,
+        span: Span,
+    ) {
+        let mut errors: Vec<String> = Vec::new();
+        for (depth, scope) in before.iter().enumerate() {
+            for (name, bb) in scope {
+                let ab = match after_body.get(depth).and_then(|s| s.get(name)) {
+                    Some(b) => b,
+                    None => continue,
+                };
+                if !bb.moved && ab.moved {
+                    errors.push(format!(
+                        "value '{}' moved inside '{}' loop without re-initialization",
+                        name, kind
+                    ));
+                }
+                for f in &ab.moved_fields {
+                    if !bb.moved_fields.contains(f) {
+                        errors.push(format!(
+                            "value '{}.{}' moved inside '{}' loop without re-initialization",
+                            name, f, kind
+                        ));
                     }
                 }
             }
+        }
+        for msg in errors {
+            self.err("E0201", msg, span);
+        }
+    }
+
+    fn merge_loop_state(
+        &mut self,
+        before: &[HashMap<String, Binding>],
+        after_body: &[HashMap<String, Binding>],
+    ) {
+        self.scopes = before.to_vec();
+        for (depth, scope) in self.scopes.iter_mut().enumerate() {
+            for (name, b) in scope.iter_mut() {
+                let bb = &before[depth][name];
+                if let Some(ab) = after_body.get(depth).and_then(|s| s.get(name)) {
+                    b.initialized = bb.initialized;
+                    b.moved = bb.moved || ab.moved;
+                    let mut mf = bb.moved_fields.clone();
+                    for f in &ab.moved_fields {
+                        mf.insert(f.clone());
+                    }
+                    b.moved_fields = mf;
+                }
+            }
+        }
+    }
+
+    fn collect_expr_path_reads(expr: &Expr, out: &mut Vec<PathAccess>) {
+        if let Some(p) = expr_path(expr) {
+            out.push(PathAccess {
+                root: p.root,
+                fields: p.fields,
+                mode: AccessMode::In,
+                span: p.span,
+            });
+            return;
+        }
+        match expr {
+            Expr::Unary { expr, .. } => Self::collect_expr_path_reads(expr, out),
+            Expr::Binary { left, right, .. } => {
+                Self::collect_expr_path_reads(left, out);
+                Self::collect_expr_path_reads(right, out);
+            }
+            Expr::Call { args, .. } => {
+                for a in args {
+                    Self::collect_expr_path_reads(&a.expr, out);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                Self::collect_expr_path_reads(receiver, out);
+                for a in args {
+                    Self::collect_expr_path_reads(&a.expr, out);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, e, _) in fields {
+                    Self::collect_expr_path_reads(e, out);
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                Self::collect_expr_path_reads(base, out);
+                Self::collect_expr_path_reads(index, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_exclusivity(&mut self, accesses: &[PathAccess]) {
+        for i in 0..accesses.len() {
+            for j in (i + 1)..accesses.len() {
+                let a = &accesses[i];
+                let b = &accesses[j];
+                if paths_overlap(&a.root, &a.fields, &b.root, &b.fields)
+                    && (a.mode.exclusive() || b.mode.exclusive())
+                {
+                    let da = format_path(&a.root, &a.fields);
+                    let db = format_path(&b.root, &b.fields);
+                    self.err(
+                        "E0202",
+                        format!(
+                            "exclusivity violation: '{}' cannot be accessed while '{}' is borrowed mutably or moved",
+                            db, da
+                        ),
+                        b.span,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    fn effective_mode(&self, pm: ParamMode, pty: &Type) -> AccessMode {
+        match pm {
+            ParamMode::In => AccessMode::In,
+            ParamMode::InOut => AccessMode::InOut,
+            ParamMode::Sink => {
+                if self.is_copy(pty) {
+                    AccessMode::In
+                } else {
+                    AccessMode::Move
+                }
+            }
+        }
+    }
+
+    fn check_call_args(
+        &mut self,
+        label: &str,
+        params: &[(ParamMode, Type)],
+        args: &[CallArg],
+        span: Span,
+        mut accesses: Vec<PathAccess>,
+    ) -> bool {
+        if args.len() != params.len() {
+            self.err(
+                "E0101",
+                format!(
+                    "'{}' expects {} argument(s), got {}",
+                    label,
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            );
+            return false;
+        }
+        for (arg, (pm, pty)) in args.iter().zip(params.iter()) {
+            if let Some(p) = expr_path(&arg.expr) {
+                accesses.push(PathAccess {
+                    root: p.root,
+                    fields: p.fields,
+                    mode: self.effective_mode(*pm, pty),
+                    span: arg.span,
+                });
+            } else {
+                Self::collect_expr_path_reads(&arg.expr, &mut accesses);
+            }
+        }
+        self.check_exclusivity(&accesses);
+
+        for (arg, (pm, pty)) in args.iter().zip(params.iter()) {
+            match pm {
+                ParamMode::In => {
+                    if arg.mode != ArgMode::In {
+                        self.err(
+                            "E0206",
+                            "parameter expects default 'in' borrow without 'inout' or 'move' marker",
+                            arg.span,
+                        );
+                    }
+                    if let Some(actual) = self.check_expr(&arg.expr, Ctx::Share) {
+                        if actual.ty != *pty {
+                            self.err(
+                                "E0101",
+                                format!(
+                                    "argument type mismatch: expected '{}', got '{}'",
+                                    pty, actual.ty
+                                ),
+                                arg.span,
+                            );
+                        }
+                    }
+                }
+                ParamMode::InOut => {
+                    if arg.mode != ArgMode::InOut {
+                        self.err(
+                            "E0206",
+                            "parameter requires explicit 'inout' marker at call site",
+                            arg.span,
+                        );
+                    }
+                    if let Some(p) = expr_path(&arg.expr) {
+                        if let Some(actual) = self.check_path_inout(&p.root, &p.fields, p.span) {
+                            if actual != *pty {
+                                self.err(
+                                    "E0101",
+                                    format!(
+                                        "argument type mismatch: expected '{}', got '{}'",
+                                        pty, actual
+                                    ),
+                                    arg.span,
+                                );
+                            }
+                        }
+                    } else {
+                        self.err(
+                            "E0206",
+                            "'inout' argument must be a mutable variable or field",
+                            arg.span,
+                        );
+                    }
+                }
+                ParamMode::Sink => {
+                    if self.is_copy(pty) {
+                        if arg.mode == ArgMode::InOut {
+                            self.err(
+                                "E0206",
+                                "cannot pass 'inout' to a 'sink' parameter",
+                                arg.span,
+                            );
+                        }
+                        if let Some(actual) = self.check_expr(&arg.expr, Ctx::Share) {
+                            if actual.ty != *pty {
+                                self.err(
+                                    "E0101",
+                                    format!(
+                                        "argument type mismatch: expected '{}', got '{}'",
+                                        pty, actual.ty
+                                    ),
+                                    arg.span,
+                                );
+                            }
+                        }
+                    } else if let Some(p) = expr_path(&arg.expr) {
+                        if arg.mode != ArgMode::Move {
+                            self.err(
+                                "E0206",
+                                format!(
+                                    "passing owned '{}' to 'sink' parameter requires explicit 'move {}'",
+                                    pty,
+                                    format_path(&p.root, &p.fields)
+                                ),
+                                arg.span,
+                            );
+                        }
+                        if let Some(actual) = self.check_path_move(&p.root, &p.fields, p.span) {
+                            if actual != *pty {
+                                self.err(
+                                    "E0101",
+                                    format!(
+                                        "argument type mismatch: expected '{}', got '{}'",
+                                        pty, actual
+                                    ),
+                                    arg.span,
+                                );
+                            }
+                        }
+                    } else {
+                        if arg.mode == ArgMode::InOut {
+                            self.err(
+                                "E0206",
+                                "cannot pass 'inout' to a 'sink' parameter",
+                                arg.span,
+                            );
+                        }
+                        if let Some(actual) = self.check_expr(&arg.expr, Ctx::Own) {
+                            if actual.ty != *pty {
+                                self.err(
+                                    "E0101",
+                                    format!(
+                                        "argument type mismatch: expected '{}', got '{}'",
+                                        pty, actual.ty
+                                    ),
+                                    arg.span,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn string_method_sig(&self, method: &str) -> Option<FnSig> {
+        match method {
+            "len" => Some(FnSig {
+                params: vec![],
+                ret: Type::Int,
+            }),
+            "is_empty" => Some(FnSig {
+                params: vec![],
+                ret: Type::Bool,
+            }),
+            "clone" => Some(FnSig {
+                params: vec![],
+                ret: Type::String,
+            }),
+            "concat" => Some(FnSig {
+                params: vec![(ParamMode::In, Type::String)],
+                ret: Type::String,
+            }),
+            _ => None,
+        }
+    }
+
+    fn check_method_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> Option<ExprInfo> {
+        if let Some(p) = expr_path(receiver) {
+            let rty = self.resolve_path_type(&p.root, &p.fields, p.span)?;
+            match rty {
+                Type::String => {
+                    let sig = match self.string_method_sig(method) {
+                        Some(s) => s,
+                        None => {
+                            self.err(
+                                "E0102",
+                                format!("unknown method '{}' on type 'String'", method),
+                                span,
+                            );
+                            return None;
+                        }
+                    };
+                    let accesses = vec![PathAccess {
+                        root: p.root.clone(),
+                        fields: p.fields.clone(),
+                        mode: AccessMode::In,
+                        span: p.span,
+                    }];
+                    let _ = self.check_call_args(
+                        &format!("String.{}", method),
+                        &sig.params,
+                        args,
+                        span,
+                        accesses,
+                    );
+                    let _ = self.check_path_share(&p.root, &p.fields, p.span);
+                    Some(ExprInfo {
+                        ty: sig.ret,
+                        borrowed: false,
+                    })
+                }
+                Type::Vec(elem) => {
+                    let elem = *elem;
+                    match method {
+                        "len" | "is_empty" => {
+                            let ret = if method == "len" {
+                                Type::Int
+                            } else {
+                                Type::Bool
+                            };
+                            let accesses = vec![PathAccess {
+                                root: p.root.clone(),
+                                fields: p.fields.clone(),
+                                mode: AccessMode::In,
+                                span: p.span,
+                            }];
+                            let _ = self.check_call_args(
+                                &format!("Vec.{}", method),
+                                &[],
+                                args,
+                                span,
+                                accesses,
+                            );
+                            let _ = self.check_path_share(&p.root, &p.fields, p.span);
+                            Some(ExprInfo {
+                                ty: ret,
+                                borrowed: false,
+                            })
+                        }
+                        "push" => {
+                            let params = vec![(ParamMode::Sink, elem)];
+                            let accesses = vec![PathAccess {
+                                root: p.root.clone(),
+                                fields: p.fields.clone(),
+                                mode: AccessMode::InOut,
+                                span: p.span,
+                            }];
+                            let _ =
+                                self.check_call_args("Vec.push", &params, args, span, accesses);
+                            let _ = self.check_path_inout(&p.root, &p.fields, p.span);
+                            Some(ExprInfo {
+                                ty: Type::Unit,
+                                borrowed: false,
+                            })
+                        }
+                        _ => {
+                            self.err(
+                                "E0102",
+                                format!("unknown method '{}' on type 'Vec'", method),
+                                span,
+                            );
+                            None
+                        }
+                    }
+                }
+                Type::Struct(s) => {
+                    let sig = match self.methods.get(&s).and_then(|m| m.get(method)) {
+                        Some(sig) => sig.clone(),
+                        None => {
+                            self.err(
+                                "E0102",
+                                format!("unknown method '{}' on struct '{}'", method, s),
+                                span,
+                            );
+                            return None;
+                        }
+                    };
+                    let self_mode = sig.params.first().map(|p| p.0).unwrap_or(ParamMode::In);
+                    let access_mode = match self_mode {
+                        ParamMode::In => AccessMode::In,
+                        ParamMode::InOut => AccessMode::InOut,
+                        ParamMode::Sink => {
+                            if self.is_copy(&Type::Struct(s.clone())) {
+                                AccessMode::In
+                            } else {
+                                AccessMode::Move
+                            }
+                        }
+                    };
+                    let accesses = vec![PathAccess {
+                        root: p.root.clone(),
+                        fields: p.fields.clone(),
+                        mode: access_mode,
+                        span: p.span,
+                    }];
+                    let arg_params = sig.params[1..].to_vec();
+                    let _ = self.check_call_args(
+                        &format!("{}.{}", s, method),
+                        &arg_params,
+                        args,
+                        span,
+                        accesses,
+                    );
+                    match self_mode {
+                        ParamMode::In => {
+                            let _ = self.check_path_share(&p.root, &p.fields, p.span);
+                        }
+                        ParamMode::InOut => {
+                            let _ = self.check_path_inout(&p.root, &p.fields, p.span);
+                        }
+                        ParamMode::Sink => {
+                            let _ = self.check_path_move(&p.root, &p.fields, p.span);
+                        }
+                    }
+                    Some(ExprInfo {
+                        ty: sig.ret,
+                        borrowed: false,
+                    })
+                }
+                other => {
+                    self.err(
+                        "E0102",
+                        format!("unknown method '{}' on type '{}'", method, other),
+                        span,
+                    );
+                    None
+                }
+            }
+        } else {
+            let info = self.check_expr(receiver, Ctx::Share)?;
+            match info.ty.clone() {
+                Type::String => {
+                    let sig = match self.string_method_sig(method) {
+                        Some(s) => s,
+                        None => {
+                            self.err(
+                                "E0102",
+                                format!("unknown method '{}' on type 'String'", method),
+                                span,
+                            );
+                            return None;
+                        }
+                    };
+                    let mut accesses = Vec::new();
+                    Self::collect_expr_path_reads(receiver, &mut accesses);
+                    let _ = self.check_call_args(
+                        &format!("String.{}", method),
+                        &sig.params,
+                        args,
+                        span,
+                        accesses,
+                    );
+                    Some(ExprInfo {
+                        ty: sig.ret,
+                        borrowed: false,
+                    })
+                }
+                Type::Vec(_) => {
+                    match method {
+                        "len" | "is_empty" => {
+                            let ret = if method == "len" {
+                                Type::Int
+                            } else {
+                                Type::Bool
+                            };
+                            let mut accesses = Vec::new();
+                            Self::collect_expr_path_reads(receiver, &mut accesses);
+                            let _ = self.check_call_args(
+                                &format!("Vec.{}", method),
+                                &[],
+                                args,
+                                span,
+                                accesses,
+                            );
+                            Some(ExprInfo {
+                                ty: ret,
+                                borrowed: false,
+                            })
+                        }
+                        "push" => {
+                            self.err(
+                                "E0206",
+                                "Vec.push requires a mutable Vec variable or field receiver",
+                                span,
+                            );
+                            Some(ExprInfo {
+                                ty: Type::Unit,
+                                borrowed: false,
+                            })
+                        }
+                        _ => {
+                            self.err(
+                                "E0102",
+                                format!("unknown method '{}' on type 'Vec'", method),
+                                span,
+                            );
+                            None
+                        }
+                    }
+                }
+                Type::Struct(s) => {
+                    let sig = match self.methods.get(&s).and_then(|m| m.get(method)) {
+                        Some(sig) => sig.clone(),
+                        None => {
+                            self.err(
+                                "E0102",
+                                format!("unknown method '{}' on struct '{}'", method, s),
+                                span,
+                            );
+                            return None;
+                        }
+                    };
+                    let self_mode = sig.params.first().map(|p| p.0).unwrap_or(ParamMode::In);
+                    match self_mode {
+                        ParamMode::InOut => {
+                            self.err(
+                                "E0206",
+                                "'inout self' method requires a mutable variable or field receiver",
+                                span,
+                            );
+                        }
+                        ParamMode::Sink => {
+                            if !self.is_copy(&info.ty) && info.borrowed {
+                                self.err(
+                                    "E0203",
+                                    "cannot move out of borrowed value as 'sink self'",
+                                    span,
+                                );
+                            }
+                        }
+                        ParamMode::In => {}
+                    }
+                    let mut accesses = Vec::new();
+                    Self::collect_expr_path_reads(receiver, &mut accesses);
+                    let arg_params = sig.params[1..].to_vec();
+                    let _ = self.check_call_args(
+                        &format!("{}.{}", s, method),
+                        &arg_params,
+                        args,
+                        span,
+                        accesses,
+                    );
+                    Some(ExprInfo {
+                        ty: sig.ret,
+                        borrowed: false,
+                    })
+                }
+                other => {
+                    self.err(
+                        "E0102",
+                        format!("unknown method '{}' on type '{}'", method, other),
+                        span,
+                    );
+                    None
+                }
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr, ctx: Ctx) -> Option<ExprInfo> {
+        match expr {
+            Expr::IntLit(_) => Some(ExprInfo {
+                ty: Type::Int,
+                borrowed: false,
+            }),
+            Expr::BoolLit(_) => Some(ExprInfo {
+                ty: Type::Bool,
+                borrowed: false,
+            }),
+            Expr::StringLit(_) => Some(ExprInfo {
+                ty: Type::String,
+                borrowed: false,
+            }),
+            Expr::Ident(name, span) => {
+                if let Some(p) = expr_path(expr) {
+                    match ctx {
+                        Ctx::Share => {
+                            let ty = self.check_path_share(&p.root, &p.fields, p.span)?;
+                            let borrowed = !self.is_copy(&ty);
+                            Some(ExprInfo { ty, borrowed })
+                        }
+                        Ctx::Own => {
+                            let ty = self.check_path_move(&p.root, &p.fields, p.span)?;
+                            Some(ExprInfo {
+                                ty,
+                                borrowed: false,
+                            })
+                        }
+                    }
+                } else {
+                    self.err("E0102", format!("undefined variable '{}'", name), *span);
+                    None
+                }
+            }
+            Expr::Field { base, field, span } => {
+                if let Some(p) = expr_path(expr) {
+                    match ctx {
+                        Ctx::Share => {
+                            let ty = self.check_path_share(&p.root, &p.fields, p.span)?;
+                            let borrowed = !self.is_copy(&ty);
+                            Some(ExprInfo { ty, borrowed })
+                        }
+                        Ctx::Own => {
+                            let ty = self.check_path_move(&p.root, &p.fields, p.span)?;
+                            Some(ExprInfo {
+                                ty,
+                                borrowed: false,
+                            })
+                        }
+                    }
+                } else {
+                    let base_info = self.check_expr(base, Ctx::Share)?;
+                    let sname = match &base_info.ty {
+                        Type::Struct(s) => s.clone(),
+                        other => {
+                            self.err(
+                                "E0102",
+                                format!("cannot access field '{}' on type '{}'", field, other),
+                                *span,
+                            );
+                            return None;
+                        }
+                    };
+                    let fty = match self.structs.get(&sname).and_then(|d| {
+                        d.fields.iter().find(|(n, _)| n == field).map(|(_, t)| t.clone())
+                    }) {
+                        Some(t) => t,
+                        None => {
+                            self.err(
+                                "E0102",
+                                format!("unknown field '{}' on struct '{}'", field, sname),
+                                *span,
+                            );
+                            return None;
+                        }
+                    };
+                    let copy = self.is_copy(&fty);
+                    let borrowed_from_base = !copy && base_info.borrowed;
+                    if ctx == Ctx::Own && !copy && borrowed_from_base {
+                        self.err(
+                            "E0203",
+                            format!("cannot move out of borrowed value through field '{}'", field),
+                            *span,
+                        );
+                        return Some(ExprInfo {
+                            ty: fty,
+                            borrowed: true,
+                        });
+                    }
+                    let borrowed = match ctx {
+                        Ctx::Share => !copy && base_info.borrowed,
+                        Ctx::Own => false,
+                    };
+                    Some(ExprInfo { ty: fty, borrowed })
+                }
+            }
+            Expr::Index { base, index, span } => {
+                let base_info = self.check_expr(base, Ctx::Share)?;
+                let elem = match &base_info.ty {
+                    Type::Vec(e) => (**e).clone(),
+                    other => {
+                        self.err(
+                            "E0101",
+                            format!("cannot index value of type '{}'", other),
+                            *span,
+                        );
+                        return None;
+                    }
+                };
+                if let Some(ii) = self.check_expr(index, Ctx::Share) {
+                    if ii.ty != Type::Int {
+                        self.err(
+                            "E0101",
+                            format!("Vec index must be 'int', got '{}'", ii.ty),
+                            *span,
+                        );
+                    }
+                }
+                let copy = self.is_copy(&elem);
+                if ctx == Ctx::Own && !copy {
+                    self.err(
+                        "E0203",
+                        "cannot move out of an indexed Vec element; borrow it or clone it",
+                        *span,
+                    );
+                    return Some(ExprInfo {
+                        ty: elem,
+                        borrowed: true,
+                    });
+                }
+                Some(ExprInfo {
+                    ty: elem,
+                    borrowed: !copy,
+                })
+            }
             Expr::Unary { op, expr, span } => {
-                let ty = self.check_expr(expr, false)?;
-                match (op, ty) {
-                    (UnaryOp::Neg, Type::Int) => Some(Type::Int),
-                    (UnaryOp::Not, Type::Bool) => Some(Type::Bool),
+                let inner = self.check_expr(expr, Ctx::Share)?;
+                match (op, &inner.ty) {
+                    (UnaryOp::Neg, Type::Int) => Some(ExprInfo {
+                        ty: Type::Int,
+                        borrowed: false,
+                    }),
+                    (UnaryOp::Not, Type::Bool) => Some(ExprInfo {
+                        ty: Type::Bool,
+                        borrowed: false,
+                    }),
                     _ => {
-                        self.err("E0101", format!("invalid unary operand type '{}'", ty), *span);
+                        self.err(
+                            "E0101",
+                            format!("invalid unary operand type '{}'", inner.ty),
+                            *span,
+                        );
                         None
                     }
                 }
@@ -421,16 +2136,45 @@ impl<'a> FnChecker<'a> {
                 right,
                 span,
             } => {
-                let lt = self.check_expr(left, false)?;
-                let rt = self.check_expr(right, false)?;
+                let lt = self.check_expr(left, Ctx::Share)?.ty;
+                let rt = self.check_expr(right, Ctx::Share)?.ty;
                 match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    BinOp::Add => {
                         if lt == Type::Int && rt == Type::Int {
-                            Some(Type::Int)
+                            Some(ExprInfo {
+                                ty: Type::Int,
+                                borrowed: false,
+                            })
+                        } else if lt == Type::String && rt == Type::String {
+                            Some(ExprInfo {
+                                ty: Type::String,
+                                borrowed: false,
+                            })
                         } else {
                             self.err(
                                 "E0101",
-                                format!("arithmetic operator requires 'int', got '{}' and '{}'", lt, rt),
+                                format!(
+                                    "'+' requires 'int' or 'String' operands, got '{}' and '{}'",
+                                    lt, rt
+                                ),
+                                *span,
+                            );
+                            None
+                        }
+                    }
+                    BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        if lt == Type::Int && rt == Type::Int {
+                            Some(ExprInfo {
+                                ty: Type::Int,
+                                borrowed: false,
+                            })
+                        } else {
+                            self.err(
+                                "E0101",
+                                format!(
+                                    "arithmetic operator requires 'int', got '{}' and '{}'",
+                                    lt, rt
+                                ),
                                 *span,
                             );
                             None
@@ -438,11 +2182,17 @@ impl<'a> FnChecker<'a> {
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         if lt == Type::Int && rt == Type::Int {
-                            Some(Type::Bool)
+                            Some(ExprInfo {
+                                ty: Type::Bool,
+                                borrowed: false,
+                            })
                         } else {
                             self.err(
                                 "E0101",
-                                format!("comparison operator requires 'int', got '{}' and '{}'", lt, rt),
+                                format!(
+                                    "comparison operator requires 'int', got '{}' and '{}'",
+                                    lt, rt
+                                ),
                                 *span,
                             );
                             None
@@ -450,23 +2200,37 @@ impl<'a> FnChecker<'a> {
                     }
                     BinOp::And | BinOp::Or => {
                         if lt == Type::Bool && rt == Type::Bool {
-                            Some(Type::Bool)
+                            Some(ExprInfo {
+                                ty: Type::Bool,
+                                borrowed: false,
+                            })
                         } else {
                             self.err(
                                 "E0101",
-                                format!("logical operator requires 'bool', got '{}' and '{}'", lt, rt),
+                                format!(
+                                    "logical operator requires 'bool', got '{}' and '{}'",
+                                    lt, rt
+                                ),
                                 *span,
                             );
                             None
                         }
                     }
                     BinOp::Eq | BinOp::Ne => {
-                        if lt == rt && lt.is_copy() && lt != Type::Unit {
-                            Some(Type::Bool)
+                        let ok = (lt == rt && self.is_copy(&lt) && lt != Type::Unit)
+                            || (lt == Type::String && rt == Type::String);
+                        if ok {
+                            Some(ExprInfo {
+                                ty: Type::Bool,
+                                borrowed: false,
+                            })
                         } else {
                             self.err(
                                 "E0101",
-                                format!("equality requires matching scalar types, got '{}' and '{}'", lt, rt),
+                                format!(
+                                    "equality requires matching scalar or String types, got '{}' and '{}'",
+                                    lt, rt
+                                ),
                                 *span,
                             );
                             None
@@ -482,230 +2246,92 @@ impl<'a> FnChecker<'a> {
                         return None;
                     }
                 };
-                if args.len() != sig.params.len() {
-                    self.err(
-                        "E0101",
-                        format!(
-                            "function '{}' expects {} argument(s), got {}",
-                            callee,
-                            sig.params.len(),
-                            args.len()
-                        ),
-                        *span,
-                    );
-                    return Some(sig.ret);
-                }
-
-                // Law of Exclusivity check across call arguments.
-                let mut seen: HashMap<String, Vec<(ArgMode, Span)>> = HashMap::new();
-                for arg in args {
-                    if let Expr::Ident(name, _) = &arg.expr {
-                        seen.entry(name.clone()).or_default().push((arg.mode, arg.span));
+                let _ = self.check_call_args(callee, &sig.params, args, *span, Vec::new());
+                Some(ExprInfo {
+                    ty: sig.ret,
+                    borrowed: false,
+                })
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+            } => self.check_method_call(receiver, method, args, *span),
+            Expr::StructLit {
+                name,
+                fields,
+                span,
+            } => {
+                let def = match self.structs.get(name) {
+                    Some(d) => d.clone(),
+                    None => {
+                        self.err("E0102", format!("undefined struct '{}'", name), *span);
+                        return None;
                     }
-                }
-                for (name, uses) in &seen {
-                    if uses.len() > 1 {
-                        let has_exclusive = uses
-                            .iter()
-                            .any(|(m, _)| matches!(m, ArgMode::InOut | ArgMode::Move));
-                        if has_exclusive {
-                            let conflict_span = uses[1].1;
+                };
+                let mut provided: BTreeSet<String> = BTreeSet::new();
+                for (fname, fexpr, fspan) in fields {
+                    if !provided.insert(fname.clone()) {
+                        self.err(
+                            "E0103",
+                            format!("duplicate field '{}' in struct literal '{}'", fname, name),
+                            *fspan,
+                        );
+                        continue;
+                    }
+                    let fty = match def.fields.iter().find(|(n, _)| n == fname) {
+                        Some((_, t)) => t.clone(),
+                        None => {
                             self.err(
-                                "E0202",
+                                "E0102",
+                                format!("unknown field '{}' on struct '{}'", fname, name),
+                                *fspan,
+                            );
+                            continue;
+                        }
+                    };
+                    if let Some(actual) = self.check_expr(fexpr, Ctx::Own) {
+                        if actual.ty != fty {
+                            self.err(
+                                "E0101",
                                 format!(
-                                    "exclusivity violation: '{}' is borrowed mutably or moved while also accessed in the same call",
-                                    name
+                                    "field '{}' of struct '{}' expects '{}', got '{}'",
+                                    fname, name, fty, actual.ty
                                 ),
-                                conflict_span,
+                                *fspan,
                             );
                         }
                     }
                 }
-
-                let mut to_move: Vec<(String, Span)> = Vec::new();
-                for (arg, (param_mode, param_ty)) in args.iter().zip(sig.params.iter()) {
-                    match param_mode {
-                        ParamMode::In => {
-                            if arg.mode != ArgMode::In {
-                                self.err(
-                                    "E0206",
-                                    format!(
-                                        "parameter expects default 'in' borrow without 'inout' or 'move' marker"
-                                    ),
-                                    arg.span,
-                                );
-                            }
-                            if let Some(actual) = self.check_expr(&arg.expr, false) {
-                                if actual != *param_ty {
-                                    self.err(
-                                        "E0101",
-                                        format!("argument type mismatch: expected '{}', got '{}'", param_ty, actual),
-                                        arg.span,
-                                    );
-                                }
-                            }
-                        }
-                        ParamMode::InOut => {
-                            if arg.mode != ArgMode::InOut {
-                                self.err(
-                                    "E0206",
-                                    "parameter requires explicit 'inout' marker at call site",
-                                    arg.span,
-                                );
-                            }
-                            match &arg.expr {
-                                Expr::Ident(name, ident_span) => {
-                                    let binding = self.lookup(name).cloned();
-                                    match binding {
-                                        None => self.err(
-                                            "E0102",
-                                            format!("undefined variable '{}'", name),
-                                            *ident_span,
-                                        ),
-                                        Some(b) => {
-                                            if b.moved {
-                                                self.err(
-                                                    "E0201",
-                                                    format!("use of moved value '{}'", name),
-                                                    *ident_span,
-                                                );
-                                            }
-                                            if !b.mutable {
-                                                self.err(
-                                                    "E0205",
-                                                    format!(
-                                                        "cannot pass immutable binding '{}' as 'inout'",
-                                                        name
-                                                    ),
-                                                    *ident_span,
-                                                );
-                                            }
-                                            if b.ty != *param_ty {
-                                                self.err(
-                                                    "E0101",
-                                                    format!(
-                                                        "argument type mismatch: expected '{}', got '{}'",
-                                                        param_ty, b.ty
-                                                    ),
-                                                    arg.span,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    self.err(
-                                        "E0206",
-                                        "'inout' argument must be a mutable variable",
-                                        arg.span,
-                                    );
-                                }
-                            }
-                        }
-                        ParamMode::Sink => {
-                            if !param_ty.is_copy() {
-                                if let Expr::Ident(name, ident_span) = &arg.expr {
-                                    if arg.mode != ArgMode::Move {
-                                        self.err(
-                                            "E0206",
-                                            format!(
-                                                "passing owned '{}' to 'sink' parameter requires explicit 'move {}'",
-                                                param_ty, name
-                                            ),
-                                            arg.span,
-                                        );
-                                    }
-                                    let binding = self.lookup(name).cloned();
-                                    match binding {
-                                        None => self.err(
-                                            "E0102",
-                                            format!("undefined variable '{}'", name),
-                                            *ident_span,
-                                        ),
-                                        Some(b) => {
-                                            if b.moved {
-                                                self.err(
-                                                    "E0201",
-                                                    format!("use of moved value '{}'", name),
-                                                    *ident_span,
-                                                );
-                                            } else if b.borrow_mode.is_some() {
-                                                self.err(
-                                                    "E0203",
-                                                    format!(
-                                                        "cannot move out of borrowed parameter '{}'",
-                                                        name
-                                                    ),
-                                                    *ident_span,
-                                                );
-                                            } else {
-                                                to_move.push((name.clone(), *ident_span));
-                                            }
-                                            if b.ty != *param_ty {
-                                                self.err(
-                                                    "E0101",
-                                                    format!(
-                                                        "argument type mismatch: expected '{}', got '{}'",
-                                                        param_ty, b.ty
-                                                    ),
-                                                    arg.span,
-                                                );
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    if arg.mode == ArgMode::InOut {
-                                        self.err(
-                                            "E0206",
-                                            "cannot pass 'inout' to a 'sink' parameter",
-                                            arg.span,
-                                        );
-                                    }
-                                    if let Some(actual) = self.check_expr(&arg.expr, true) {
-                                        if actual != *param_ty {
-                                            self.err(
-                                                "E0101",
-                                                format!(
-                                                    "argument type mismatch: expected '{}', got '{}'",
-                                                    param_ty, actual
-                                                ),
-                                                arg.span,
-                                            );
-                                        }
-                                    }
-                                }
-                            } else {
-                                if arg.mode == ArgMode::InOut {
-                                    self.err(
-                                        "E0206",
-                                        "cannot pass 'inout' to a 'sink' parameter",
-                                        arg.span,
-                                    );
-                                }
-                                if let Some(actual) = self.check_expr(&arg.expr, false) {
-                                    if actual != *param_ty {
-                                        self.err(
-                                            "E0101",
-                                            format!(
-                                                "argument type mismatch: expected '{}', got '{}'",
-                                                param_ty, actual
-                                            ),
-                                            arg.span,
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                for (fname, _) in &def.fields {
+                    if !provided.contains(fname) {
+                        self.err(
+                            "E0101",
+                            format!("missing field '{}' in struct literal '{}'", fname, name),
+                            *span,
+                        );
                     }
                 }
-
-                for (name, _) in to_move {
-                    if let Some(b) = self.lookup_mut(&name) {
-                        b.moved = true;
-                    }
-                }
-
-                Some(sig.ret)
+                Some(ExprInfo {
+                    ty: Type::Struct(name.clone()),
+                    borrowed: false,
+                })
+            }
+            Expr::VecNew { elem, span } => {
+                let struct_names: BTreeSet<String> = self.structs.keys().cloned().collect();
+                validate_type(
+                    &Type::Vec(Box::new(elem.clone())),
+                    *span,
+                    TypeCtx::VecElem,
+                    &struct_names,
+                    &self.file,
+                    &mut self.diags,
+                );
+                Some(ExprInfo {
+                    ty: Type::Vec(Box::new(elem.clone())),
+                    borrowed: false,
+                })
             }
         }
     }

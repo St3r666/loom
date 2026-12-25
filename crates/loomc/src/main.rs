@@ -13,7 +13,7 @@ use std::process::{Command, ExitCode};
 use ast::{diagnostics_to_json, json_escape, Diagnostic};
 use toolchain::{compile_c11, discover_c_compiler, make_scratch_dir, probe_capabilities, SanitizeMode};
 
-const VERSION: &str = "0.1.0-m0";
+const VERSION: &str = "0.2.0-m1";
 const GIT_REV: &str = env!("LOOM_GIT_REV");
 const SRC_FINGERPRINT: &str = env!("LOOM_SRC_FINGERPRINT");
 
@@ -118,7 +118,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     if json {
         println!(
-            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m0\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
+            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m1\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
             json_escape(VERSION),
             json_escape(GIT_REV),
             json_escape(SRC_FINGERPRINT),
@@ -187,11 +187,11 @@ fn compile_source(file_path: &Path) -> Result<(String, Vec<Diagnostic>), (ExitCo
         Ok(p) => p,
         Err(diags) => return Ok((String::new(), diags)),
     };
-    let sigs = match checker::check(&program, &display_name) {
+    let info = match checker::check(&program, &display_name) {
         Ok(s) => s,
         Err(diags) => return Ok((String::new(), diags)),
     };
-    let c_code = codegen::emit_c11(&program, &sigs);
+    let c_code = codegen::emit_c11(&program, &info);
     Ok((c_code, Vec::new()))
 }
 
@@ -618,8 +618,8 @@ mod tests {
     fn check_str(src: &str) -> Result<String, Vec<Diagnostic>> {
         let tokens = lexer::lex(src, "test.lm")?;
         let program = parser::parse(&tokens, "test.lm")?;
-        let sigs = checker::check(&program, "test.lm")?;
-        Ok(codegen::emit_c11(&program, &sigs))
+        let info = checker::check(&program, "test.lm")?;
+        Ok(codegen::emit_c11(&program, &info))
     }
 
     #[test]
