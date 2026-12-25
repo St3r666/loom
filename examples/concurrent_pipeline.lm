@@ -51,8 +51,12 @@ fn produce(out: chan[BoxInt], base: int, count: int) {
 }
 
 fn filter(raw: chan[BoxInt], scaled: chan[BoxInt]) {
-    let doubler = Doubler { factor: 2 }
-    let shift = Shift { delta: 3 }
+    let doubler = Doubler {
+        factor: 2
+    }
+    let shift = Shift {
+        delta: 3
+    }
     while true {
         match raw.recv() {
             Some(item) => {
@@ -60,7 +64,9 @@ fn filter(raw: chan[BoxInt], scaled: chan[BoxInt]) {
                 let value = apply_bound(shift, apply_dynamic(doubler, v))
                 scaled.send(box_new(value))
             },
-            None => { break },
+            None => {
+                break
+            },
         }
     }
 }
@@ -83,14 +89,22 @@ fn aggregate(scaled: chan[BoxInt], tags: chan[String]) {
         select {
             x = scaled.recv() => {
                 match x {
-                    Some(item) => { total = total + box_get(item) },
-                    None => { scaled_done = true },
+                    Some(item) => {
+                        total = total + box_get(item)
+                    },
+                    None => {
+                        scaled_done = true
+                    },
                 }
             },
             y = tags.recv() => {
                 match y {
-                    Some(tag) => { names.push(move tag) },
-                    None => { tags_done = true },
+                    Some(tag) => {
+                        names.push(move tag)
+                    },
+                    None => {
+                        tags_done = true
+                    },
                 }
             }
         }
@@ -106,12 +120,24 @@ fn main() -> int {
     let scaled = chan[BoxInt](8)
     let tags = chan[String](4)
     scope |s| {
-        s.spawn(|| { produce(raw, 0, 4) })
-        s.spawn(|| { produce(raw, 1, 4) })
-        s.spawn(|| { filter(raw, scaled) })
-        s.spawn(|| { filter(raw, scaled) })
-        s.spawn(|| { emit_labels(tags) })
-        s.spawn(|| { aggregate(scaled, tags) })
+        s.spawn(|| {
+            produce(raw, 0, 4)
+        })
+        s.spawn(|| {
+            produce(raw, 1, 4)
+        })
+        s.spawn(|| {
+            filter(raw, scaled)
+        })
+        s.spawn(|| {
+            filter(raw, scaled)
+        })
+        s.spawn(|| {
+            emit_labels(tags)
+        })
+        s.spawn(|| {
+            aggregate(scaled, tags)
+        })
     }
     println("pipeline: done")
     return 0

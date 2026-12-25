@@ -22,10 +22,26 @@ fn main() -> int {
 
     // Build the cycle 1 -> 2 -> 3 -> 1 by linking backwards, then closing
     // the loop with set().
-    let c = pool.insert(move Node { label: 3, weight: 30, next: None })
-    let b = pool.insert(move Node { label: 2, weight: 20, next: Some(c) })
-    let a = pool.insert(move Node { label: 1, weight: 10, next: Some(b) })
-    let closed = pool.set(c, move Node { label: 3, weight: 30, next: Some(a) })
+    let c = pool.insert(move Node {
+        label: 3,
+        weight: 30,
+        next: None
+    })
+    let b = pool.insert(move Node {
+        label: 2,
+        weight: 20,
+        next: Some(c)
+    })
+    let a = pool.insert(move Node {
+        label: 1,
+        weight: 10,
+        next: Some(b)
+    })
+    let closed = pool.set(c, move Node {
+        label: 3,
+        weight: 30,
+        next: Some(a)
+    })
     assert(closed)
     assert(pool.len() == 3)
     assert(pool.contains(a))
@@ -43,11 +59,17 @@ fn main() -> int {
                 print_int(node.weight)
                 total = total + node.weight
                 match node.next {
-                    Some(next_id) => { cur = next_id },
-                    None => { break },
+                    Some(next_id) => {
+                        cur = next_id
+                    },
+                    None => {
+                        break
+                    },
                 }
             },
-            None => { break },
+            None => {
+                break
+            },
         }
         steps = steps + 1
     }
@@ -57,26 +79,46 @@ fn main() -> int {
 
     // Remove node 2. The handle b is now stale.
     match pool.remove(b) {
-        Some(node) => { println("removed " + describe(node)) },
-        None => { return 1 },
+        Some(node) => {
+            println("removed " + describe(node))
+        },
+        None => {
+            return 1
+        },
     }
     assert(!pool.contains(b))
     assert(pool.len() == 2)
     match pool.get(b) {
-        Some(_) => { return 1 },
-        None => { println("stale handle b: None") },
+        Some(_) => {
+            return 1
+        },
+        None => {
+            println("stale handle b: None")
+        },
     }
 
     // Insert node 4. It reuses the freed slot with a new generation, so the
     // old handle b stays stale while d is valid.
-    let d = pool.insert(move Node { label: 4, weight: 40, next: None })
+    let d = pool.insert(move Node {
+        label: 4,
+        weight: 40,
+        next: None
+    })
     match pool.get(b) {
-        Some(_) => { return 1 },
-        None => { println("stale handle b after slot reuse: None") },
+        Some(_) => {
+            return 1
+        },
+        None => {
+            println("stale handle b after slot reuse: None")
+        },
     }
     match pool.get(d) {
-        Some(node) => { println("new " + describe(node)) },
-        None => { return 1 },
+        Some(node) => {
+            println("new " + describe(node))
+        },
+        None => {
+            return 1
+        },
     }
 
     // A still points to b. Walking from a reaches the dangling edge and stops
@@ -89,8 +131,12 @@ fn main() -> int {
             Some(node) => {
                 reached = reached + 1
                 match node.next {
-                    Some(next_id) => { cur = next_id },
-                    None => { break },
+                    Some(next_id) => {
+                        cur = next_id
+                    },
+                    None => {
+                        break
+                    },
                 }
             },
             None => {

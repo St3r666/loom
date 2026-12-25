@@ -41,11 +41,12 @@ Preconditions:
 
 ## Gotchas
 
-- On an `M3` compiler, `extern`, `Map`, and `Pool` fail with `E0501`, and `loomc fmt` or `loomc test` is rejected as an unknown subcommand. Record these cases as `UNMET_PRECONDITION`; never mark them `PASS`.
+- On a compiler build reporting a milestone below `m4`, these features are absent and `loomc fmt` or `loomc test` is rejected as an unknown subcommand. The driver records `UNMET_PRECONDITION` for all `m4-*` cases on such a build; never mark them `PASS` without running them.
+- `Pool.get` and `Map.get` require a copy or cloneable element/value type. Structs whose fields (including `Option[Id[Node]]`) are all copyable or cloneable qualify; `Vec`, `Option` of non-cloneable types, maps, and pools do not.
 - `--link-c` is required on both `loomc run` and `loomc build`. `loomc check examples/ffi_demo.lm` exits `0` without the flag because `check` does not link.
 - Target a fresh `-o` path inside `<scratch>` for the missing-`--link-c` check. A binary left by an earlier successful build would falsify the no-binary assertion.
 - Arguments for the compiled program go after `--`. Args before `--` belong to `loomc`.
-- `kv_cli.lm` stores each key in `<prefix>.<key>.val` and uses an empty file as a tombstone. `del` writes an empty file instead of unlinking, and an empty value cannot be stored. The zero-argument demo writes `target/kv_demo_store.alpha.val` and `target/kv_demo_store.beta.val`; `target/` is gitignored.
+- `kv_cli.lm` stores each key in `<prefix>.<key>.val` and uses an empty file as a tombstone. `del` writes an empty file instead of unlinking, and an empty value cannot be stored. The zero-argument demo writes `target/kv_demo_store.alpha.val` and `target/kv_demo_store.beta.val`; `target/` is gitignored. `args_len()`/`args_get(i)` include the program name at index 0, so `kv_cli.lm` skips index 0 when reading arguments after `--`.
 - `loomc fmt <file.lm>` rewrites the file in place. Run format checks on copies in `<scratch>`, never on `.cursor/skills/verify-loom/fixtures/`.
 - `examples/math_tests.lm` has no `main` function. Run it with `loomc test`, not `loomc run`.
 - `examples/concurrent_pipeline.lm` output is deterministic because the aggregator sums order-independent values and collects labels from one FIFO producer. Do not add worker prints inside producer or filter tasks; interleaving would make stdout nondeterministic.

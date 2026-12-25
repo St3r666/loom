@@ -61,6 +61,15 @@ fn key_path(prefix: String, key: String) -> String {
     return prefix + "." + key + ".val"
 }
 
+fn arg_count() -> int {
+    // The runtime argument vector includes the program name at index 0.
+    return args_len() - 1
+}
+
+fn user_arg(index: int) -> String {
+    return args_get(index + 1)
+}
+
 fn save(prefix: String, key: String, value: String) -> Result[bool, String] {
     if key.is_empty() {
         return Err("empty key")
@@ -97,8 +106,12 @@ fn exists(prefix: String, key: String) -> bool {
     }
     let path = key_path(prefix, key)
     match file_read(path) {
-        Ok(text) => { return !text.is_empty() },
-        Err(_) => { return false },
+        Ok(text) => {
+            return !text.is_empty()
+        },
+        Err(_) => {
+            return false
+        },
     }
 }
 
@@ -115,16 +128,28 @@ fn print_usage() {
 
 fn seed_store(prefix: String) -> Result[bool, String] {
     var store: Map[String, String] = Map[String, String].new()
-    var r1 = Record { key: "host", value: "localhost" }
-    var r2 = Record { key: "port", value: "8080" }
-    var r3 = Record { key: "mode", value: "readonly" }
+    var r1 = Record {
+        key: "host",
+        value: "localhost"
+    }
+    var r2 = Record {
+        key: "port",
+        value: "8080"
+    }
+    var r3 = Record {
+        key: "mode",
+        value: "readonly"
+    }
     save(prefix, r1.key, r1.value)?
     save(prefix, r2.key, r2.value)?
     save(prefix, r3.key, r3.value)?
     store.set(move r1.key, move r1.value)
     store.set(move r2.key, move r2.value)
     store.set(move r3.key, move r3.value)
-    let row = Record { key: "host", value: "localhost" }
+    let row = Record {
+        key: "host",
+        value: "localhost"
+    }
     println(row.label())
     assert(store.len() == 3)
     assert(store.contains("mode"))
@@ -134,7 +159,9 @@ fn seed_store(prefix: String) -> Result[bool, String] {
 }
 
 fn run_demo(prefix: String) -> Result[bool, String] {
-    defer { println("[kv] demo finished") }
+    defer {
+        println("[kv] demo finished")
+    }
     var cache: Map[String, String] = Map[String, String].new()
     assert(cache.is_empty())
     assert(cache.len() == 0)
@@ -160,7 +187,9 @@ fn run_demo(prefix: String) -> Result[bool, String] {
             assert(hit == "one")
             println("cached: " + hit)
         },
-        None => { return Err("alpha missing from map") },
+        None => {
+            return Err("alpha missing from map")
+        },
     }
 
     let loaded = load(prefix, probe)?
@@ -168,8 +197,12 @@ fn run_demo(prefix: String) -> Result[bool, String] {
     println("file roundtrip ok")
 
     match cache.remove(probe) {
-        Some(old) => { println("removed: " + old) },
-        None => { return Err("alpha remove missed") },
+        Some(old) => {
+            println("removed: " + old)
+        },
+        None => {
+            return Err("alpha remove missed")
+        },
     }
     assert(!cache.contains(probe))
     assert(cache.len() == 1)
@@ -181,12 +214,20 @@ fn run_demo(prefix: String) -> Result[bool, String] {
     println("disk delete ok")
 
     match cache.get(probe) {
-        Some(_) => { return Err("removed key still cached") },
-        None => { println("alpha is gone") },
+        Some(_) => {
+            return Err("removed key still cached")
+        },
+        None => {
+            println("alpha is gone")
+        },
     }
     match cache.remove(probe) {
-        Some(_) => { return Err("alpha removed twice") },
-        None => { println("second remove: None") },
+        Some(_) => {
+            return Err("alpha removed twice")
+        },
+        None => {
+            println("second remove: None")
+        },
     }
 
     let beta_key = "beta"
@@ -196,14 +237,20 @@ fn run_demo(prefix: String) -> Result[bool, String] {
             assert(hit == "two")
             println("beta = " + hit)
         },
-        None => { return Err("beta missing from map") },
+        None => {
+            return Err("beta missing from map")
+        },
     }
     let persisted = load(prefix, beta_key)?
     assert(persisted == "two")
     println("persisted beta = " + persisted)
     match cache.remove(beta_key) {
-        Some(last) => { assert(last == "two") },
-        None => { return Err("beta remove missed") },
+        Some(last) => {
+            assert(last == "two")
+        },
+        None => {
+            return Err("beta remove missed")
+        },
     }
     assert(cache.is_empty())
     assert(cache.len() == 0)
@@ -211,9 +258,13 @@ fn run_demo(prefix: String) -> Result[bool, String] {
 }
 
 fn run_demo_exit(prefix: String) -> int {
-    defer { println("[kv] done") }
+    defer {
+        println("[kv] done")
+    }
     match run_demo(prefix) {
-        Ok(_) => { return 0 },
+        Ok(_) => {
+            return 0
+        },
         Err(message) => {
             println("error: " + message)
             return 1
@@ -224,20 +275,20 @@ fn run_demo_exit(prefix: String) -> int {
 fn run_cli(prefix: String, command: String) -> Result[bool, String] {
     match parse_command(command) {
         Command.Set => {
-            if args_len() < 4 {
+            if arg_count() < 4 {
                 return Err("usage: <prefix> set <key> <value>")
             }
-            let key = args_get(2)
-            let value = args_get(3)
+            let key = user_arg(2)
+            let value = user_arg(3)
             save(prefix, key, value)?
             println("ok")
             return Ok(true)
         },
         Command.Get => {
-            if args_len() < 3 {
+            if arg_count() < 3 {
                 return Err("usage: <prefix> get <key>")
             }
-            let key = args_get(2)
+            let key = user_arg(2)
             match load(prefix, key) {
                 Ok(value) => {
                     if value.is_empty() {
@@ -246,24 +297,26 @@ fn run_cli(prefix: String, command: String) -> Result[bool, String] {
                         println(value)
                     }
                 },
-                Err(_) => { println("(missing)") },
+                Err(_) => {
+                    println("(missing)")
+                },
             }
             return Ok(true)
         },
         Command.Del => {
-            if args_len() < 3 {
+            if arg_count() < 3 {
                 return Err("usage: <prefix> del <key>")
             }
-            let key = args_get(2)
+            let key = user_arg(2)
             erase(prefix, key)?
             println("deleted")
             return Ok(true)
         },
         Command.Has => {
-            if args_len() < 3 {
+            if arg_count() < 3 {
                 return Err("usage: <prefix> has <key>")
             }
-            let key = args_get(2)
+            let key = user_arg(2)
             if exists(prefix, key) {
                 println("true")
             } else {
@@ -279,21 +332,25 @@ fn run_cli(prefix: String, command: String) -> Result[bool, String] {
             print_usage()
             return Ok(true)
         },
-        Command.Unknown => { return Err("unknown command, try help") },
+        Command.Unknown => {
+            return Err("unknown command, try help")
+        },
     }
 }
 
 fn main() -> int {
-    if args_len() == 0 {
+    if arg_count() == 0 {
         return run_demo_exit("target/kv_demo_store")
     }
-    let prefix = args_get(0)
-    if args_len() == 1 {
+    let prefix = user_arg(0)
+    if arg_count() == 1 {
         return run_demo_exit(prefix)
     }
-    let command = args_get(1)
+    let command = user_arg(1)
     match run_cli(prefix, command) {
-        Ok(_) => { return 0 },
+        Ok(_) => {
+            return 0
+        },
         Err(message) => {
             println("error: " + message)
             print_usage()

@@ -11,6 +11,8 @@ extern "C" {
 fn main() -> int {
     let first = loom_c_weighted_sum(4, 7)
     assert(first == 47)
+    let first_text = int_to_string(first)
+    assert(first_text == "47")
     print_int(first)
 
     let second = loom_c_weighted_sum(-2, 3)

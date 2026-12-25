@@ -1,2 +1,0 @@
-extern "C" fn external()
-fn main() {}

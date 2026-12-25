@@ -211,7 +211,7 @@ def check_skill_structure() -> dict[str, Any]:
         "m0_fail_immutable_inout.lm",
         "m0_fail_missing_call_marker.lm",
         "m0_fail_type_mismatch.lm",
-        "m0_fail_future_milestone_extern.lm",
+        "m0_fail_future_milestone_async.lm",
         "m3_chan.lm",
         "m3_select.lm",
         "m3_read.lm",
@@ -351,7 +351,7 @@ def run_doctor_probe(loomc_override: str | None) -> dict[str, Any]:
     version_str = ""
     loomc_doc: dict[str, Any] = {
         "ok": False,
-        "milestone": "m3",
+        "milestone": "m4",
         "git_rev": "",
         "source_fingerprint": "",
         "c_compiler": {"found": False, "kind": "none", "path": "", "c11_strict": False},
@@ -745,6 +745,79 @@ def m3_sanitizers(case: dict[str, Any], run_dir: Path, scratch: Path,
     case["reason"] += ", TSan and ASan clean"
 
 
+
+def m4_trace_summary_ok(stderr: str) -> tuple[bool, str]:
+    summary = None
+    for raw in stderr.splitlines():
+        m = SUMMARY_LINE_RE.match(raw.strip())
+        if m:
+            summary = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    if summary is None:
+        return False, "missing [loom-trace] summary line on stderr"
+    allocs, drops, live = summary
+    if allocs <= 0 or allocs != drops or live != 0:
+        return False, f"unbalanced trace: allocs={allocs} drops={drops} live={live}"
+    return True, f"allocs={allocs} drops={drops} live=0"
+
+
+def m4_begin(run_dir: Path, cid: str, feature: str, entry_point: str,
+             cmd: list[str], res: dict[str, Any]) -> dict[str, Any]:
+    ev, art = write_case_evidence(run_dir, cid, cmd, res)
+    return {
+        "id": cid,
+        "feature": feature,
+        "entry_point": entry_point,
+        "milestone": "m4",
+        "status": "PASS",
+        "command": cmd,
+        "exit_code": res["exit_code"],
+        "expected_exit_code": 0,
+        "expected_error_code": None,
+        "observed_error_codes": [],
+        "reason": "",
+        "evidence_dir": ev,
+        "artifacts": art,
+    }
+
+
+def m4_step(run_dir: Path, case: dict[str, Any], name: str, cmd: list[str],
+            cwd: Path | None = None, timeout: int = DEFAULT_TIMEOUT_SEC,
+            extra_env: dict[str, str] | None = None) -> dict[str, Any]:
+    res = run_subprocess(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+    record_step(run_dir, case, name, cmd, res)
+    return res
+
+
+def m4_expect(fails: list[str], res: dict[str, Any], label: str,
+              exit_code: int | None = 0, stdout: str | None = None,
+              stderr_contains: str | None = None,
+              stdout_contains: str | None = None) -> None:
+    if has_compiler_panic(res):
+        fails.append(f"{label}: compiler crash/panic")
+        return
+    if res.get("timed_out"):
+        fails.append(f"{label}: timed out")
+        return
+    if exit_code is not None and res["exit_code"] != exit_code:
+        fails.append(f"{label}: exit {res['exit_code']} != {exit_code}")
+    if stdout is not None and res["stdout"].strip() != stdout.strip():
+        fails.append(f"{label}: stdout {res['stdout'].strip()!r} != {stdout.strip()!r}")
+    if stderr_contains is not None and stderr_contains not in res["stderr"]:
+        fails.append(f"{label}: stderr missing {stderr_contains!r}")
+    if stdout_contains is not None and stdout_contains not in res["stdout"]:
+        fails.append(f"{label}: stdout missing {stdout_contains!r}")
+
+
+def m4_finish(case: dict[str, Any], fails: list[str], ok_reason: str) -> dict[str, Any]:
+    if fails:
+        case["status"] = "FAIL"
+        case["reason"] = "; ".join(fails)
+    else:
+        case["status"] = "PASS"
+        case["reason"] = ok_reason
+    return case
+
+
 def run_feature_cases(
     feature: str,
     milestone_filter: str,
@@ -773,7 +846,7 @@ def run_feature_cases(
             short_fp = checkout_fp[:16]
             ok = (
                 res["exit_code"] == 0
-                and ver_out.startswith("loomc 0.4.0-m3 (rev ")
+                and ver_out.startswith("loomc 1.0.0-m4 (rev ")
                 and f"fp {short_fp})" in ver_out
             )
             cases.append({
@@ -804,7 +877,7 @@ def run_feature_cases(
                     san = d.get("sanitizers", {})
                     has_keys = all(isinstance(san.get(k), bool) for k in ("address", "undefined", "thread", "rtc"))
                     fp_ok = d.get("source_fingerprint") == checkout_fp and bool(d.get("git_rev"))
-                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys and fp_ok and d.get("milestone") == "m3"
+                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys and fp_ok and d.get("milestone") == "m4"
                     reason = "doctor JSON healthy with C11 strict probe and matching fingerprint" if ok else f"doctor mismatch: {d}"
                 except json.JSONDecodeError as exc:
                     reason = f"doctor JSON parse error: {exc}"
@@ -831,7 +904,7 @@ def run_feature_cases(
             res = run_subprocess(cmd)
             ev, art = write_case_evidence(run_dir, "cli-help", cmd, res)
             usage = res["stderr"] + res["stdout"]
-            ok = res["exit_code"] == 0 and all(w in usage for w in ("doctor", "check", "emit-c", "build", "run"))
+            ok = res["exit_code"] == 0 and all(w in usage for w in ("doctor", "check", "emit-c", "build", "run", "fmt", "test"))
             cases.append({
                 "id": "cli-help",
                 "feature": feature,
@@ -1326,7 +1399,7 @@ def run_feature_cases(
                     "types-honest-milestone-gate",
                     feature,
                     "loomc check --format json (E0501)",
-                    FIXTURES_DIR / "m0_fail_future_milestone_extern.lm",
+                    FIXTURES_DIR / "m0_fail_future_milestone_async.lm",
                     "E0501",
                 )
             )
@@ -1634,6 +1707,225 @@ def run_feature_cases(
                 )
             )
 
+    elif feature == "tooling-and-stdlib":
+        if include("m4"):
+            examples_dir = REPO_ROOT / "examples"
+            kv_cli = examples_dir / "kv_cli.lm"
+            ffi_demo = examples_dir / "ffi_demo.lm"
+            ffi_helper = examples_dir / "ffi_helper.c"
+            graph_pool = examples_dir / "graph_pool.lm"
+            math_tests = examples_dir / "math_tests.lm"
+            pipeline = examples_dir / "concurrent_pipeline.lm"
+            m4_ids = [
+                ("m4-map-lifecycle", "loomc run examples/kv_cli.lm"),
+                ("m4-pool-generational-safety", "loomc run examples/graph_pool.lm"),
+                ("m4-extern-c-ffi", "loomc run --link-c examples/ffi_helper.c examples/ffi_demo.lm"),
+                ("m4-file-io-and-args", "loomc run examples/kv_cli.lm -- <prefix> set/get/has/del"),
+                ("m4-fmt-idempotent", "loomc fmt [--check] <file.lm>"),
+                ("m4-test-runner", "loomc test <file.lm>"),
+                ("m4-showcase-examples", "loomc check/run examples/*.lm"),
+            ]
+            if MILESTONE_ORDER.get(active_m, -1) < 4:
+                for cid, ep in m4_ids:
+                    cases.append(make_gated_case(run_dir, cid, feature, ep, "m4",
+                                                 f"M4 required, compiler reports {active_m}"))
+            else:
+                # 1. Map lifecycle
+                cmd = [str(loomc), "run", str(kv_cli)]
+                res = run_subprocess(cmd)
+                case = m4_begin(run_dir, "m4-map-lifecycle", feature,
+                                "loomc run examples/kv_cli.lm", cmd, res)
+                fails: list[str] = []
+                kv_demo_out = (
+                    "stored 2 entries\ncached: one\nfile roundtrip ok\nremoved: one\n"
+                    "disk delete ok\nalpha is gone\nsecond remove: None\nbeta = two\n"
+                    "persisted beta = two\n[kv] demo finished\n[kv] done"
+                )
+                m4_expect(fails, res, "demo", exit_code=0, stdout=kv_demo_out)
+                for ext in ("alpha", "beta"):
+                    (REPO_ROOT / "target" / f"kv_demo_store.{ext}.val").unlink(missing_ok=True)
+                seed_prefix = scratch_dir / "kv_map"
+                cmd = [str(loomc), "run", str(kv_cli), "--", str(seed_prefix), "seed"]
+                res = m4_step(run_dir, case, "seed", cmd)
+                m4_expect(fails, res, "seed", exit_code=0, stdout="host = localhost\nseeded 3 entries")
+                for ext, want in (("host", "localhost"), ("port", "8080"), ("mode", "readonly")):
+                    f = Path(f"{seed_prefix}.{ext}.val")
+                    if not f.is_file():
+                        fails.append(f"seed: missing {f.name}")
+                    elif f.read_text(encoding="utf-8") != want:
+                        fails.append(f"seed: {f.name} content mismatch")
+                cases.append(m4_finish(case, fails, "Map lifecycle demo and seed passed"))
+
+                # 2. Pool generational safety
+                cmd = [str(loomc), "run", str(graph_pool)]
+                res = run_subprocess(cmd, extra_env={"LOOM_TRACE_DROPS": "1"})
+                case = m4_begin(run_dir, "m4-pool-generational-safety", feature,
+                                "loomc run examples/graph_pool.lm", cmd, res)
+                fails = []
+                pool_out = (
+                    "walk cycle\n10\n20\n30\n10\n20\ncycle total\n90\n"
+                    "removed node 2 weight 20\nstale handle b: None\n"
+                    "stale handle b after slot reuse: None\nnew node 4 weight 40\n"
+                    "dangling edge stopped safely\n1\ngraph: done"
+                )
+                m4_expect(fails, res, "graph_pool", exit_code=0, stdout=pool_out)
+                if not has_compiler_panic(res) and res["exit_code"] == 0:
+                    ok_t, msg_t = m4_trace_summary_ok(res["stderr"])
+                    if not ok_t:
+                        fails.append(f"graph_pool trace: {msg_t}")
+                cases.append(m4_finish(case, fails,
+                                       "Pool generational safety and drop trace live=0 passed"))
+
+                # 3. Extern C FFI
+                cmd = [str(loomc), "run", "--link-c", str(ffi_helper), str(ffi_demo)]
+                res = run_subprocess(cmd, extra_env={"LOOM_TRACE_DROPS": "1"})
+                case = m4_begin(run_dir, "m4-extern-c-ffi", feature,
+                                "loomc run --link-c examples/ffi_helper.c examples/ffi_demo.lm",
+                                cmd, res)
+                fails = []
+                m4_expect(fails, res, "ffi run", exit_code=0, stdout="47\n9")
+                if not has_compiler_panic(res) and res["exit_code"] == 0:
+                    ok_t, msg_t = m4_trace_summary_ok(res["stderr"])
+                    if not ok_t:
+                        fails.append(f"ffi trace: {msg_t}")
+                ffi_bin = scratch_dir / f"ffi_demo{exe_suffix()}"
+                cmd = [str(loomc), "build", "--link-c", str(ffi_helper), str(ffi_demo),
+                       "-o", str(ffi_bin)]
+                res_b = m4_step(run_dir, case, "build_linked", cmd)
+                m4_expect(fails, res_b, "ffi build", exit_code=0)
+                if not ffi_bin.is_file():
+                    fails.append("ffi build: output binary missing")
+                else:
+                    res_r = m4_step(run_dir, case, "run_built", [str(ffi_bin)], cwd=scratch_dir)
+                    m4_expect(fails, res_r, "ffi built run", exit_code=0, stdout="47\n9")
+                unlinked_bin = scratch_dir / f"ffi_unlinked{exe_suffix()}"
+                cmd = [str(loomc), "build", str(ffi_demo), "-o", str(unlinked_bin)]
+                res_u = m4_step(run_dir, case, "build_without_link_c", cmd)
+                m4_expect(fails, res_u, "ffi unlinked", exit_code=2)
+                if "error" not in (res_u["stderr"] + res_u["stdout"]).lower():
+                    fails.append("ffi unlinked: missing linker error text")
+                if unlinked_bin.exists():
+                    fails.append("ffi unlinked: binary must not be created")
+                cases.append(m4_finish(case, fails,
+                                       "extern C FFI linked run/build and unlinked rejection passed"))
+
+                # 4. File I/O and args
+                prefix = scratch_dir / "kv_test"
+
+                def kv_cmd(*rest: str) -> list[str]:
+                    return [str(loomc), "run", str(kv_cli), "--", str(prefix), *rest]
+
+                cmd = kv_cmd("set", "greeting", "hello")
+                res = run_subprocess(cmd)
+                case = m4_begin(run_dir, "m4-file-io-and-args", feature,
+                                "loomc run examples/kv_cli.lm -- <scratch>/kv_test set/get/has/del",
+                                cmd, res)
+                fails = []
+                m4_expect(fails, res, "set", exit_code=0, stdout="ok")
+                val_file = Path(f"{prefix}.greeting.val")
+                if not val_file.is_file() or val_file.read_text(encoding="utf-8") != "hello":
+                    fails.append("set: greeting value file missing or wrong content")
+                for step_name, args_list, want in (
+                    ("get", ("get", "greeting"), "hello"),
+                    ("has", ("has", "greeting"), "true"),
+                    ("del", ("del", "greeting"), "deleted"),
+                    ("get_after_del", ("get", "greeting"), "(missing)"),
+                    ("has_after_del", ("has", "greeting"), "false"),
+                ):
+                    res = m4_step(run_dir, case, step_name, kv_cmd(*args_list))
+                    m4_expect(fails, res, step_name, exit_code=0, stdout=want)
+                res = m4_step(run_dir, case, "missing_operand", kv_cmd("set", "onlykey"))
+                m4_expect(fails, res, "missing_operand", exit_code=2)
+                if not res["stdout"].startswith("error:") or "usage:" not in res["stdout"]:
+                    fails.append("missing_operand: expected stdout error: followed by usage lines")
+                cases.append(m4_finish(case, fails, "file I/O, args, and usage errors passed"))
+
+                # 5. Formatter idempotence
+                fmt_case = scratch_dir / "fmt_case.lm"
+                shutil.copyfile(kv_cli, fmt_case)
+                cmd = [str(loomc), "fmt", str(fmt_case)]
+                res = run_subprocess(cmd)
+                case = m4_begin(run_dir, "m4-fmt-idempotent", feature,
+                                "loomc fmt [--check] <file.lm>", cmd, res)
+                fails = []
+                m4_expect(fails, res, "fmt1", exit_code=0)
+                res = m4_step(run_dir, case, "check_after_fmt1",
+                              [str(loomc), "fmt", "--check", str(fmt_case)])
+                m4_expect(fails, res, "check1", exit_code=0)
+                sha1 = hashlib.sha256(fmt_case.read_bytes()).hexdigest()
+                res = m4_step(run_dir, case, "fmt2", [str(loomc), "fmt", str(fmt_case)])
+                m4_expect(fails, res, "fmt2", exit_code=0)
+                sha2 = hashlib.sha256(fmt_case.read_bytes()).hexdigest()
+                if sha1 != sha2:
+                    fails.append("fmt: second pass changed bytes")
+                dirty = scratch_dir / "fmt_dirty.lm"
+                dirty.write_text("fn main(){print_int(1)}", encoding="utf-8")
+                res = m4_step(run_dir, case, "check_dirty",
+                              [str(loomc), "fmt", "--check", str(dirty)])
+                if has_compiler_panic(res) or res["timed_out"] or res["exit_code"] == 0:
+                    fails.append(f"check_dirty: expected non-zero exit, got {res['exit_code']}")
+                res = m4_step(run_dir, case, "fmt_dirty", [str(loomc), "fmt", str(dirty)])
+                m4_expect(fails, res, "fmt_dirty", exit_code=0)
+                res = m4_step(run_dir, case, "check_dirty_clean",
+                              [str(loomc), "fmt", "--check", str(dirty)])
+                m4_expect(fails, res, "check_dirty_clean", exit_code=0)
+                res = m4_step(run_dir, case, "run_dirty", [str(loomc), "run", str(dirty)])
+                m4_expect(fails, res, "run_dirty", exit_code=0, stdout="1")
+                for lm in sorted(examples_dir.glob("*.lm")):
+                    res = m4_step(run_dir, case, f"check_examples_{lm.stem}",
+                                  [str(loomc), "fmt", "--check", str(lm)])
+                    m4_expect(fails, res, f"check {lm.name}", exit_code=0)
+                cases.append(m4_finish(case, fails,
+                                       "formatter idempotence and --check modes passed"))
+
+                # 6. Test runner
+                cmd = [str(loomc), "test", str(math_tests)]
+                res = run_subprocess(cmd)
+                case = m4_begin(run_dir, "m4-test-runner", feature,
+                                "loomc test <file.lm>", cmd, res)
+                fails = []
+                m4_expect(fails, res, "math_tests", exit_code=0)
+                for tname in ("addition", "fibonacci sequence", "gcd of positive integers",
+                              "string equality and length", "vec push, index and length",
+                              "struct method"):
+                    if tname not in res["stdout"]:
+                        fails.append(f"math_tests: missing test name {tname!r}")
+                fail_tests = scratch_dir / "fail_tests.lm"
+                fail_tests.write_text('test "must fail" { assert(1 == 2) }\n', encoding="utf-8")
+                res = m4_step(run_dir, case, "failing_test",
+                              [str(loomc), "test", str(fail_tests)])
+                if has_compiler_panic(res) or res["timed_out"] or res["exit_code"] == 0:
+                    fails.append(f"failing_test: expected non-zero clean exit, got {res['exit_code']}")
+                if "must fail" not in (res["stdout"] + res["stderr"]):
+                    fails.append("failing_test: failing test name missing from output")
+                cases.append(m4_finish(case, fails,
+                                       "test runner passed six tests and failed a failing test"))
+
+                # 7. Showcase examples
+                cmd = [str(loomc), "check", str(pipeline)]
+                res = run_subprocess(cmd)
+                case = m4_begin(run_dir, "m4-showcase-examples", feature,
+                                "loomc check/run examples/*.lm", cmd, res)
+                fails = []
+                m4_expect(fails, res, "check concurrent_pipeline", exit_code=0)
+                for label, fx in (("check_kv_cli", kv_cli), ("check_graph_pool", graph_pool),
+                                  ("check_ffi_demo", ffi_demo)):
+                    res = m4_step(run_dir, case, label, [str(loomc), "check", str(fx)])
+                    m4_expect(fails, res, label, exit_code=0)
+                res = m4_step(run_dir, case, "test_math_tests",
+                              [str(loomc), "test", str(math_tests)])
+                m4_expect(fails, res, "test math_tests", exit_code=0)
+                res = m4_step(run_dir, case, "run_pipeline",
+                              [str(loomc), "run", str(pipeline)],
+                              extra_env={"LOOM_TRACE_DROPS": "1"})
+                m4_expect(fails, res, "run pipeline", exit_code=0,
+                          stdout="pipeline: alpha\npipeline: beta\npipeline: gamma\n272\npipeline: done")
+                if not res["stderr"].strip().endswith(
+                        "[loom-trace] summary allocs=21 drops=21 live=0"):
+                    fails.append("run pipeline: stderr missing allocs=21 drops=21 live=0 summary")
+                cases.append(m4_finish(case, fails,
+                                       "all showcase examples check, test, and run cleanly"))
+
     else:
         raise ValueError(f"unknown feature '{feature}'")
 
@@ -1932,7 +2224,7 @@ def make_stale_fingerprint_shim(scratch: Path, doctor_data: dict[str, Any]) -> P
         py_helper.write_text(
             "import sys\n"
             "if '--version' in sys.argv:\n"
-            "    print('loomc 0.4.0-m3 (rev fake, fp 0000000000000000)')\n"
+            "    print('loomc 1.0.0-m4 (rev fake, fp 0000000000000000)')\n"
             "elif 'doctor' in sys.argv:\n"
             f"    print({doc_json!r})\n",
             encoding="utf-8",
@@ -1945,7 +2237,7 @@ def make_stale_fingerprint_shim(scratch: Path, doctor_data: dict[str, Any]) -> P
             f"#!{sys.executable}\n"
             "import sys\n"
             "if '--version' in sys.argv:\n"
-            "    print('loomc 0.4.0-m3 (rev fake, fp 0000000000000000)')\n"
+            "    print('loomc 1.0.0-m4 (rev fake, fp 0000000000000000)')\n"
             "elif 'doctor' in sys.argv:\n"
             f"    print({doc_json!r})\n",
             encoding="utf-8",
@@ -2038,6 +2330,7 @@ def cmd_run_suite(args: argparse.Namespace) -> int:
             "types-and-errors",
             "concurrency-and-races",
             "c11-sanitizers-and-ub",
+            "tooling-and-stdlib",
         ]
 
     all_cases: list[dict[str, Any]] = []
@@ -2392,7 +2685,7 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
                     "run_id": target_dir.name,
                     "timestamp_utc": utc_now(),
                     "git_commit": doctor_data["git"]["commit"],
-                    "loomc_version": doctor_data["loomc_version"] or "0.4.0-m3",
+                    "loomc_version": doctor_data["loomc_version"] or "1.0.0-m4",
                     "milestone": milestone_val,
                     "status": "PASS",
                     "doctor_artifact": "doctor.json",
@@ -2546,6 +2839,7 @@ def build_parser() -> argparse.ArgumentParser:
         "types-and-errors",
         "concurrency-and-races",
         "c11-sanitizers-and-ub",
+        "tooling-and-stdlib",
     ])
     p_feat.add_argument("--milestone", choices=["m0", "m1", "m2", "m3", "m4", "all"], default=None)
     p_feat.add_argument("--run-id", default=None)

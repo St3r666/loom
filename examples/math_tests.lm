@@ -83,8 +83,14 @@ test "vec push, index and length" {
 }
 
 test "struct method" {
-    let p = Point { x: -3, y: 4 }
+    let p = Point {
+        x: -3,
+        y: 4
+    }
     assert(p.manhattan() == 7)
-    let origin = Point { x: 0, y: 0 }
+    let origin = Point {
+        x: 0,
+        y: 0
+    }
     assert(origin.manhattan() == 0)
 }

@@ -9,11 +9,11 @@ This skill verifies the Loom compiler (`loomc`) and the native binaries it compi
 
 ## Coverage and honesty contract
 
-- **Verified surface:** `loomc` CLI (`--version`, `doctor`, `check`, `emit-c`, `build`, `run`), emitted C11 source, and native compiled executables.
-- **Covered compiler paths:** `crates/loomc/build.rs`, `crates/loomc/Cargo.toml`, `crates/loomc/src/main.rs`, `ast.rs`, `lexer.rs`, `parser.rs`, `checker.rs`, `codegen.rs`, `concurrency.rs`, `toolchain.rs`, `specialize.rs`, and `docs/SPEC.md`.
-- **Active milestone:** `M3` (`loomc 0.4.0-m3` includes implicit interfaces (`interface`, static `[T: Iface]` bounds, non-escaping fat-pointer dispatch, `E0303`) and structured concurrency (`scope`, `spawn`, `chan[T]`, `select`, `E0401`, TSan/ASan-checked C11 runtime) alongside M0 `CLI`/`BoxInt`, M1 structs/methods/drops/`defer`/`String`/`Vec[T]`, and M2 `enum`/`match`/`Option`/`Result`/`?`/generics, all lowering to strict C11 with source-fingerprint build identity).
-- **Precondition-gated milestones:** `M4` (`fmt`, `test`, `extern "C"`, `Pool`/`Id`).
-- **Sync commit:** `dd67b97a3ca365ade095bc74bc9dace5ff7d1246` (update to the verified compiler commit SHA immediately after proving a change against the covered compiler paths).
+- **Verified surface:** `loomc` CLI (`--version`, `doctor`, `check`, `emit-c`, `build`, `run`, `fmt`, `test`), emitted C11 source, and native compiled executables.
+- **Covered compiler paths:** `crates/loomc/build.rs`, `crates/loomc/Cargo.toml`, `crates/loomc/src/main.rs`, `ast.rs`, `lexer.rs`, `parser.rs`, `checker.rs`, `codegen.rs`, `concurrency.rs`, `toolchain.rs`, `specialize.rs`, `stdlib.rs`, `fmt.rs`, `test_runner.rs`, and `docs/SPEC.md`.
+- **Active milestone:** `M4` (`loomc 1.0.0-m4` includes `Map[K, V]`, generational `Pool[T]`/`Id[T]`, `extern "C"` FFI with `--link-c`, CLI args (`args_len`/`args_get`), `file_read`/`file_write`, `assert`, `int_to_string`, `loomc fmt [--check]`, and `loomc test` alongside M0 `CLI`/`BoxInt`, M1 structs/methods/drops/`defer`/`String`/`Vec[T]`, M2 `enum`/`match`/`Option`/`Result`/`?`/generics, and M3 implicit interfaces plus structured concurrency, all lowering to strict C11 with source-fingerprint build identity).
+- **Precondition-gated milestones:** none (`M0`–`M4` are implemented; a build reporting a lower milestone gates newer cases as `UNMET_PRECONDITION`).
+- **Sync commit:** `8a13cf86f37eaf32c25042f74bd83ca158ec83db` (update to the verified compiler commit SHA immediately after proving a change against the covered compiler paths).
 
 Every verification case ends in one of four explicit statuses:
 
@@ -71,12 +71,13 @@ python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature compile-and
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature memory-safety-mvs --run-id <run-id>
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature types-and-errors --run-id <run-id>
 python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature c11-sanitizers-and-ub --run-id <run-id>
+python .cursor/skills/verify-loom/scripts/loom_verify.py run-feature tooling-and-stdlib --run-id <run-id>
 ```
 
-Run the full milestone suite (defaults to the active compiler milestone reported by `doctor`, currently `m3`):
+Run the full milestone suite (defaults to the active compiler milestone reported by `doctor`, currently `m4`; use `--milestone all` to run every M0–M4 case):
 
 ```powershell
-python .cursor/skills/verify-loom/scripts/loom_verify.py run-suite --milestone m3 --run-id <run-id>
+python .cursor/skills/verify-loom/scripts/loom_verify.py run-suite --milestone all --run-id <run-id>
 ```
 
 Run the 11-probe negative-control meta-check to prove the verifier fails on broken oracles, schema-incomplete manifests, path-escaping artifacts, PASS oracle contradictions, failed doctor prerequisites, unhashable enum values, omitted drops, and newer-mtime stale binaries:
@@ -93,6 +94,7 @@ Inspect `features/README.md` for the complete list of mapped features, sub-featu
 - [Types and errors](./features/types-and-errors.md)
 - [Concurrency and races](./features/concurrency-and-races.md)
 - [C11 sanitizers and UB](./features/c11-sanitizers-and-ub.md)
+- [Tooling and stdlib](./features/tooling-and-stdlib.md)
 
 ## Evidence
 
@@ -145,4 +147,4 @@ Run `cleanup <run-id>` after failed runs as well so temporary `.c`, `.obj`, and 
 
 ## Maintenance
 
-When implementing `M3`–`M4` features or changing `docs/SPEC.md` or `crates/loomc/`, update the feature map and `scripts/loom_verify.py` fixtures/cases, re-prove end-to-end, promote newly implemented gated journeys from `UNMET_PRECONDITION` to active fixtures without weakening any journey, and advance `Sync commit` to the verified compiler commit SHA.
+When changing `docs/SPEC.md`, `crates/loomc/`, or `examples/`, update the feature map and `scripts/loom_verify.py` fixtures/cases, re-prove end-to-end with `run-suite --milestone all` and `self-check-negative`, keep gated journeys honest without weakening any journey, and advance `Sync commit` to the verified compiler commit SHA.

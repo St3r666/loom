@@ -20,4 +20,4 @@ Every compiler diagnostic carries one stable code from this table. Verification 
 | `E0302` | ADTs | Unreachable `match` arm. | M2 |
 | `E0303` | Interfaces | Type does not satisfy required implicit `interface`. | M3 |
 | `E0401` | Concurrency | Illegal borrow capture in `spawn` or non-owned send across `chan`. | M3 |
-| `E0501` | Milestone Gate | Recognized syntax from a planned milestone not implemented in the active compiler build (M1 implements `struct`/`impl`/`defer`/`for`/`String`/`Vec`; `enum`, `match`, `interface`, `scope`, `spawn`, `chan`, `select`, `extern` remain gated). | M0 |
+| `E0501` | Milestone Gate | Reserved post-v1 keyword `async` encountered by the compiler (M0–M4 language features, including `extern "C"`, are implemented). | M0 |
