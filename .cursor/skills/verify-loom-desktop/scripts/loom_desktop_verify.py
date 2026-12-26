@@ -7000,7 +7000,21 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
 
     # Probe 6: PASS manifest with unready doctor OR internally forged/dirty doctor.json.
     unready_dir = probes_root / "pass-unready-doctor"
-    _write_synthetic_bundle(unready_dir, doctor_data)
+    # The host toolchain is now m5-ready, so build an explicit consistent m4 (unready) doctor fixture.
+    unready_doc = copy.deepcopy(m5_ready_doc)
+    unready_doc["m5_compiler_ready"] = False
+    unready_doc["active_milestone"] = "m4"
+    unready_doc["loomc_version"] = re.sub(
+        r"-m5\b", "-m4", str(unready_doc.get("loomc_version", "loomc 1.0.0-m4"))
+    )
+    if isinstance(unready_doc.get("loomc_doctor"), dict):
+        unready_doc["loomc_doctor"]["milestone"] = "m4"
+        unready_doc["loomc_doctor"]["ok"] = True
+        if "version" in unready_doc["loomc_doctor"]:
+            unready_doc["loomc_doctor"]["version"] = re.sub(
+                r"-m5\b", "-m4", str(unready_doc["loomc_doctor"]["version"])
+            )
+    _write_synthetic_bundle(unready_dir, unready_doc)
     ok_unready, errs_unready = validate_evidence_dir(unready_dir)
 
     forged_doc = copy.deepcopy(m5_ready_doc)
