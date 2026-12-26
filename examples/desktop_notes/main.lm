@@ -1,0 +1,420 @@
+// main.lm - Loom Notes showcase desktop app root module.
+//
+// Build: loomc build --runtime webview2 --runtime headless-rpc examples/desktop_notes -o desktop_notes
+// Run:   desktop_notes [--headless-rpc] [--data-dir <dir>] [--devtools-port <port>] [--asset-root <dir>]
+
+import "notes"
+import "search"
+import "export"
+
+// No stderr builtin exists yet; libc perror writes the message to stderr.
+extern "C" {
+    fn perror(message: String);
+}
+
+struct Options {
+    headless_rpc: bool,
+    data_dir: String,
+    asset_root: String,
+    devtools_port: int,
+    rpc_timeout_ms: int,
+}
+
+fn report_error(message: String) {
+    perror(message)
+}
+
+fn directory_of(path: String) -> String {
+    let normalized = path.replace("\\", "/")
+    let parts = normalized.split("/")
+    let count = parts.len()
+    if count <= 1 {
+        return "."
+    }
+    var rebuilt = ""
+    var i = 0
+    while i < count - 1 {
+        if i > 0 {
+            rebuilt = rebuilt + "/"
+        }
+        rebuilt = rebuilt + parts[i]
+        i = i + 1
+    }
+    if rebuilt.is_empty() {
+        return "/"
+    }
+    return rebuilt
+}
+
+fn resolve_asset_root() -> String {
+    if fs_is_dir("assets") {
+        return "assets"
+    }
+    let exe_dir = directory_of(args_get(0))
+    if exe_dir != "." {
+        let near_exe = exe_dir + "/assets"
+        if fs_is_dir(near_exe) {
+            return near_exe
+        }
+    }
+    if fs_is_dir("examples/desktop_notes/assets") {
+        return "examples/desktop_notes/assets"
+    }
+    return "assets"
+}
+
+fn parse_args() -> Result[Options, String] {
+    var headless = false
+    var data_dir = "desktop_notes_data"
+    var asset_root = ""
+    var devtools_port = 0
+    let total = args_len()
+    var i = 1
+    while i < total {
+        let arg = args_get(i)
+        if arg == "--headless-rpc" {
+            headless = true
+            i = i + 1
+        } else if arg == "--data-dir" {
+            if i + 1 >= total {
+                return Err("missing value for --data-dir")
+            }
+            data_dir = args_get(i + 1)
+            i = i + 2
+        } else if arg == "--devtools-port" {
+            if i + 1 >= total {
+                return Err("missing value for --devtools-port")
+            }
+            let port_text = args_get(i + 1)
+            match parse_int(port_text) {
+                Ok(port) => {
+                    if port < 1024 || port > 65535 {
+                        return Err("devtools port out of range")
+                    }
+                    devtools_port = port
+                },
+                Err(_) => {
+                    return Err("devtools port out of range")
+                },
+            }
+            i = i + 2
+        } else if arg == "--asset-root" {
+            if i + 1 >= total {
+                return Err("missing value for --asset-root")
+            }
+            asset_root = args_get(i + 1)
+            i = i + 2
+        } else {
+            return Err("unknown argument: " + arg)
+        }
+    }
+    if asset_root.is_empty() {
+        asset_root = resolve_asset_root()
+    }
+    var timeout = 0
+    if headless {
+        timeout = 10000
+    }
+    return Ok(Options {
+        headless_rpc: headless,
+        data_dir: data_dir,
+        asset_root: asset_root,
+        devtools_port: devtools_port,
+        rpc_timeout_ms: timeout,
+    })
+}
+
+fn param_string(params: JsonValue, key: String) -> Result[String, String] {
+    match json_get(params, key) {
+        Some(value) => {
+            match json_as_string(value) {
+                Some(text) => {
+                    return Ok(text)
+                },
+                None => {
+                    return Err("field '" + key + "' must be a string")
+                },
+            }
+        },
+        None => {
+            return Err("missing field '" + key + "'")
+        },
+    }
+}
+
+fn param_int(params: JsonValue, key: String) -> Result[int, String] {
+    match json_get(params, key) {
+        Some(value) => {
+            match json_as_int(value) {
+                Some(number) => {
+                    return Ok(number)
+                },
+                None => {
+                    return Err("field '" + key + "' must be an integer")
+                },
+            }
+        },
+        None => {
+            return Err("missing field '" + key + "'")
+        },
+    }
+}
+
+fn ok_json(request_id: int, result: sink JsonValue) -> RpcResponse {
+    return RpcResponse {
+        id: request_id,
+        ok: true,
+        result: result,
+        error: "",
+    }
+}
+
+fn err_json(request_id: int, message: sink String) -> RpcResponse {
+    return RpcResponse {
+        id: request_id,
+        ok: false,
+        result: JsonValue.Null,
+        error: message,
+    }
+}
+
+fn run_export_worker(jobs: chan[export.ExportJob], done: chan[String]) {
+    while true {
+        match jobs.recv() {
+            Some(job) => {
+                let payload = export.format_export_json(job.notes)
+                let target = job.data_dir + "/export.json"
+                match file_write(target, payload) {
+                    Ok(_) => {
+                        done.send("export.json")
+                    },
+                    Err(_) => {},
+                }
+            },
+            None => {
+                break
+            },
+        }
+    }
+}
+
+fn handle_request(
+request_id: int,
+method: String,
+params: JsonValue,
+data_dir: String,
+note_store: inout Vec[notes.Note],
+export_jobs: chan[export.ExportJob],
+export_done: chan[String],
+export_in_flight: inout bool,
+export_completed: inout bool,
+export_path: inout String,) -> RpcResponse {
+    if method == "notes.list" {
+        let sorted = notes.sort_notes_by_id(note_store)
+        return ok_json(request_id, notes.notes_to_list_json(sorted))
+    }
+    if method == "notes.create" {
+        let title = match param_string(params, "title") {
+            Ok(value) => value,
+            Err(message) => {
+                return err_json(request_id, move message)
+            },
+        }
+        let body = match param_string(params, "body") {
+            Ok(value) => value,
+            Err(message) => {
+                return err_json(request_id, move message)
+            },
+        }
+        let now = time_unix_ms()
+        let created_id = notes.add_note(inout note_store, title, body, now)
+        match notes.save_notes(data_dir, note_store) {
+            Ok(_) => {
+                return ok_json(request_id, notes.json_single("id", JsonValue.Int(created_id)))
+            },
+            Err(_) => {
+                return err_json(request_id, "failed to save notes")
+            },
+        }
+    }
+    if method == "notes.update" {
+        let id = match param_int(params, "id") {
+            Ok(value) => value,
+            Err(message) => {
+                return err_json(request_id, move message)
+            },
+        }
+        let title = match param_string(params, "title") {
+            Ok(value) => value,
+            Err(message) => {
+                return err_json(request_id, move message)
+            },
+        }
+        let body = match param_string(params, "body") {
+            Ok(value) => value,
+            Err(message) => {
+                return err_json(request_id, move message)
+            },
+        }
+        let now = time_unix_ms()
+        if !notes.update_note(inout note_store, id, title, body, now) {
+            return err_json(request_id, "note not found")
+        }
+        match notes.save_notes(data_dir, note_store) {
+            Ok(_) => {
+                return ok_json(request_id, notes.json_single("updated", JsonValue.Bool(true)))
+            },
+            Err(_) => {
+                return err_json(request_id, "failed to save notes")
+            },
+        }
+    }
+    if method == "notes.delete" {
+        let id = match param_int(params, "id") {
+            Ok(value) => value,
+            Err(message) => {
+                return err_json(request_id, move message)
+            },
+        }
+        if !notes.delete_note(inout note_store, id) {
+            return err_json(request_id, "note not found")
+        }
+        match notes.save_notes(data_dir, note_store) {
+            Ok(_) => {
+                return ok_json(request_id, notes.json_single("deleted", JsonValue.Bool(true)))
+            },
+            Err(_) => {
+                return err_json(request_id, "failed to save notes")
+            },
+        }
+    }
+    if method == "notes.search" {
+        let query = match param_string(params, "query") {
+            Ok(value) => value,
+            Err(message) => {
+                return err_json(request_id, move message)
+            },
+        }
+        let found = search.filter_notes(note_store, query)
+        var entries = Vec[JsonEntry].new()
+        entries.push(notes.json_entry("results", notes.notes_to_json_array(found)))
+        return ok_json(request_id, JsonValue.Obj(move entries))
+    }
+    if method == "export.start" {
+        let job = export.ExportJob {
+            data_dir: data_dir.clone(),
+            notes: notes.clone_notes(note_store),
+        }
+        if export_jobs.send(move job) {
+            export_in_flight = true
+            export_completed = false
+            export_path = ""
+        }
+        return ok_json(request_id, notes.json_single("started", JsonValue.Bool(true)))
+    }
+    if method == "export.status" {
+        select {
+            p = export_done.recv() => {
+                match p {
+                    Some(done_file) => {
+                        export_path = done_file
+                        export_completed = true
+                        export_in_flight = false
+                    },
+                    None => {},
+                }
+            },
+            default => {},
+        }
+        var entries = Vec[JsonEntry].new()
+        entries.push(notes.json_entry("done", JsonValue.Bool(export_completed)))
+        entries.push(notes.json_entry("path", JsonValue.Str(export_path.clone())))
+        return ok_json(request_id, JsonValue.Obj(move entries))
+    }
+    if method == "app.version" {
+        return ok_json(request_id, notes.json_single("version", JsonValue.Str("m5-desktop-notes")))
+    }
+    return err_json(request_id, "unknown method: " + method)
+}
+
+fn serve(app: sink DesktopApp, data_dir: String) -> int {
+    defer app.close()
+    var note_store = notes.load_notes(data_dir)
+    let export_jobs = chan[export.ExportJob](8)
+    let export_done = chan[String](4)
+    var export_in_flight = false
+    var export_completed = false
+    var export_path = ""
+    scope |s| {
+        s.spawn(|| {
+            run_export_worker(export_jobs, export_done)
+        })
+        while true {
+            match app.next_request() {
+                Some(req) => {
+                    let request_id = req.id
+                    let method = req.method
+                    let params = req.params
+                    let resp = handle_request(
+                    request_id,
+                    method,
+                    params,
+                    data_dir,
+                    inout note_store,
+                    export_jobs,
+                    export_done,
+                    inout export_in_flight,
+                    inout export_completed,
+                    inout export_path,)
+                    app.reply(move resp)
+                },
+                None => {
+                    break
+                },
+            }
+        }
+    }
+    return 0
+}
+
+fn run_app(options: Options) -> int {
+    let data_dir = options.data_dir.clone()
+    match fs_mkdir_all(data_dir) {
+        Ok(_) => {},
+        Err(message) => {
+            report_error(message)
+            return 1
+        },
+    }
+    let cfg = DesktopConfig {
+        title: "Loom Notes",
+        asset_root: options.asset_root.clone(),
+        entry: "index.html",
+        width: 1024,
+        height: 700,
+        devtools_port: options.devtools_port,
+        headless_rpc: options.headless_rpc,
+        rpc_timeout_ms: options.rpc_timeout_ms,
+    }
+    match desktop_start(move cfg) {
+        Ok(app) => {
+            return serve(move app, data_dir)
+        },
+        Err(message) => {
+            report_error(message)
+            return 1
+        },
+    }
+}
+
+fn main() -> int {
+    match parse_args() {
+        Ok(options) => {
+            return run_app(options)
+        },
+        Err(message) => {
+            report_error(message)
+            return 1
+        },
+    }
+}

@@ -1,0 +1,20 @@
+// export.lm - export job payload and deterministic export.json formatting.
+
+import "notes"
+
+pub struct ExportJob {
+    data_dir: String,
+    notes: Vec[notes.Note],
+}
+
+pub fn note_count(items: Vec[notes.Note]) -> int {
+    return items.len()
+}
+
+pub fn format_export_json(items: Vec[notes.Note]) -> String {
+    var entries = Vec[JsonEntry].new()
+    entries.push(notes.json_entry("count", JsonValue.Int(note_count(items))))
+    entries.push(notes.json_entry("notes", notes.notes_to_json_array(items)))
+    entries.push(notes.json_entry("version", JsonValue.Str("m5-desktop-notes")))
+    return json_stringify(JsonValue.Obj(move entries))
+}

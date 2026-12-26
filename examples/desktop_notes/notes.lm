@@ -1,0 +1,262 @@
+// notes.lm - persistent note store for the Loom Notes showcase app.
+//
+// notes.json holds {"notes":[{body,id,title,updated_ms}, ...]} sorted by id.
+// json_stringify sorts object keys, so the file bytes are deterministic.
+
+pub struct Note {
+    id: int,
+    title: String,
+    body: String,
+    updated_ms: int,
+}
+
+pub fn notes_file(data_dir: String) -> String {
+    return data_dir + "/notes.json"
+}
+
+pub fn json_entry(key: String, value: sink JsonValue) -> JsonEntry {
+    return JsonEntry {
+        key: key.clone(),
+        value: value,
+    }
+}
+
+pub fn json_single(key: String, value: sink JsonValue) -> JsonValue {
+    var entries = Vec[JsonEntry].new()
+    entries.push(json_entry(key, move value))
+    return JsonValue.Obj(move entries)
+}
+
+pub fn clone_note(note: Note) -> Note {
+    return Note {
+        id: note.id,
+        title: note.title.clone(),
+        body: note.body.clone(),
+        updated_ms: note.updated_ms,
+    }
+}
+
+pub fn clone_notes(items: Vec[Note]) -> Vec[Note] {
+    var copy = Vec[Note].new()
+    for item in items {
+        copy.push(clone_note(item))
+    }
+    return copy
+}
+
+fn next_id(items: Vec[Note]) -> int {
+    var highest = 0
+    for item in items {
+        if item.id > highest {
+            highest = item.id
+        }
+    }
+    return highest + 1
+}
+
+fn find_index(items: Vec[Note], id: int) -> int {
+    var i = 0
+    while i < items.len() {
+        if items[i].id == id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn sort_notes_by_id(items: Vec[Note]) -> Vec[Note] {
+    var sorted = Vec[Note].new()
+    for item in items {
+        var rebuilt = Vec[Note].new()
+        var placed = false
+        for current in sorted {
+            if !placed && item.id < current.id {
+                rebuilt.push(clone_note(item))
+                placed = true
+            }
+            rebuilt.push(clone_note(current))
+        }
+        if !placed {
+            rebuilt.push(clone_note(item))
+        }
+        sorted = rebuilt
+    }
+    return sorted
+}
+
+fn note_to_json(note: Note) -> JsonValue {
+    var entries = Vec[JsonEntry].new()
+    entries.push(json_entry("id", JsonValue.Int(note.id)))
+    entries.push(json_entry("title", JsonValue.Str(note.title.clone())))
+    entries.push(json_entry("body", JsonValue.Str(note.body.clone())))
+    entries.push(json_entry("updated_ms", JsonValue.Int(note.updated_ms)))
+    return JsonValue.Obj(move entries)
+}
+
+pub fn notes_to_json_array(items: Vec[Note]) -> JsonValue {
+    var values = Vec[JsonValue].new()
+    for item in items {
+        values.push(note_to_json(item))
+    }
+    return JsonValue.Arr(move values)
+}
+
+pub fn notes_to_list_json(items: Vec[Note]) -> JsonValue {
+    var entries = Vec[JsonEntry].new()
+    entries.push(json_entry("notes", notes_to_json_array(items)))
+    return JsonValue.Obj(move entries)
+}
+
+fn json_int_field(value: JsonValue, key: String) -> Option[int] {
+    match json_get(value, key) {
+        Some(found) => {
+            return json_as_int(found)
+        },
+        None => {
+            return None
+        },
+    }
+}
+
+fn json_string_field(value: JsonValue, key: String) -> Option[String] {
+    match json_get(value, key) {
+        Some(found) => {
+            return json_as_string(found)
+        },
+        None => {
+            return None
+        },
+    }
+}
+
+fn note_from_json(value: JsonValue) -> Option[Note] {
+    match json_int_field(value, "id") {
+        Some(id) => {
+            match json_string_field(value, "title") {
+                Some(title) => {
+                    match json_string_field(value, "body") {
+                        Some(body) => {
+                            match json_int_field(value, "updated_ms") {
+                                Some(updated_ms) => {
+                                    return Some(Note {
+                                        id: id,
+                                        title: title,
+                                        body: body,
+                                        updated_ms: updated_ms,
+                                    })
+                                },
+                                None => {
+                                    return None
+                                },
+                            }
+                        },
+                        None => {
+                            return None
+                        },
+                    }
+                },
+                None => {
+                    return None
+                },
+            }
+        },
+        None => {
+            return None
+        },
+    }
+}
+
+pub fn add_note(store: inout Vec[Note], title: String, body: String, updated_ms: int) -> int {
+    let id = next_id(store)
+    store.push(Note {
+        id: id,
+        title: title.clone(),
+        body: body.clone(),
+        updated_ms: updated_ms,
+    })
+    return id
+}
+
+pub fn update_note(store: inout Vec[Note], id: int, title: String, body: String, updated_ms: int) -> bool {
+    let index = find_index(store, id)
+    if index < 0 {
+        return false
+    }
+    store[index] = Note {
+        id: id,
+        title: title.clone(),
+        body: body.clone(),
+        updated_ms: updated_ms,
+    }
+    return true
+}
+
+pub fn delete_note(store: inout Vec[Note], id: int) -> bool {
+    let index = find_index(store, id)
+    if index < 0 {
+        return false
+    }
+    var remaining = Vec[Note].new()
+    var i = 0
+    while i < store.len() {
+        if i != index {
+            remaining.push(clone_note(store[i]))
+        }
+        i = i + 1
+    }
+    store = remaining
+    return true
+}
+
+pub fn save_notes(data_dir: String, items: Vec[Note]) -> Result[(), String] {
+    let target = notes_file(data_dir)
+    let payload = json_stringify(notes_to_list_json(items))
+    match file_write(target, payload) {
+        Ok(_) => {
+            return Ok(())
+        },
+        Err(_) => {
+            return Err("failed to save notes")
+        },
+    }
+}
+
+pub fn load_notes(data_dir: String) -> Vec[Note] {
+    var loaded = Vec[Note].new()
+    let target = notes_file(data_dir)
+    if !fs_exists(target) {
+        return loaded
+    }
+    let content = match file_read(target) {
+        Ok(text) => text,
+        Err(_) => {
+            return loaded
+        },
+    }
+    let root = match json_parse(content) {
+        Ok(value) => value,
+        Err(_) => {
+            return loaded
+        },
+    }
+    match json_get(root, "notes") {
+        Some(notes_value) => {
+            match json_as_array(notes_value) {
+                Some(entries) => {
+                    for entry in entries {
+                        match note_from_json(entry) {
+                            Some(note) => {
+                                loaded.push(move note)
+                            },
+                            None => {},
+                        }
+                    }
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    return sort_notes_by_id(loaded)
+}
