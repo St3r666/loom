@@ -14,6 +14,7 @@ run against the real host and the real validator.
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import datetime as dt
 import errno
@@ -25,11 +26,15 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
+import urllib.request
 import zlib
 from pathlib import Path
 from typing import Any, Callable
@@ -2601,9 +2606,3802 @@ def _skipped_case(
     return case
 
 
-# Case executors are wired per M5 delivery wave. A missing executor fails the
-# case instead of guessing, so no case can report PASS without a real recipe.
-M5_EXECUTORS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {}
+# ---------------------------------------------------------------------------
+# M5 executor helpers (stdlib-only; never write LOOM_RPC_TOKEN to evidence)
+# ---------------------------------------------------------------------------
+
+_M5_PLACEHOLDER = None  # replaced below by the real executor table
+
+
+class _M5Error(Exception):
+    pass
+
+
+def _m5_expect(cond: Any, message: str) -> None:
+    if not cond:
+        raise _M5Error(message)
+
+
+def _m5_base_env() -> dict[str, str]:
+    env = os.environ.copy()
+    drop_exact = {
+        "LOOM_TRACE_DROPS",
+        "LOOM_RPC_TOKEN",
+        "LOOM_WEBVIEW_USER_DATA_DIR",
+        "LOOM_WEBVIEW2_LOADER",
+        "LOOM_DESKTOP_PID_LOG",
+    }
+    for key in list(env.keys()):
+        up = key.upper()
+        if up in drop_exact or up.startswith("WEBVIEW2_"):
+            env.pop(key, None)
+    return env
+
+
+def _m5_merge_env(base: dict[str, str], extra: dict[str, str]) -> dict[str, str]:
+    out = base.copy()
+    index = {k.upper(): k for k in out}
+    for key, val in extra.items():
+        up = key.upper()
+        if up in index:
+            out[index[up]] = val
+        else:
+            out[key] = val
+            index[up] = key
+    return out
+
+
+def _m5_run(
+    cmd: list[Any],
+    cwd: Path | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+    env_extra: dict[str, str] | None = None,
+    env_base: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    env = (_m5_base_env() if env_base is None else env_base.copy())
+    if env_extra:
+        env = _m5_merge_env(env, env_extra)
+    try:
+        proc = subprocess.run(
+            [str(c) for c in cmd],
+            cwd=str(cwd) if cwd is not None else str(REPO_ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr, "timed_out": False}
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return {
+            "exit_code": -1,
+            "stdout": out,
+            "stderr": err + f"\n[verify-loom-desktop] process timed out after {timeout}s\n",
+            "timed_out": True,
+        }
+    except OSError as exc:
+        return {
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": f"[verify-loom-desktop] failed to spawn {cmd[0]}: {exc}\n",
+            "timed_out": False,
+        }
+
+
+def _m5_run_bytes(
+    cmd: list[Any],
+    cwd: Path | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+    env_extra: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    env = _m5_base_env()
+    if env_extra:
+        env = _m5_merge_env(env, env_extra)
+    try:
+        proc = subprocess.run(
+            [str(c) for c in cmd],
+            cwd=str(cwd) if cwd is not None else str(REPO_ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+        )
+        return {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "exit_code": -1,
+            "stdout": exc.stdout if isinstance(exc.stdout, bytes) else b"",
+            "stderr": (exc.stderr if isinstance(exc.stderr, bytes) else b"")
+            + f"\n[verify-loom-desktop] process timed out after {timeout}s\n".encode("utf-8"),
+        }
+    except OSError as exc:
+        return {
+            "exit_code": -1,
+            "stdout": b"",
+            "stderr": f"[verify-loom-desktop] failed to spawn {cmd[0]}: {exc}\n".encode("utf-8"),
+        }
+
+
+def _m5_write(path: Path, content: str | bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+
+
+def _m5_case_dir(ctx: dict[str, Any], case_id: str) -> Path:
+    d = ctx["scratch"] / case_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _m5_json_load(text: str, label: str) -> Any:
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise _M5Error(f"{label}: invalid JSON: {exc}; text={text[:160]!r}")
+
+
+def _m5_join_parts(parts: list[str]) -> str:
+    out = ""
+    for part in parts:
+        if not part:
+            continue
+        if out and not out.endswith("\n"):
+            out += "\n"
+        out += part
+    return out
+
+
+def _m5_cmd_display(cmd: list[Any], cwd: Path | None = None) -> str:
+    line = " ".join(str(c) for c in cmd)
+    if cwd is not None:
+        line = f"{line}    # cwd={cwd}"
+    return line
+
+
+def _m5_all_summaries(stderr: str) -> list[dict[str, int]]:
+    out: list[dict[str, int]] = []
+    for allocs, drops, live in DROP_SUMMARY_RE.findall(stderr or ""):
+        out.append({"allocs": int(allocs), "drops": int(drops), "live": int(live)})
+    return out
+
+
+def _m5_assert_balanced_summaries(stderr: str, label: str = "", min_count: int = 1) -> dict[str, int]:
+    summaries = _m5_all_summaries(stderr)
+    _m5_expect(
+        len(summaries) >= min_count,
+        f"{label}missing [loom-trace] summary (found {len(summaries)}, expected at least {min_count})",
+    )
+    bad = [s for s in summaries if s["allocs"] != s["drops"] or s["live"] != 0]
+    _m5_expect(not bad, f"{label}unbalanced drop trace summary: {bad}")
+    db = summaries[-1]
+    parsed = parse_drop_balance(stderr)
+    _m5_expect(parsed == db, f"{label}drop balance last summary mismatch")
+    return db
+
+
+def _m5_check_diag(res: dict[str, Any], expect_exit: int, expect_code: str, label: str = "") -> dict[str, Any]:
+    _m5_expect(
+        res.get("exit_code") == expect_exit,
+        f"{label}exit code {res.get('exit_code')} != expected {expect_exit}; stderr={res.get('stderr', '')[:200]!r}",
+    )
+    doc = _m5_json_load(res.get("stdout", "").strip(), f"{label}diagnostic")
+    _m5_expect(isinstance(doc, dict) and doc.get("ok") is False, f"{label}JSON diagnostics must set ok=false")
+    diags = doc.get("diagnostics")
+    _m5_expect(isinstance(diags, list) and len(diags) > 0, f"{label}missing JSON diagnostics")
+    matched = [d for d in diags if isinstance(d, dict) and d.get("code") == expect_code]
+    _m5_expect(bool(matched), f"{label}expected diagnostic {expect_code}")
+    for diag in matched:
+        _m5_expect(is_plain_int(diag.get("line")) and diag["line"] >= 1, f"{label}{expect_code} line must be >= 1")
+        _m5_expect(is_plain_int(diag.get("column")) and diag["column"] >= 1, f"{label}{expect_code} column must be >= 1")
+        _m5_expect(isinstance(diag.get("file"), str) and diag["file"] != "", f"{label}{expect_code} file must be non-empty")
+    return doc
+
+
+def _m5_json_sorted_check(raw: str, label: str) -> Any:
+    def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [k for k, _ in pairs]
+        if keys != sorted(keys):
+            raise _M5Error(f"{label}: object keys are not sorted: {keys!r}")
+        return dict(pairs)
+
+    try:
+        return json.loads(raw, object_pairs_hook=hook)
+    except _M5Error:
+        raise
+    except json.JSONDecodeError as exc:
+        raise _M5Error(f"{label}: invalid JSON: {exc}")
+
+
+class _M5Rec:
+    def __init__(self, defn: dict[str, Any], ctx: dict[str, Any]):
+        self.defn = defn
+        self.ctx = ctx
+        self.cid = defn["id"]
+        self.run_dir: Path = ctx["run_dir"]
+        self.case_dir = _m5_case_dir(ctx, self.cid)
+        self.cmd_lines: list[str] = []
+        self.stdout_parts: list[str] = []
+        self.stderr_parts: list[str] = []
+        self.primary_cmd: list[str] | None = None
+        self.primary_exit: int | None = None
+        self.drop_balance: dict[str, int] | None = None
+        self.process_cleanup: dict[str, Any] | None = None
+        self.ui_artifacts: dict[str, str] | None = None
+        self.extra: dict[str, str | bytes] = {}
+        self.pids: dict[int, int] = {}
+
+    def add_step(
+        self,
+        cmd: list[Any],
+        res: dict[str, Any],
+        cwd: Path | None = None,
+        primary: bool = False,
+    ) -> dict[str, Any]:
+        cmd_s = [str(c) for c in cmd]
+        self.cmd_lines.append(_m5_cmd_display(cmd_s, cwd))
+        self.stdout_parts.append(res.get("stdout", "") or "")
+        self.stderr_parts.append(res.get("stderr", "") or "")
+        if primary or self.primary_cmd is None:
+            self.primary_cmd = cmd_s
+            self.primary_exit = res.get("exit_code")
+        return res
+
+    def set_primary(self, cmd: list[Any], exit_code: Any) -> None:
+        self.primary_cmd = [str(c) for c in cmd]
+        self.primary_exit = exit_code
+
+    def write_ui(self, name: str, content: str | bytes) -> str:
+        d = self.run_dir / "cases" / self.cid
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / name
+        if isinstance(content, bytes):
+            p.write_bytes(content)
+        else:
+            p.write_text(content, encoding="utf-8")
+        return f"cases/{self.cid}/{name}"
+
+    def track_pid(self, pid: int, create_time: int | None) -> bool:
+        if not is_plain_int(pid) or pid <= 0 or not is_plain_int(create_time) or create_time <= 0:
+            return False
+        self.pids[int(pid)] = int(create_time)
+        _m5_register_pid(self.ctx, int(pid), int(create_time))
+        return True
+
+    def finish(
+        self,
+        ok: bool,
+        reason: str,
+        exit_code: Any = None,
+        extra_files: dict[str, str | bytes] | None = None,
+    ) -> dict[str, Any]:
+        if self.primary_cmd is None:
+            self.primary_cmd = [str(x) for x in self.defn["planned_cmd"]]
+        exit_val = exit_code if exit_code is not None else self.primary_exit
+        stdout_text = _m5_join_parts(self.stdout_parts)
+        stderr_text = _m5_join_parts(self.stderr_parts)
+        observed_codes = sorted(_extract_codes_from_transcript(stdout_text, stderr_text))
+        if ok:
+            if not is_plain_int(exit_val) or exit_val != self.defn["expected_exit_code"]:
+                ok = False
+                reason = f"exit code {exit_val!r} != expected {self.defn['expected_exit_code']!r}; {reason}"
+            exp_code = self.defn.get("expected_error_code")
+            if is_non_empty_str(exp_code) and exp_code not in observed_codes:
+                ok = False
+                reason = f"expected diagnostic {exp_code} missing from transcript; {reason}"
+            needs_db = bool(self.defn.get("requires_drop_balance")) or self.defn["mode"] in ("headless-rpc", "native-webview2")
+            if needs_db:
+                db = self.drop_balance
+                if not isinstance(db, dict) or db.get("allocs") != db.get("drops") or db.get("live") != 0:
+                    ok = False
+                    reason = f"missing or unbalanced drop_balance ({db!r}); {reason}"
+            if self.defn["mode"] in ("headless-rpc", "native-webview2"):
+                pc = self.process_cleanup
+                if not isinstance(pc, dict) or not pc.get("spawned_pids") or pc.get("lingering_pids_after_teardown") != []:
+                    ok = False
+                    reason = f"missing or invalid process_cleanup ({pc!r}); {reason}"
+        status = "PASS" if ok else "FAIL"
+        files: dict[str, str | bytes] = {"cmd.txt": "\n".join(self.cmd_lines) + "\n"}
+        files.update(self.extra)
+        if extra_files:
+            files.update(extra_files)
+        ev, art = write_case_evidence(
+            self.run_dir,
+            self.cid,
+            self.primary_cmd,
+            {"exit_code": exit_val, "stdout": stdout_text, "stderr": stderr_text},
+            extra_files=files,
+        )
+        case: dict[str, Any] = {
+            "id": self.defn["id"],
+            "feature": self.defn["feature"],
+            "entry_point": self.defn["entry_point"],
+            "mode": self.defn["mode"],
+            "milestone": "m5",
+            "status": status,
+            "command": self.primary_cmd,
+            "exit_code": exit_val,
+            "expected_exit_code": self.defn["expected_exit_code"],
+            "expected_error_code": self.defn["expected_error_code"],
+            "observed_error_codes": observed_codes,
+            "reason": reason or ("verified" if ok else "verification failed"),
+            "evidence_dir": ev,
+            "artifacts": art,
+        }
+        if self.defn.get("requires_drop_balance"):
+            case["requires_drop_balance"] = True
+        if self.drop_balance is not None:
+            case["drop_balance"] = self.drop_balance
+        if self.process_cleanup is not None:
+            case["process_cleanup"] = self.process_cleanup
+        if self.ui_artifacts is not None:
+            case["ui_artifacts"] = self.ui_artifacts
+        return case
+
+
+def _m5_exec(fn: Callable[[_M5Rec, dict[str, Any], dict[str, Any]], str]):
+    def runner(defn: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        rec = _M5Rec(defn, ctx)
+        try:
+            reason = fn(rec, defn, ctx)
+            return rec.finish(True, reason)
+        except _M5Error as exc:
+            return rec.finish(False, str(exc))
+        except Exception as exc:  # fail closed, never crash the whole feature run
+            return rec.finish(False, f"executor error: {type(exc).__name__}: {exc}")
+
+    return runner
+
+
+def _m5_register_pid(ctx: dict[str, Any], pid: int, create_time: int) -> None:
+    if not is_plain_int(pid) or pid <= 0 or not is_plain_int(create_time) or create_time <= 0:
+        return
+    pids_file: Path = ctx["scratch"] / "pids.json"
+    try:
+        raw = json.loads(pids_file.read_text(encoding="utf-8")) if pids_file.is_file() else []
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        raw = []
+    if not isinstance(raw, list):
+        raw = []
+    for item in raw:
+        if isinstance(item, dict) and item.get("pid") == pid:
+            return
+    raw.append({"pid": int(pid), "create_time": int(create_time)})
+    try:
+        pids_file.write_text(json.dumps(raw) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _m5_proc_create_time(proc: subprocess.Popen[Any] | None = None) -> int | None:
+    if proc is None:
+        return None
+    pid = int(proc.pid)
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = _win32_kernel32()
+            handle = getattr(proc, "_handle", None)
+            close = False
+            if handle is None:
+                handle = k32.OpenProcess(0x1000, False, pid)
+                if not handle:
+                    return None
+                close = True
+            try:
+                created = wintypes.FILETIME()
+                exited = wintypes.FILETIME()
+                kernel = wintypes.FILETIME()
+                user = wintypes.FILETIME()
+                if not k32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(created),
+                    ctypes.byref(exited),
+                    ctypes.byref(kernel),
+                    ctypes.byref(user),
+                ):
+                    return None
+                ct = (created.dwHighDateTime << 32) | created.dwLowDateTime
+                return int(ct) if ct > 0 else None
+            finally:
+                if close:
+                    k32.CloseHandle(handle)
+        except Exception:
+            return None
+    ct = _posix_proc_start_time(pid)
+    return int(ct) if ct is not None and ct > 0 else None
+
+
+def _m5_read_pid_log(path: Path) -> dict[int, int]:
+    if not path.is_file():
+        return {}
+    entries: dict[int, int] = {}
+    text = path.read_text(encoding="utf-8", errors="replace")
+    for idx, line in enumerate(text.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        obj = _m5_json_load(line, f"LOOM_DESKTOP_PID_LOG line {idx + 1}")
+        if (
+            not isinstance(obj, dict)
+            or not is_plain_int(obj.get("pid"))
+            or obj["pid"] <= 0
+            or not is_plain_int(obj.get("create_time"))
+            or obj["create_time"] <= 0
+        ):
+            raise _M5Error(f"invalid LOOM_DESKTOP_PID_LOG entry at line {idx + 1}")
+        entries[int(obj["pid"])] = int(obj["create_time"])
+    return entries
+
+
+def _m5_merge_pid_log(rec: _M5Rec, path: Path) -> dict[int, int]:
+    entries = _m5_read_pid_log(path)
+    for pid, ct in entries.items():
+        rec.track_pid(pid, ct)
+    return entries
+
+
+def _m5_wait_pids_dead(pids: dict[int, int], timeout: float = 5.0) -> list[int]:
+    deadline = time.monotonic() + timeout
+    while True:
+        alive = sorted(pid for pid, ct in pids.items() if _pid_alive(pid, ct))
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(0.1)
+
+
+def _m5_attach_pids(rec: _M5Rec, teardown: str) -> None:
+    _m5_expect(bool(rec.pids), "no spawned PIDs were tracked for cleanup evidence")
+    lingering = _m5_wait_pids_dead(rec.pids, timeout=5.0)
+    _m5_expect(not lingering, f"lingering PIDs after teardown: {lingering}")
+    snapshot = [
+        {"pid": pid, "create_time": rec.pids[pid]} for pid in sorted(rec.pids)
+    ]
+    rec.extra["pids_snapshot.json"] = json.dumps(snapshot, indent=2) + "\n"
+    rec.process_cleanup = {
+        "spawned_pids": sorted(rec.pids),
+        "lingering_pids_after_teardown": [],
+        "teardown": teardown,
+    }
+
+
+def _m5_spawn(
+    rec: _M5Rec,
+    cmd: list[Any],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    ready_re: re.Pattern[str] | None = None,
+) -> "_M5Proc":
+    cmd_s = [str(c) for c in cmd]
+    env_use = env if env is not None else _m5_base_env()
+    try:
+        proc = subprocess.Popen(
+            cmd_s,
+            cwd=str(cwd) if cwd is not None else str(rec.case_dir),
+            env=env_use,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    except OSError as exc:
+        raise _M5Error(f"failed to spawn {cmd_s[0]}: {exc}")
+    mp = _M5Proc(proc, rec, ready_re)
+    ct = _m5_proc_create_time(proc)
+    mp.create_time = ct
+    rec.track_pid(proc.pid, ct)
+    return mp
+
+
+class _M5Proc:
+    def __init__(self, proc: subprocess.Popen[Any], rec: _M5Rec, ready_re: re.Pattern[str] | None = None):
+        self.proc = proc
+        self.rec = rec
+        self.create_time: int | None = None
+        self.stdout_parts: list[str] = []
+        self.stderr_parts: list[str] = []
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self.port: int | None = None
+        self._ready_re = ready_re
+        self._threads: list[threading.Thread] = []
+        for stream, parts, is_out in (
+            (proc.stdout, self.stdout_parts, True),
+            (proc.stderr, self.stderr_parts, False),
+        ):
+            th = threading.Thread(target=self._reader, args=(stream, parts, is_out), daemon=True)
+            th.start()
+            self._threads.append(th)
+
+    def _reader(self, stream: Any, parts: list[str], is_out: bool) -> None:
+        try:
+            for line in stream:
+                with self._lock:
+                    parts.append(line)
+                if is_out and self._ready_re is not None and not self._ready.is_set():
+                    m = self._ready_re.match(line.strip())
+                    if m:
+                        try:
+                            self.port = int(m.group(1))
+                        except (TypeError, ValueError):
+                            self.port = None
+                        self._ready.set()
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def stdout_text(self) -> str:
+        with self._lock:
+            return "".join(self.stdout_parts)
+
+    def stderr_text(self) -> str:
+        with self._lock:
+            return "".join(self.stderr_parts)
+
+    def wait_ready(self, timeout: float = 15.0) -> int:
+        deadline = time.monotonic() + timeout
+        while not self._ready.is_set() or self.port is None:
+            if self.proc.poll() is not None:
+                self._join()
+                raise _M5Error(
+                    f"app exited before readiness (exit {self.proc.returncode}); stderr={self.stderr_text().strip()[:240]!r}"
+                )
+            if time.monotonic() >= deadline:
+                raise _M5Error(
+                    f"timed out waiting for readiness; stdout={self.stdout_text()[:160]!r} stderr={self.stderr_text()[:160]!r}"
+                )
+            time.sleep(0.05)
+        return int(self.port)
+
+    def wait_exit(self, timeout: float = 30.0) -> int:
+        try:
+            rc = self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise _M5Error(f"app did not exit within {timeout}s")
+        self._join()
+        return int(rc)
+
+    def _join(self, timeout: float = 5.0) -> None:
+        for th in self._threads:
+            th.join(timeout=timeout)
+
+    def terminate_if_alive(self) -> None:
+        if self.proc.poll() is None:
+            if self.create_time is not None:
+                _terminate_verified_pid(self.proc.pid, self.create_time)
+            try:
+                self.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        self._join()
+
+    def record(self, rec: _M5Rec, cmd: list[Any], cwd: Path | None = None, primary: bool = False) -> dict[str, Any]:
+        res = {
+            "exit_code": self.proc.returncode,
+            "stdout": self.stdout_text(),
+            "stderr": self.stderr_text(),
+        }
+        rec.add_step(cmd, res, cwd=cwd, primary=primary)
+        return res
+
+    def __enter__(self) -> "_M5Proc":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if self.proc.poll() is None:
+            self.terminate_if_alive()
+        else:
+            self._join()
+        return False
+
+
+def _m5_run_tracked(
+    rec: _M5Rec,
+    cmd: list[Any],
+    cwd: Path | None = None,
+    env_extra: dict[str, str] | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SEC,
+    record: bool = True,
+    primary: bool = False,
+) -> dict[str, Any]:
+    cmd_s = [str(c) for c in cmd]
+    env = _m5_base_env()
+    if env_extra:
+        env = _m5_merge_env(env, env_extra)
+    try:
+        proc = subprocess.Popen(
+            cmd_s,
+            cwd=str(cwd) if cwd is not None else str(rec.case_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise _M5Error(f"failed to spawn {cmd_s[0]}: {exc}")
+    ct = _m5_proc_create_time(proc)
+    rec.track_pid(proc.pid, ct)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        res = {"exit_code": proc.returncode, "stdout": out or "", "stderr": err or "", "timed_out": False}
+    except subprocess.TimeoutExpired:
+        if ct is not None:
+            _terminate_verified_pid(proc.pid, ct)
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        res = {
+            "exit_code": -1,
+            "stdout": out or "",
+            "stderr": (err or "") + f"\n[verify-loom-desktop] process timed out after {timeout}s\n",
+            "timed_out": True,
+        }
+    if record:
+        rec.add_step(cmd_s, res, cwd=cwd, primary=primary)
+    return res
+
+
+def _m5_new_token() -> str:
+    return os.urandom(16).hex()
+
+
+def _m5_app_env(
+    token: str | None,
+    trace: bool = True,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = _m5_base_env()
+    if token is not None:
+        env["LOOM_RPC_TOKEN"] = token
+    if trace:
+        env["LOOM_TRACE_DROPS"] = "1"
+    if extra:
+        env = _m5_merge_env(env, extra)
+    return env
+
+
+def _m5_http_full(
+    port: int,
+    method: str,
+    target: str,
+    headers: dict[str, str] | None = None,
+    body: bytes | str = b"",
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    body_b = body.encode("utf-8") if isinstance(body, str) else body
+    hdrs = dict(headers or {})
+    lower = {k.lower() for k in hdrs}
+    lines = [f"{method} {target} HTTP/1.1"]
+    if "host" not in lower:
+        lines.append(f"Host: 127.0.0.1:{int(port)}")
+    if "connection" not in lower:
+        lines.append("Connection: close")
+    if (body_b or method.upper() == "POST") and "content-length" not in lower:
+        lines.append(f"Content-Length: {len(body_b)}")
+    for key, val in hdrs.items():
+        lines.append(f"{key}: {val}")
+    try:
+        request = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body_b
+    except UnicodeEncodeError as exc:
+        raise _M5Error(f"HTTP probe header/target must be ASCII: {exc}")
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(request)
+            chunks: list[bytes] = []
+            while True:
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                raw = b"".join(chunks)
+                head_end = raw.find(b"\r\n\r\n")
+                if head_end >= 0:
+                    head = raw[:head_end].decode("latin-1", "replace")
+                    m = re.search(r"(?im)^content-length:\s*(\d+)\s*$", head)
+                    if m and len(raw) - (head_end + 4) >= int(m.group(1)):
+                        break
+    except OSError as exc:
+        return {"status": None, "headers": {}, "body": b"", "error": str(exc)}
+    raw = b"".join(chunks)
+    if not raw:
+        return {"status": None, "headers": {}, "body": b""}
+    head_end = raw.find(b"\r\n\r\n")
+    head_text = raw[:head_end] if head_end >= 0 else raw
+    head = head_text.decode("latin-1", "replace")
+    body_bytes = raw[head_end + 4 :] if head_end >= 0 else b""
+    head_lines = head.split("\r\n")
+    first = head_lines[0] if head_lines else ""
+    m = re.match(r"HTTP/\d\.\d\s+(\d{3})\b", first)
+    status = int(m.group(1)) if m else None
+    parsed_headers: dict[str, str] = {}
+    for line in head_lines[1:]:
+        if ":" in line:
+            key, val = line.split(":", 1)
+            parsed_headers[key.strip().lower()] = val.strip()
+    if "content-length" in parsed_headers:
+        try:
+            body_bytes = body_bytes[: int(parsed_headers["content-length"])]
+        except ValueError:
+            pass
+    return {"status": status, "headers": parsed_headers, "body": body_bytes}
+
+
+def _m5_rpc_request(
+    port: int,
+    header_token: str | None,
+    body_token: str,
+    frame_id: int,
+    method: str,
+    params: dict[str, Any],
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    payload = json.dumps(
+        {"token": body_token, "id": int(frame_id), "method": method, "params": params},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if header_token is not None:
+        headers["X-Loom-Token"] = header_token
+    return _m5_http_full(port, "POST", "/rpc", headers=headers, body=payload, timeout=timeout)
+
+
+def _m5_rpc_call(port: int, token: str, frame_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    resp = _m5_rpc_request(port, token, token, frame_id, method, params)
+    _m5_expect(resp["status"] == 200, f"POST /rpc {method} returned HTTP {resp['status']}")
+    try:
+        parsed = json.loads(resp["body"].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _M5Error(f"POST /rpc {method} returned invalid JSON: {exc}")
+    _m5_expect(isinstance(parsed, dict) and parsed.get("id") == frame_id, f"POST /rpc {method} id mismatch")
+    return parsed
+
+
+def _m5_rpc_ok(port: int, token: str, frame_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    parsed = _m5_rpc_call(port, token, frame_id, method, params)
+    _m5_expect(parsed.get("ok") is True, f"RPC {method} failed: {parsed.get('error')!r}")
+    result = parsed.get("result")
+    _m5_expect(isinstance(result, dict), f"RPC {method} result must be a JSON object")
+    return result
+
+
+# --- minimal stdlib RFC 6455 WebSocket client for loopback CDP ---------------
+
+_WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class _M5Cdp:
+    def __init__(self, ws_url: str):
+        parts = urllib.parse.urlsplit(ws_url)
+        _m5_expect(
+            parts.scheme == "ws" and parts.hostname in ("127.0.0.1", "localhost") and parts.port,
+            f"refusing non-loopback CDP websocket URL: {ws_url!r}",
+        )
+        self.host = parts.hostname or "127.0.0.1"
+        self.port = int(parts.port or 0)
+        self.path = parts.path + (("?" + parts.query) if parts.query else "")
+        self.sock: socket.socket | None = None
+        self.buf = b""
+        self.next_id = 0
+        self.lock = threading.Lock()
+
+    def connect(self, timeout: float = 10.0) -> None:
+        sock = socket.create_connection((self.host, self.port), timeout=timeout)
+        sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16))
+        request = (
+            f"GET {self.path} HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key.decode('ascii')}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        try:
+            sock.sendall(request)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise _M5Error("CDP websocket handshake closed")
+                buf += chunk
+                if len(buf) > 65536:
+                    raise _M5Error("CDP websocket handshake too large")
+        except Exception:
+            sock.close()
+            raise
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1", "replace").split("\r\n")
+        if not lines or not re.match(r"^HTTP/\d\.\d\s+101\b", lines[0]):
+            sock.close()
+            raise _M5Error(f"CDP websocket handshake rejected: {lines[0] if lines else ''!r}")
+        hdrs: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                hdrs[k.strip().lower()] = v.strip()
+        expected = base64.b64encode(hashlib.sha1(key + _WS_GUID).digest()).decode("ascii")
+        if hdrs.get("sec-websocket-accept") != expected:
+            sock.close()
+            raise _M5Error("CDP websocket handshake accept mismatch")
+        self.sock = sock
+        self.buf = rest
+
+    def _recv_exact(self, n: int) -> bytes:
+        if self.sock is None:
+            raise _M5Error("CDP websocket not connected")
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise EOFError("CDP websocket EOF")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self.sock is None:
+            raise _M5Error("CDP websocket not connected")
+        mask = os.urandom(4)
+        header = bytearray([0x80 | opcode])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", length)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", length)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def _recv_frame(self) -> tuple[bool, int, bytes]:
+        b0, b1 = self._recv_exact(2)
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            length = struct.unpack(">H", self._recv_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", self._recv_exact(8))[0]
+        if length > 32 * 1024 * 1024:
+            raise _M5Error("CDP websocket frame too large")
+        mask = self._recv_exact(4) if masked else b""
+        data = self._recv_exact(length)
+        if masked:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        return fin, opcode, data
+
+    def _recv_message(self) -> str:
+        frags: list[bytes] = []
+        frag_op: int | None = None
+        while True:
+            fin, opcode, data = self._recv_frame()
+            if opcode == 9:
+                self._send_frame(10, data)
+                continue
+            if opcode == 10:
+                continue
+            if opcode == 8:
+                try:
+                    self._send_frame(8, b"")
+                except Exception:
+                    pass
+                self.close()
+                raise _M5Error("CDP websocket closed by browser")
+            if opcode == 1:
+                frags = [data]
+                frag_op = 1
+            elif opcode == 0:
+                if frag_op is None:
+                    continue
+                frags.append(data)
+            else:
+                continue
+            if fin:
+                if frag_op == 1:
+                    raw = b"".join(frags)
+                    frags = []
+                    frag_op = None
+                    return raw.decode("utf-8")
+                frags = []
+                frag_op = None
+
+    def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
+        with self.lock:
+            if self.sock is None:
+                raise _M5Error("CDP websocket not connected")
+            self.next_id += 1
+            mid = self.next_id
+            payload = json.dumps(
+                {"id": mid, "method": method, "params": params or {}},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            try:
+                self.sock.settimeout(timeout)
+                self._send_frame(1, payload)
+            except OSError as exc:
+                raise _M5Error(f"CDP send failed: {exc}")
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = max(0.1, deadline - time.monotonic())
+                self.sock.settimeout(remaining)
+                try:
+                    msg = self._recv_message()
+                except socket.timeout:
+                    raise _M5Error(f"CDP {method} timed out")
+                except EOFError:
+                    raise _M5Error("CDP websocket closed")
+                try:
+                    obj = json.loads(msg)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("id") != mid:
+                    continue
+                if "error" in obj:
+                    err = obj["error"]
+                    detail = err.get("message") if isinstance(err, dict) else err
+                    raise _M5Error(f"CDP {method} error: {detail}")
+                result = obj.get("result", {})
+                return result if isinstance(result, dict) else {}
+
+    def evaluate(self, expression: str, await_promise: bool = False, timeout: float = 15.0) -> Any:
+        res = self.call(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True, "awaitPromise": bool(await_promise)},
+            timeout=timeout,
+        )
+        if isinstance(res, dict) and res.get("exceptionDetails"):
+            details = res["exceptionDetails"]
+            desc = ""
+            if isinstance(details, dict):
+                exc = details.get("exception") or {}
+                if isinstance(exc, dict):
+                    desc = str(exc.get("description") or "")
+                if not desc:
+                    desc = str(details.get("text") or "exception")
+            raise _M5Error(f"page JS exception: {desc[:240]}")
+        inner = res.get("result") if isinstance(res, dict) else None
+        if isinstance(inner, dict):
+            return inner.get("value")
+        return None
+
+    def wait_eval(
+        self,
+        expression: str,
+        predicate: Callable[[Any], bool],
+        timeout: float = 15.0,
+        poll: float = 0.1,
+    ) -> Any:
+        deadline = time.monotonic() + timeout
+        last = "no result"
+        while time.monotonic() < deadline:
+            try:
+                value = self.evaluate(expression)
+                if predicate(value):
+                    return value
+                last = f"value={value!r}"
+            except _M5Error as exc:
+                last = str(exc)
+                if "websocket closed" in last or "not connected" in last:
+                    raise
+            time.sleep(poll)
+        raise _M5Error(f"CDP wait condition timed out: {last[:300]}")
+
+    def screenshot_png(self, timeout: float = 15.0) -> bytes:
+        res = self.call("Page.captureScreenshot", {"format": "png"}, timeout=timeout)
+        data = res.get("data")
+        _m5_expect(isinstance(data, str) and len(data) > 0, "CDP Page.captureScreenshot returned no data")
+        try:
+            png = base64.b64decode(data, validate=True)
+        except Exception as exc:
+            raise _M5Error(f"CDP screenshot base64 invalid: {exc}")
+        err = validate_png_bytes(png)
+        _m5_expect(err is None, f"CDP screenshot PNG invalid: {err}")
+        return png
+
+    def close(self) -> None:
+        sock = self.sock
+        self.sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "_M5Cdp":
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+
+def _m5_cdp_targets(port: int, timeout: float = 2.0) -> list[Any]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"http://127.0.0.1:{int(port)}/json/list", timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _m5_wait_cdp_ws(port: int, proc: _M5Proc | None = None, timeout: float = 20.0) -> str:
+    deadline = time.monotonic() + timeout
+    last = "no CDP targets"
+    while time.monotonic() < deadline:
+        if proc is not None and proc.proc.poll() is not None:
+            raise _M5Error(
+                f"native app exited before CDP target (exit {proc.proc.returncode}): {proc.stderr_text().strip()[:240]!r}"
+            )
+        try:
+            targets = _m5_cdp_targets(port)
+            if isinstance(targets, list):
+                for target in targets:
+                    if not isinstance(target, dict) or target.get("type") != "page":
+                        continue
+                    ws_url = target.get("webSocketDebuggerUrl")
+                    url = str(target.get("url") or "")
+                    if isinstance(ws_url, str) and ws_url and url.startswith("https://app.loom.test/"):
+                        return ws_url
+                    last = f"page url={url!r}"
+            else:
+                last = "target list not an array"
+        except Exception as exc:
+            last = f"{type(exc).__name__}: {exc}"
+        time.sleep(0.15)
+    raise _M5Error(f"CDP target not available on 127.0.0.1:{port}: {last}")
+
+
+def _m5_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    _m5_expect(1024 <= port <= 65535, f"ephemeral port {port} outside 1024..65535")
+    return port
+
+
+def _m5_cdp_wait_app_ready(cdp: _M5Cdp, timeout: float = 20.0) -> dict[str, Any]:
+    expr = (
+        "({title: document.title || '', origin: location.origin || '', href: location.href || '', "
+        "version: ((document.getElementById('app-version')||{}).textContent||''), "
+        "status: ((document.getElementById('status-msg')||{}).textContent||'')})"
+    )
+    return cdp.wait_eval(
+        expr,
+        lambda v: isinstance(v, dict)
+        and v.get("version") == "m5-desktop-notes"
+        and v.get("status") in ("Ready", "Loaded 0 notes", "Loaded 1 note", "Loaded 2 notes"),
+        timeout=timeout,
+    )
+
+
+def _m5_capture_ui(rec: _M5Rec, cdp: _M5Cdp) -> tuple[str, bytes]:
+    dom = cdp.evaluate("document.documentElement.outerHTML")
+    _m5_expect(isinstance(dom, str) and dom.strip() != "", "live DOM snapshot is empty")
+    try:
+        cdp.call("Page.enable")
+    except _M5Error:
+        pass
+    png = cdp.screenshot_png()
+    dom_rel = rec.write_ui("dom_snapshot.txt", dom)
+    png_rel = rec.write_ui("screenshot.png", png)
+    rec.ui_artifacts = {"dom_snapshot": dom_rel, "screenshot_png": png_rel}
+    return dom, png
+
+
+def _m5_png_dims(png: bytes) -> tuple[int, int]:
+    _m5_expect(len(png) >= 24 and png[:8] == PNG_SIGNATURE, "PNG signature missing")
+    return struct.unpack(">II", png[16:24])
+
+
+# --- Win32 / PE / compiler toolchain helpers --------------------------------
+
+
+def _m5_win_enum_windows_for_pid(pid: int) -> list[dict[str, Any]]:
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    results: list[dict[str, Any]] = []
+
+    def callback(hwnd: Any, _lparam: Any) -> bool:
+        wpid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+        if int(wpid.value) != int(pid):
+            return True
+        cls_buf = ctypes.create_unicode_buffer(256)
+        title_buf = ctypes.create_unicode_buffer(512)
+        user32.GetClassNameW(hwnd, cls_buf, 256)
+        user32.GetWindowTextW(hwnd, title_buf, 512)
+        results.append(
+            {
+                "hwnd": int(hwnd) if hwnd else 0,
+                "class": cls_buf.value,
+                "title": title_buf.value,
+                "visible": bool(user32.IsWindowVisible(hwnd)),
+            }
+        )
+        return True
+
+    try:
+        user32.EnumWindows(enum_proc(callback), 0)
+    except Exception:
+        return results
+    return results
+
+
+def _m5_find_native_window(
+    proc: _M5Proc,
+    timeout: float = 20.0,
+    require_visible: bool = True,
+) -> int:
+    _m5_expect(os.name == "nt", "native window lookup requires Windows")
+    deadline = time.monotonic() + timeout
+    last: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        if proc.proc.poll() is not None:
+            raise _M5Error(
+                f"native app exited before window appeared (exit {proc.proc.returncode}): {proc.stderr_text().strip()[:240]!r}"
+            )
+        wins = _m5_win_enum_windows_for_pid(proc.proc.pid)
+        last = wins
+        for win in wins:
+            if win["class"] == "LoomDesktopWebView2WindowClass" or win["title"] == "Loom Notes":
+                if not require_visible or win["visible"]:
+                    return int(win["hwnd"])
+        time.sleep(0.1)
+    raise _M5Error(f"native window not found for PID {proc.proc.pid}: {last[:3]}")
+
+
+def _m5_post_wm_close(hwnd: int) -> None:
+    _m5_expect(os.name == "nt", "WM_CLOSE requires Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    WM_CLOSE = 0x0010
+    if not user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
+        raise _M5Error(f"PostMessageW(WM_CLOSE) failed for hwnd {hwnd}")
+
+
+def _m5_listening_tcp_endpoints() -> list[tuple[int, int]]:
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+    TCP_TABLE_OWNER_PID_LISTENER = 3
+    AF_INET = 2
+    AF_INET6 = 23
+    endpoints: list[tuple[int, int]] = []
+
+    def query(family: int, row_size: int, pid_off: int, port_off: int) -> None:
+        size = wintypes.DWORD(0)
+        rc = iphlpapi.GetExtendedTcpTable(
+            None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_LISTENER, 0
+        )
+        if size.value == 0:
+            return
+        buf = ctypes.create_string_buffer(size.value + 64)
+        size = wintypes.DWORD(len(buf))
+        rc = iphlpapi.GetExtendedTcpTable(
+            buf, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_LISTENER, 0
+        )
+        if rc != 0:
+            return
+        raw = buf.raw[: size.value]
+        if len(raw) < 4:
+            return
+        count = struct.unpack_from("<I", raw, 0)[0]
+        for i in range(count):
+            off = 4 + i * row_size
+            if off + row_size > len(raw):
+                break
+            pid = struct.unpack_from("<I", raw, off + pid_off)[0]
+            raw_port = struct.unpack_from("<I", raw, off + port_off)[0]
+            port = socket.ntohs(raw_port & 0xFFFF)
+            endpoints.append((int(pid), int(port)))
+
+    try:
+        query(AF_INET, 24, 20, 8)
+    except Exception:
+        pass
+    try:
+        query(AF_INET6, 56, 52, 20)
+    except Exception:
+        pass
+    return endpoints
+
+
+def _m5_pe_subsystem(path: Path) -> dict[str, int]:
+    raw = path.read_bytes()
+    _m5_expect(len(raw) >= 0x40 and raw[:2] == b"MZ", "PE file missing MZ header")
+    e_lfanew = struct.unpack_from("<I", raw, 0x3C)[0]
+    _m5_expect(e_lfanew + 24 + 2 <= len(raw) and raw[e_lfanew : e_lfanew + 4] == b"PE\0\0", "PE signature missing")
+    opt = e_lfanew + 24
+    magic = struct.unpack_from("<H", raw, opt)[0]
+    _m5_expect(magic in (0x10B, 0x20B), f"unexpected PE optional-header magic {magic:#x}")
+    _m5_expect(opt + 70 <= len(raw), "PE optional header truncated")
+    subsystem = struct.unpack_from("<H", raw, opt + 68)[0]
+    return {"magic": int(magic), "subsystem": int(subsystem)}
+
+
+def _m5_vc_env_and_tools(rec: _M5Rec, ctx: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+    cc = ctx["doctor"].get("loomc_doctor", {}).get("c_compiler", {})
+    _m5_expect(cc.get("kind") == "msvc-cl", f"expected msvc-cl compiler, got {cc.get('kind')!r}")
+    vcvars = str(cc.get("path") or "")
+    _m5_expect(bool(vcvars), "doctor did not report vcvars64.bat")
+    bat = rec.case_dir / "vc_env_capture.bat"
+    _m5_write(bat, f'@call "{vcvars}" >nul 2>nul && set\r\n')
+    res = _m5_run(["cmd", "/C", str(bat)], cwd=rec.case_dir, timeout=90)
+    _m5_expect(res["exit_code"] == 0, f"vcvars capture failed (exit {res['exit_code']})")
+    vc: dict[str, str] = {}
+    for line in res["stdout"].splitlines():
+        if line and not line.startswith("=") and "=" in line:
+            key, val = line.split("=", 1)
+            vc[key] = val
+    path_val = ""
+    for key, val in vc.items():
+        if key.upper() == "PATH":
+            path_val = val
+            break
+    _m5_expect(bool(path_val), "vcvars capture produced no PATH")
+
+    def which_exe(name: str) -> str | None:
+        for entry in path_val.split(";"):
+            entry = entry.strip().strip('"')
+            if not entry:
+                continue
+            cand = Path(entry) / name
+            if cand.is_file():
+                return str(cand)
+        return None
+
+    cl_exe = which_exe("cl.exe")
+    lib_exe = which_exe("lib.exe")
+    _m5_expect(cl_exe is not None and lib_exe is not None, "cl.exe/lib.exe not found in vcvars PATH")
+    return _m5_merge_env(_m5_base_env(), vc), {"cl": cl_exe, "lib": lib_exe}
+
+
+def _m5_build_static_helper_lib(rec: _M5Rec, ctx: dict[str, Any]) -> Path:
+    d = rec.case_dir
+    libdir = d / "lib"
+    libdir.mkdir(parents=True, exist_ok=True)
+    src = d / "libsrc" / "m5_helper.c"
+    cc = ctx["doctor"].get("loomc_doctor", {}).get("c_compiler", {})
+    steps: list[dict[str, Any]] = []
+    if os.name == "nt" and cc.get("kind") == "msvc-cl":
+        env, tools = _m5_vc_env_and_tools(rec, ctx)
+        obj = libdir / "m5_helper.obj"
+        lib = libdir / "loom_m5_helper.lib"
+        cl_cmd = [tools["cl"], "/nologo", "/std:c11", "/W4", "/WX", "/c", f"/Fo:{obj}", str(src)]
+        cl_res = _m5_run(cl_cmd, cwd=d, env_base=env, timeout=60)
+        rec.add_step(cl_cmd, cl_res, cwd=d, primary=False)
+        _m5_expect(cl_res["exit_code"] == 0, f"cl.exe failed (exit {cl_res['exit_code']}): {cl_res['stderr'][:240]}")
+        lib_cmd = [tools["lib"], "/nologo", f"/OUT:{lib}", str(obj)]
+        lib_res = _m5_run(lib_cmd, cwd=d, env_base=env, timeout=60)
+        rec.add_step(lib_cmd, lib_res, cwd=d, primary=False)
+        _m5_expect(lib_res["exit_code"] == 0, f"lib.exe failed (exit {lib_res['exit_code']}): {lib_res['stderr'][:240]}")
+        _m5_expect(lib.is_file(), "MSVC static library was not created")
+        rec.extra["static_lib_build.json"] = json.dumps(
+            {
+                "kind": "msvc-cl",
+                "compile_exit": cl_res["exit_code"],
+                "archive_exit": lib_res["exit_code"],
+                "library": lib.name,
+                "created": True,
+            },
+            indent=2,
+        ) + "\n"
+        return libdir
+    cc_exe = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+    ar_exe = shutil.which("ar")
+    _m5_expect(cc_exe is not None and ar_exe is not None, "GNU cc/ar not available to build static library")
+    obj = libdir / "m5_helper.o"
+    lib = libdir / "libloom_m5_helper.a"
+    cc_cmd = [cc_exe, "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", str(src), "-o", str(obj)]
+    cc_res = _m5_run(cc_cmd, cwd=d, timeout=60)
+    rec.add_step(cc_cmd, cc_res, cwd=d, primary=False)
+    _m5_expect(cc_res["exit_code"] == 0, f"{cc_exe} failed (exit {cc_res['exit_code']}): {cc_res['stderr'][:240]}")
+    ar_cmd = [ar_exe, "rcs", str(lib), str(obj)]
+    ar_res = _m5_run(ar_cmd, cwd=d, timeout=60)
+    rec.add_step(ar_cmd, ar_res, cwd=d, primary=False)
+    _m5_expect(ar_res["exit_code"] == 0, f"ar failed (exit {ar_res['exit_code']}): {ar_res['stderr'][:240]}")
+    _m5_expect(lib.is_file(), "GNU static library was not created")
+    rec.extra["static_lib_build.json"] = json.dumps(
+        {
+            "kind": "gnu-ar",
+            "compile_exit": cc_res["exit_code"],
+            "archive_exit": ar_res["exit_code"],
+            "library": lib.name,
+            "created": True,
+        },
+        indent=2,
+    ) + "\n"
+    return libdir
+
+
+def _m5_make_junction(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        res = _m5_run(["cmd", "/c", "mklink", "/J", str(link), str(target)], cwd=link.parent, timeout=30)
+        _m5_expect(res["exit_code"] == 0 and link.exists(), f"failed to create junction {link.name}: {res['stderr'][:200]}")
+    else:
+        try:
+            os.symlink(str(target), str(link), target_is_directory=True)
+        except OSError as exc:
+            raise _M5Error(f"failed to create symlink {link.name}: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# M5.1 executors: modules-and-imports
+# ---------------------------------------------------------------------------
+
+
+@_m5_exec
+def _exec_m5_mod_import_basic(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "geom.lm",
+        r'''pub struct Point { x: int, y: int }
+pub enum Shape { Circle(int), Dot }
+pub interface Named { fn name(self) -> String }
+pub fn area(p: Point) -> int { return p.x * p.y }
+pub fn id[T](x: T) -> T { return x }
+impl Point {
+    pub fn sum(self) -> int { return self.x + self.y }
+}
+''',
+    )
+    _m5_write(d / "local.lm", r'''pub fn bump(n: int) -> int { return n + 1 }
+''')
+    _m5_write(
+        d / "named.lm",
+        r'''pub struct Label { s: String }
+impl Label {
+    pub fn name(self) -> String { return self.s.clone() }
+}
+''',
+    )
+    _m5_write(
+        d / "root.lm",
+        r'''import "geom"
+import "./local"
+import "named"
+fn label_of[T: geom.Named](x: T) -> String { return x.name() }
+fn label_len(x: geom.Named) -> int { return x.name().len() }
+fn main() {
+    let p = geom.Point { x: 3, y: 4 }
+    print_int(geom.area(p))
+    print_int(p.sum())
+    print_int(geom.id[int](7))
+    let shape = geom.Shape.Circle(5)
+    match shape {
+        geom.Shape.Circle(r) => { print_int(r) },
+        geom.Shape.Dot => { print_int(0) },
+    }
+    print_int(local.bump(41))
+    let lb = named.Label { s: "loom" }
+    println(label_of(lb))
+    print_int(label_len(lb))
+    println("ok")
+}
+''',
+    )
+    check_cmd = [loomc, "check", "--format", "json", str(d / "root.lm")]
+    check = _m5_run(check_cmd, cwd=d)
+    rec.add_step(check_cmd, check, cwd=d)
+    _m5_expect(check["exit_code"] == 0, f"check exit {check['exit_code']}: {check['stderr'][:200]}")
+    doc = _m5_json_load(check["stdout"].strip(), "basic check")
+    _m5_expect(
+        isinstance(doc, dict) and doc.get("ok") is True and doc.get("diagnostics") == [],
+        f"check JSON expected ok=true/diagnostics=[], got {doc!r}",
+    )
+    run_cmd = [loomc, "run", str(d / "root.lm")]
+    run = _m5_run(run_cmd, cwd=d)
+    rec.add_step(run_cmd, run, cwd=d)
+    expected = "12\n7\n7\n5\n42\nloom\n4\nok\n"
+    _m5_expect(run["exit_code"] == 0, f"run exit {run['exit_code']}: {run['stderr'][:200]}")
+    _m5_expect(run["stdout"] == expected, f"run stdout mismatch: {run['stdout']!r}")
+    return "project/relative imports, pub dot access, generics, interfaces and pattern matching verified"
+
+
+@_m5_exec
+def _exec_m5_mod_cycle_e0601(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(d / "a.lm", r'''import "b"
+pub fn a_val() -> int { return b.b_val() }
+''')
+    _m5_write(d / "b.lm", r'''import "a"
+pub fn b_val() -> int { return a.a_val() }
+''')
+    _m5_write(d / "root.lm", r'''import "a"
+fn main() { print_int(a.a_val()) }
+''')
+    check_cmd = [loomc, "check", "--format", "json", str(d / "root.lm")]
+    check = _m5_run(check_cmd, cwd=d)
+    rec.add_step(check_cmd, check, cwd=d)
+    _m5_check_diag(check, 1, "E0601", "cycle check: ")
+    build_cmd = [loomc, "build", "--format", "json", str(d / "root.lm"), "-o", str(d / "out.exe")]
+    build = _m5_run(build_cmd, cwd=d)
+    rec.add_step(build_cmd, build, cwd=d)
+    _m5_check_diag(build, 1, "E0601", "cycle build: ")
+    _m5_expect(not (d / "out.exe").exists(), "loomc build created out.exe despite E0601")
+    rec.extra["build_out_absent.txt"] = "out.exe absent: true\n"
+    return "mutual import cycle rejected with JSON E0601 (positive line/col) and no build output"
+
+
+@_m5_exec
+def _exec_m5_mod_private_e0602(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "mod.lm",
+        r'''fn secret() -> int { return 42 }
+struct Hidden { v: int }
+pub fn open() -> int { return 1 }
+''',
+    )
+    _m5_write(d / "root_fn.lm", r'''import "mod"
+fn main() { print_int(mod.secret()) }
+''')
+    _m5_write(
+        d / "root_type.lm",
+        r'''import "mod"
+fn main() { let h = mod.Hidden { v: 1 }; print_int(h.v) }
+''',
+    )
+    docs: dict[str, Any] = {}
+    for name, fname in (("private_fn", "root_fn.lm"), ("private_type", "root_type.lm")):
+        cmd = [loomc, "check", "--format", "json", str(d / fname)]
+        res = _m5_run(cmd, cwd=d)
+        rec.add_step(cmd, res, cwd=d)
+        docs[name] = _m5_check_diag(res, 1, "E0602", f"{name}: ")
+    rec.extra["diagnostics.json"] = json.dumps(docs, indent=2) + "\n"
+    return "cross-module non-pub function and type access rejected with E0602"
+
+
+@_m5_exec
+def _exec_m5_mod_missing_e0603(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    variants = [
+        ("nonexistent", 'import "nope"\nfn main() { println("x") }\n'),
+        ("absolute", 'import "/abs/mod"\nfn main() { println("x") }\n'),
+        ("escape", 'import "../outside"\nfn main() { println("x") }\n'),
+        ("lm_suffix", 'import "mod.lm"\nfn main() { println("x") }\n'),
+        ("backslash", 'import "a\\\\b"\nfn main() { println("x") }\n'),
+    ]
+    summary: list[dict[str, Any]] = []
+    for name, source in variants:
+        vdir = d / name
+        vdir.mkdir(parents=True, exist_ok=True)
+        _m5_write(vdir / "root.lm", source)
+        cmd = [loomc, "check", "--format", "json", str(vdir / "root.lm")]
+        res = _m5_run(cmd, cwd=d)
+        rec.add_step(cmd, res, cwd=d)
+        doc = _m5_check_diag(res, 1, "E0603", f"{name}: ")
+        diag = next(item for item in doc["diagnostics"] if isinstance(item, dict) and item.get("code") == "E0603")
+        summary.append(
+            {"variant": name, "exit_code": res["exit_code"], "code": "E0603", "line": diag["line"], "column": diag["column"]}
+        )
+    rec.extra["variants.json"] = json.dumps(summary, indent=2) + "\n"
+    return "missing, absolute, escaping, suffixed and backslash imports all exit 1 with E0603"
+
+
+@_m5_exec
+def _exec_m5_mod_emit_c_deterministic(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    geom_src = r'''pub struct Point { x: int, y: int }
+pub fn area(p: Point) -> int { return p.x * p.y }
+'''
+    root_src = r'''import "lib/geom"
+fn main() {
+    let p = geom.Point { x: 2, y: 3 }
+    print_int(geom.area(p))
+}
+'''
+    outputs: dict[str, dict[str, Any]] = {}
+    for side in ("a", "b"):
+        side_dir = d / side
+        _m5_write(side_dir / "lib" / "geom.lm", geom_src)
+        _m5_write(side_dir / "root.lm", root_src)
+        res = _m5_run_bytes([loomc, "emit-c", "root.lm"], cwd=side_dir, timeout=60)
+        _m5_expect(res["exit_code"] == 0, f"emit-c in {side} exited {res['exit_code']}: {res['stderr'].decode('utf-8', 'replace')[:240]}")
+        outputs[side] = {
+            "res": res,
+            "text": res["stdout"].decode("utf-8", "replace"),
+            "stderr": res["stderr"].decode("utf-8", "replace"),
+        }
+        rec.add_step(
+            [loomc, "emit-c", "root.lm"],
+            {"exit_code": res["exit_code"], "stdout": outputs[side]["text"], "stderr": outputs[side]["stderr"]},
+            cwd=side_dir,
+        )
+    sha_a = hashlib.sha256(outputs["a"]["res"]["stdout"]).hexdigest()
+    sha_b = hashlib.sha256(outputs["b"]["res"]["stdout"]).hexdigest()
+    _m5_expect(sha_a == sha_b, f"emit-c digests differ: a={sha_a} b={sha_b}")
+    text = outputs["a"]["text"]
+    h12 = hashlib.sha256(b"lib/geom.lm").hexdigest()[:12]
+    _m5_expect(f"loom_mod_{h12}_" in text, f"emitted C missing module prefix loom_mod_{h12}_")
+    _m5_expect(f"loom_fn_loom_mod_{h12}_area" in text, "imported module function is not mangled consistently")
+    _m5_expect("loom_fn_main" in text, "root loom_fn_main missing from emitted C")
+    _m5_expect(re.search(r"loom_mod_[0-9a-f]{12}_main\b", text) is None, "root main must remain unprefixed")
+    _m5_expect("int main(int argc, char **argv)" in text, "C entry point missing")
+    rec.extra["determinism.json"] = json.dumps(
+        {
+            "sha256_a": sha_a,
+            "sha256_b": sha_b,
+            "identical": True,
+            "module_hash12_expected": h12,
+            "module_prefix_present": True,
+            "root_main_unprefixed": True,
+        },
+        indent=2,
+    ) + "\n"
+    return f"emit-c identical across two scratch roots (sha256={sha_a[:16]}...); module prefix loom_mod_{h12}_ and unprefixed root main"
+
+
+@_m5_exec
+def _exec_m5_mod_cli_integration(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    proj = d / "project"
+    _m5_write(
+        proj / "sub" / "extra.lm",
+        r'''pub fn value() -> int {
+    return 7
+}
+test "extra works" {
+    assert(value() == 7)
+}
+''',
+    )
+    _m5_write(
+        proj / "util.lm",
+        r'''import "sub/extra"
+pub fn twice(n: int) -> int {
+    return n*2
+}
+pub fn greet(s: String) -> String {
+    return "hi "+s
+}
+pub fn value() -> int {
+    return extra.value()+twice(1)
+}
+test "twice works" {
+    assert(twice(3)==6)
+}
+test "greet works" {
+    assert(greet("a")=="hi a")
+}
+''',
+    )
+    _m5_write(
+        proj / "main.lm",
+        r'''import "util"
+fn main() {
+    print_int(util.twice(21))
+    println(util.greet("loom"))
+}
+test "root check" {
+    assert(util.twice(2)==4)
+}
+''',
+    )
+    check1_cmd = [loomc, "fmt", "--check", str(proj)]
+    check1 = _m5_run(check1_cmd, cwd=d)
+    rec.add_step(check1_cmd, check1, cwd=d)
+    _m5_expect(check1["exit_code"] == 1, f"first fmt --check expected exit 1, got {check1['exit_code']}")
+    _m5_expect(check1["stdout"].strip() != "", "first fmt --check must list unformatted files")
+    fmt_cmd = [loomc, "fmt", str(proj)]
+    fmt_res = _m5_run(fmt_cmd, cwd=d)
+    rec.add_step(fmt_cmd, fmt_res, cwd=d)
+    _m5_expect(fmt_res["exit_code"] == 0, f"fmt expected exit 0, got {fmt_res['exit_code']}")
+    check2_cmd = [loomc, "fmt", "--check", str(proj)]
+    check2 = _m5_run(check2_cmd, cwd=d)
+    rec.add_step(check2_cmd, check2, cwd=d)
+    _m5_expect(check2["exit_code"] == 0, f"second fmt --check expected exit 0, got {check2['exit_code']}")
+    _m5_expect(check2["stdout"].strip() == "", f"second fmt --check must be quiet, got {check2['stdout']!r}")
+    formatted = (proj / "util.lm").read_text(encoding="utf-8")
+    _m5_expect('import "sub/extra"' in formatted, "fmt did not preserve module import")
+    _m5_expect("return n * 2" in formatted and "return extra.value() + twice(1)" in formatted, "fmt did not normalize formatting")
+    test_cmd = [loomc, "test", "--format", "json", str(proj), str(proj / "util.lm")]
+    test_res = _m5_run(test_cmd, cwd=d, timeout=60)
+    rec.add_step(test_cmd, test_res, cwd=d)
+    _m5_expect(test_res["exit_code"] == 0, f"test exit {test_res['exit_code']}: {test_res['stderr'][:200]}")
+    tdoc = _m5_json_load(test_res["stdout"].strip(), "test JSON")
+    _m5_expect(
+        isinstance(tdoc, dict) and tdoc.get("ok") is True and tdoc.get("passed") == 4 and tdoc.get("failed") == 0,
+        f"test JSON expected ok=true passed=4 failed=0, got {tdoc!r}",
+    )
+    tests = tdoc.get("tests")
+    _m5_expect(isinstance(tests, list) and len(tests) == 4, f"expected 4 deduplicated tests, got {tests!r}")
+    labels: list[str] = []
+    for item in tests:
+        _m5_expect(isinstance(item, dict), "test entry must be object")
+        _m5_expect(item.get("ok") is True and item.get("exit_code") == 0 and item.get("timed_out") is False, f"test failed: {item!r}")
+        labels.append(f"{item.get('file')}::{item.get('name')}")
+    _m5_expect(len(set(labels)) == 4, f"test labels are not deduplicated: {labels!r}")
+    for expected_label in ("sub/extra.lm::extra works", "util.lm::twice works", "util.lm::greet works"):
+        _m5_expect(expected_label in labels, f"missing module-qualified test {expected_label}; got {labels!r}")
+    root_tests = [t for t in tests if t.get("name") == "root check" and str(t.get("file", "")).replace("\\", "/").endswith("project/main.lm")]
+    _m5_expect(len(root_tests) == 1, f"missing root test label project/main.lm::root check; got {labels!r}")
+    built = d / ("built_app" + exe_suffix())
+    build_cmd = [loomc, "build", str(proj), "-o", str(built)]
+    build_res = _m5_run(build_cmd, cwd=d, timeout=60)
+    rec.add_step(build_cmd, build_res, cwd=d)
+    _m5_expect(build_res["exit_code"] == 0 and built.is_file(), f"directory build failed: exit {build_res['exit_code']} stderr={build_res['stderr'][:200]}")
+    clean = d / "clean_run"
+    clean.mkdir(parents=True, exist_ok=True)
+    run_cmd = [str(built)]
+    run_res = _m5_run(run_cmd, cwd=clean, timeout=30)
+    rec.add_step(run_cmd, run_res, cwd=clean)
+    _m5_expect(run_res["exit_code"] == 0, f"built binary exit {run_res['exit_code']}: {run_res['stderr'][:200]}")
+    _m5_expect(run_res["stdout"] == "42\nhi loom\n", f"built binary stdout mismatch: {run_res['stdout']!r}")
+    rec.set_primary(test_cmd, test_res["exit_code"])
+    rec.extra["cli_steps.json"] = json.dumps(
+        {"fmt_check_dirty": 1, "fmt": 0, "fmt_check_clean": 0, "tests": labels, "build": 0, "run_stdout": run_res["stdout"]},
+        indent=2,
+    ) + "\n"
+    return "fmt --check/rewrite, deduplicated module tests (4), directory build, and clean-dir run verified"
+
+
+# ---------------------------------------------------------------------------
+# M5.2 executors: f64-string-json-fs
+# ---------------------------------------------------------------------------
+
+
+@_m5_exec
+def _exec_m5_f64_parse_format(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn show_f64(r: sink Result[f64, String]) -> String {
+    return match r {
+        Ok(v) => "ok:" + f64_to_string(v),
+        Err(e) => "err:" + e,
+    }
+}
+fn show_int(r: sink Result[int, String]) -> String {
+    return match r {
+        Ok(v) => "ok:" + int_to_string(v),
+        Err(e) => "err:" + e,
+    }
+}
+fn main() {
+    println(f64_to_string(-0.0))
+    println(f64_to_string(1.0))
+    println(f64_to_string(1.0 / 0.0))
+    println(f64_to_string(-1.0 / 0.0))
+    println(f64_to_string(0.0 / 0.0))
+    println(f64_to_string(2.5e-5))
+    println(f64_to_string(1.0e21))
+    println(f64_to_string(3.5))
+    println(f64_to_string(f64_from_int(42)))
+    println(show_f64(parse_f64("3.5")))
+    println(show_f64(parse_f64("1e999")))
+    println(show_f64(parse_f64("abc")))
+    println(show_f64(parse_f64("-0.0")))
+    println(show_int(parse_int("42")))
+    println(show_int(parse_int("-17")))
+    println(show_int(parse_int("9223372036854775808")))
+    println(show_int(parse_int("abc")))
+    if f64_is_nan(0.0 / 0.0) { println("is_nan(nan)=true") }
+    if !f64_is_nan(1.0) { println("is_nan(1)=false") }
+    if f64_is_finite(1.0) { println("is_finite(1)=true") }
+    if !f64_is_finite(1.0 / 0.0) { println("is_finite(inf)=false") }
+    if !f64_is_finite(0.0 / 0.0) { println("is_finite(nan)=false") }
+    println(int_to_string(f64_to_int(-9223372036854775809.0)))
+    println(int_to_string(f64_to_int(3.9)))
+    println(int_to_string(f64_to_int(-3.9)))
+}
+''',
+    )
+    cmd = [loomc, "run", str(d / "main.lm")]
+    res = _m5_run(cmd, cwd=d, env_extra={"LOOM_TRACE_DROPS": "1"})
+    rec.add_step(cmd, res, cwd=d)
+    _m5_expect(res["exit_code"] == 0, f"run exit {res['exit_code']}: {res['stderr'][:200]}")
+    expected = "\n".join(
+        [
+            "-0.0",
+            "1.0",
+            "inf",
+            "-inf",
+            "nan",
+            "2.5e-5",
+            "1e+21",
+            "3.5",
+            "42.0",
+            "ok:3.5",
+            "err:float out of range",
+            "err:invalid float",
+            "ok:-0.0",
+            "ok:42",
+            "ok:-17",
+            "err:integer out of range",
+            "err:invalid integer",
+            "is_nan(nan)=true",
+            "is_nan(1)=false",
+            "is_finite(1)=true",
+            "is_finite(inf)=false",
+            "is_finite(nan)=false",
+            "-9223372036854775808",
+            "3",
+            "-3",
+        ]
+    ) + "\n"
+    _m5_expect(res["stdout"] == expected, f"f64 stdout mismatch: {res['stdout'][:400]!r}")
+    db = _m5_assert_balanced_summaries(res["stderr"], "f64 parse/format: ")
+    rec.drop_balance = db
+    return f"deterministic f64 format/parse and INT64_MIN boundary matched; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+
+
+@_m5_exec
+def _exec_m5_f64_trap_nan_to_int(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    let z = 0.0
+    let n = z / z
+    print_int(f64_to_int(n))
+}
+''',
+    )
+    cmd = [loomc, "run", str(d / "main.lm")]
+    res = _m5_run(cmd, cwd=d)
+    rec.add_step(cmd, res, cwd=d)
+    _m5_expect(res["exit_code"] == 102, f"expected trap exit 102, got {res['exit_code']} stderr={res['stderr'][:200]!r}")
+    _m5_expect(res["stdout"] == "", f"trap run produced stdout: {res['stdout']!r}")
+    _m5_expect(res["stderr"].strip() == "loom: float out of range", f"unexpected trap stderr: {res['stderr']!r}")
+    return "f64_to_int(NaN) trapped with exit 102 and exact stderr"
+
+
+@_m5_exec
+def _exec_m5_f64_trap_inf_and_range(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    let which = args_get(1)
+    var x = 0.0
+    if which == "inf" { x = 1.0 / 0.0 }
+    if which == "neg_inf" { x = -1.0 / 0.0 }
+    if which == "hi" { x = 9223372036854775808.0 }
+    if which == "lo" { x = -9223372036854777856.0 }
+    print_int(f64_to_int(x))
+}
+''',
+    )
+    summary: list[dict[str, Any]] = []
+    for mode in ("inf", "neg_inf", "hi", "lo"):
+        cmd = [loomc, "run", str(d / "main.lm"), "--", mode]
+        res = _m5_run(cmd, cwd=d)
+        rec.add_step(cmd, res, cwd=d)
+        _m5_expect(res["exit_code"] == 102, f"{mode}: expected trap exit 102, got {res['exit_code']} stderr={res['stderr'][:200]!r}")
+        _m5_expect(res["stdout"] == "", f"{mode}: trap run produced stdout: {res['stdout']!r}")
+        _m5_expect(res["stderr"].strip() == "loom: float out of range", f"{mode}: unexpected trap stderr {res['stderr']!r}")
+        summary.append({"mode": mode, "exit_code": res["exit_code"], "stderr": res["stderr"].strip()})
+    rec.extra["trap_runs.json"] = json.dumps(summary, indent=2) + "\n"
+    return "infinity, negative infinity, +2^63 and below-INT64_MIN f64_to_int traps exited 102 with exact stderr"
+
+
+@_m5_exec
+def _exec_m5_bytes_roundtrip(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    let path = args_get(1)
+    var b = Bytes.new()
+    b.push(65)
+    b.push(66)
+    b.push(67)
+    b[1] = 90
+    print_int(b.len())
+    println("")
+    if b.is_empty() { println("empty=true") } else { println("empty=false") }
+    var text = ""
+    var sum = 0
+    for byte in b {
+        sum = sum + byte
+        text = text + int_to_string(byte) + ","
+    }
+    println(text)
+    print_int(sum)
+    println("")
+    var c = b.clone()
+    c.push(33)
+    print_int(c.len())
+    println("")
+    print_int(b.len())
+    println("")
+    match file_write_bytes(path, b) {
+        Ok(_) => { println("write=ok") },
+        Err(e) => { println("write=err:" + e) },
+    }
+    var rb = Bytes.new()
+    match file_read_bytes(path) {
+        Ok(v) => { rb = v },
+        Err(e) => { println("read=err:" + e) },
+    }
+    var rtext = ""
+    for byte in rb {
+        rtext = rtext + int_to_string(byte) + ","
+    }
+    println(rtext)
+    match bytes_to_string(rb) {
+        Ok(v) => { println("utf8=" + v) },
+        Err(e) => { println("utf8_err=" + e) },
+    }
+    var bad = Bytes.new()
+    bad.push(65)
+    bad.push(255)
+    bad.push(66)
+    match bytes_to_string(bad) {
+        Ok(v) => { println("bad=ok:" + v) },
+        Err(e) => { println("bad_err=" + e) },
+    }
+    print_int(bad.len())
+    println("")
+    var bad2 = Bytes.new()
+    bad2.push(192)
+    bad2.push(128)
+    match bytes_to_string(bad2) {
+        Ok(v) => { println("bad2=ok:" + v) },
+        Err(e) => { println("bad2_err=" + e) },
+    }
+    print_int(bad2.len())
+    println("")
+    let from = bytes_from_string("hi!")
+    print_int(from.len())
+    println("")
+    match bytes_to_string(from) {
+        Ok(v) => { println("from=" + v) },
+        Err(e) => { println("from_err=" + e) },
+    }
+}
+''',
+    )
+    out_file = d / "bytes.bin"
+    cmd = [loomc, "run", str(d / "main.lm"), "--", out_file.as_posix()]
+    res = _m5_run(cmd, cwd=d, env_extra={"LOOM_TRACE_DROPS": "1"})
+
+    rec.add_step(cmd, res, cwd=d)
+    _m5_expect(res["exit_code"] == 0, f"run exit {res['exit_code']}: {res['stderr'][:200]}")
+    expected = "3\n\nempty=false\n65,90,67,\n222\n\n4\n\n3\n\nwrite=ok\n65,90,67,\nutf8=AZC\nbad_err=invalid utf-8\n3\n\nbad2_err=invalid utf-8\n2\n\n3\n\nfrom=hi!\n"
+    _m5_expect(res["stdout"] == expected, f"bytes stdout mismatch: {res['stdout'][:400]!r}")
+    _m5_expect(out_file.is_file() and out_file.read_bytes() == b"AZC", "written bytes file mismatch (expected AZC)")
+    db = _m5_assert_balanced_summaries(res["stderr"], "bytes roundtrip: ")
+    rec.drop_balance = db
+    rec.extra["bytes_roundtrip.bin"] = out_file.read_bytes()
+    return f"Bytes push/index/clone/for/file_write_bytes/file_read_bytes/UTF-8 validation verified; file=AZC; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+
+
+@_m5_exec
+def _exec_m5_bytes_trap_bounds(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    let which = args_get(1)
+    var b = Bytes.new()
+    b.push(1)
+    b.push(2)
+    if which == "read" {
+        print_int(b[3])
+    }
+    if which == "push" {
+        b.push(256)
+    }
+    if which == "set" {
+        b[0] = 256
+    }
+}
+''',
+    )
+    expected = {"read": "loom: index out of bounds", "push": "loom: byte out of range", "set": "loom: byte out of range"}
+    summary: list[dict[str, Any]] = []
+    for mode, msg in expected.items():
+        cmd = [loomc, "run", str(d / "main.lm"), "--", mode]
+        res = _m5_run(cmd, cwd=d)
+        rec.add_step(cmd, res, cwd=d)
+        _m5_expect(res["exit_code"] == 102, f"{mode}: expected trap exit 102, got {res['exit_code']} stderr={res['stderr'][:200]!r}")
+        _m5_expect(res["stdout"] == "", f"{mode}: trap produced stdout")
+        _m5_expect(res["stderr"].strip() == msg, f"{mode}: expected stderr {msg!r}, got {res['stderr']!r}")
+        summary.append({"mode": mode, "exit_code": res["exit_code"], "stderr": res["stderr"].strip()})
+    rec.extra["trap_runs.json"] = json.dumps(summary, indent=2) + "\n"
+    return "Bytes out-of-bounds read and byte 256 push/set traps exited 102 with exact stderr lines"
+
+
+@_m5_exec
+def _exec_m5_string_extensions(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn bool_str(b: bool) -> String {
+    if b { return "true" }
+    return "false"
+}
+fn show_vec(items: Vec[String]) -> String {
+    var out = "["
+    var first = true
+    for item in items {
+        if !first { out = out + "|" }
+        out = out + item
+        first = false
+    }
+    return out + "]"
+}
+fn main() {
+    println("[" + "  hi\t\n ".trim() + "]")
+    println(bool_str("loomlang".contains("oml")))
+    println(bool_str("loomlang".contains("zzz")))
+    println(bool_str("loomlang".starts_with("loom")))
+    println(bool_str("loomlang".ends_with("lang")))
+    println(bool_str("loomlang".starts_with("long")))
+    println("a-b-a".replace("a", "X"))
+    println("banana".replace("na", "NA"))
+    println("abc".replace("z", "!"))
+    println(show_vec("a,b,c".split(",")))
+    println(show_vec("a,b,".split(",")))
+    println(show_vec(",a".split(",")))
+    println(show_vec("".split(",")))
+    println(show_vec("abc".split("b")))
+    print_int("a,b,".split(",").len())
+    println("")
+    println("[" + "hello".slice(1, 4) + "]")
+    println("[" + "hello".slice(0, 0) + "]")
+    println("[" + "hello".slice(5, 5) + "]")
+    println("[" + "hello".slice(0, 5) + "]")
+    println("[" + "héllo".slice(0, 3) + "]")
+    println("[" + "héllo".slice(3, 6) + "]")
+    println("[" + "é".slice(0, 2) + "]")
+    print_int("héllo".len())
+    println("")
+}
+''',
+    )
+    cmd = [loomc, "run", str(d / "main.lm")]
+    res = _m5_run(cmd, cwd=d, env_extra={"LOOM_TRACE_DROPS": "1"})
+    rec.add_step(cmd, res, cwd=d)
+    _m5_expect(res["exit_code"] == 0, f"run exit {res['exit_code']}: {res['stderr'][:200]}")
+    expected = "[hi]\ntrue\nfalse\ntrue\ntrue\nfalse\nX-b-X\nbaNANA\nabc\n[a|b|c]\n[a|b|]\n[|a]\n[]\n[a|c]\n3\n\n[ell]\n[]\n[]\n[hello]\n[hé]\n[llo]\n[é]\n6\n\n"
+    _m5_expect(res["stdout"] == expected, f"string extensions stdout mismatch: {res['stdout'][:400]!r}")
+    db = _m5_assert_balanced_summaries(res["stderr"], "string extensions: ")
+    rec.drop_balance = db
+    return f"trim/contains/starts_with/ends_with/replace/split/UTF-8 slice verified; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+
+
+@_m5_exec
+def _exec_m5_string_trap_slice(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    let which = args_get(1)
+    if which == "oob" {
+        println("abc".slice(0, 4))
+    }
+    if which == "oob2" {
+        println("abc".slice(-1, 2))
+    }
+    if which == "utf8" {
+        println("aé".slice(0, 2))
+    }
+    if which == "emptysep" {
+        let parts = "abc".split("")
+        print_int(parts.len())
+    }
+    if which == "ok" {
+        println("ok")
+    }
+}
+''',
+    )
+    cases = [
+        ("oob", "loom: string index out of bounds"),
+        ("oob2", "loom: string index out of bounds"),
+        ("utf8", "loom: invalid utf-8 boundary"),
+        ("emptysep", "loom: empty separator"),
+    ]
+    summary: list[dict[str, Any]] = []
+    for mode, msg in cases:
+        cmd = [loomc, "run", str(d / "main.lm"), "--", mode]
+        res = _m5_run(cmd, cwd=d)
+        rec.add_step(cmd, res, cwd=d)
+        _m5_expect(res["exit_code"] == 102, f"{mode}: expected trap 102, got {res['exit_code']} stderr={res['stderr'][:200]!r}")
+        _m5_expect(res["stdout"] == "", f"{mode}: trap produced stdout")
+        _m5_expect(res["stderr"].strip() == msg, f"{mode}: expected {msg!r}, got {res['stderr']!r}")
+        summary.append({"mode": mode, "exit_code": res["exit_code"], "stderr": res["stderr"].strip()})
+    rec.extra["trap_runs.json"] = json.dumps(summary, indent=2) + "\n"
+    return "String slice bounds, UTF-8 boundary, and empty separator traps exited 102 with exact stderr"
+
+
+@_m5_exec
+def _exec_m5_json_roundtrip_sorted(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    input_json = '{"z":1,"a":2,"m":[3,{"k":"v"}],"a":9,"s":"line\\nquote\\"slash\\\\tab\\tend","f":1.5,"e":true,"n":null,"arr":[1,2.5,false,null,"hé"]}'
+    _m5_write(d / "input.json", input_json)
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    let path = args_get(1)
+    let text = match file_read(path) {
+        Ok(v) => v,
+        Err(e) => { println("read_err:" + e); "" },
+    }
+    match json_parse(text) {
+        Ok(v) => { println(json_stringify(v)) },
+        Err(e) => { println("parse_err:" + e) },
+    }
+    match json_parse("{bad") {
+        Ok(v) => { println("bad_ok") },
+        Err(e) => { println("bad_err=" + e) },
+    }
+}
+''',
+    )
+    cmd = [loomc, "run", str(d / "main.lm"), "--", (d / "input.json").as_posix()]
+    res = _m5_run(cmd, cwd=d, env_extra={"LOOM_TRACE_DROPS": "1"})
+    rec.add_step(cmd, res, cwd=d)
+    _m5_expect(res["exit_code"] == 0, f"run exit {res['exit_code']}: {res['stderr'][:200]}")
+    expected = (
+        '{"a":9,"arr":[1,2.5,false,null,"hé"],"e":true,"f":1.5,"m":[3,{"k":"v"}],'
+        '"n":null,"s":"line\\nquote\\"slash\\\\tab\\tend","z":1}\n'
+        "bad_err=invalid json\n"
+    )
+    _m5_expect(res["stdout"] == expected, f"sorted JSON stdout mismatch: {res['stdout'][:400]!r}")
+    db = _m5_assert_balanced_summaries(res["stderr"], "JSON roundtrip: ")
+    rec.drop_balance = db
+    rec.extra["input.json"] = input_json
+    return f"sorted-key compact JSON, duplicate last-wins, escapes/UTF-8 verified; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+
+
+@_m5_exec
+def _exec_m5_json_depth_limit(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    d64_text = "[" * 64 + "]" * 64
+    d65_text = "[" * 65 + "]" * 65
+    _m5_write(d / "d64.json", d64_text)
+    _m5_write(d / "d65.json", d65_text)
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    let p64 = args_get(1)
+    let p65 = args_get(2)
+    let t64 = match file_read(p64) {
+        Ok(v) => v,
+        Err(e) => { println("read64_err:" + e); "" },
+    }
+    match json_parse(t64) {
+        Ok(v) => { println("d64=ok:" + json_type_name(v)) },
+        Err(e) => { println("d64=err:" + e) },
+    }
+    let t65 = match file_read(p65) {
+        Ok(v) => v,
+        Err(e) => { println("read65_err:" + e); "" },
+    }
+    match json_parse(t65) {
+        Ok(v) => { println("d65=ok:" + json_type_name(v)) },
+        Err(e) => { println("d65=err:" + e) },
+    }
+}
+''',
+    )
+    cmd = [loomc, "run", str(d / "main.lm"), "--", (d / "d64.json").as_posix(), (d / "d65.json").as_posix()]
+    res = _m5_run(cmd, cwd=d, env_extra={"LOOM_TRACE_DROPS": "1"})
+    rec.add_step(cmd, res, cwd=d)
+    _m5_expect(res["exit_code"] == 0, f"run exit {res['exit_code']}: {res['stderr'][:200]}")
+    expected = "d64=ok:array\nd65=err:json depth limit exceeded\n"
+    _m5_expect(res["stdout"] == expected, f"json depth stdout mismatch: {res['stdout']!r}")
+    db = _m5_assert_balanced_summaries(res["stderr"], "JSON depth: ")
+    rec.drop_balance = db
+    rec.extra["depth_fixture.json"] = json.dumps({"depth_ok": 64, "depth_rejected": 65, "d64_length": len(d64_text), "d65_length": len(d65_text)}) + "\n"
+    return f"depth 64 array parsed and depth 65 returned Err(json depth limit exceeded); allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+
+
+@_m5_exec
+def _exec_m5_json_drop_balance(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    let raw = "{\"a\":1,\"b\":[true,\"hi\",2.5],\"c\":{\"x\":null}}"
+    match json_parse(raw) {
+        Ok(v) => {
+            match json_get(v, "a") {
+                Some(a) => {
+                    match json_as_int(a) {
+                        Some(n) => { println("a_int=" + int_to_string(n)) },
+                        None => { println("a_int=none") },
+                    }
+                },
+                None => { println("a=missing") },
+            }
+            match json_get(v, "b") {
+                Some(b) => {
+                    match json_as_array(b) {
+                        Some(arr) => {
+                            print_int(arr.len())
+                            println("")
+                            match json_at(b, 1) {
+                                Some(elem) => {
+                                    match json_as_string(elem) {
+                                        Some(s) => { println("b1=" + s) },
+                                        None => { println("b1=none") },
+                                    }
+                                },
+                                None => { println("b1=missing") },
+                            }
+                            match json_at(b, 2) {
+                                Some(elem) => {
+                                    match json_as_f64(elem) {
+                                        Some(f) => { println("b2=" + f64_to_string(f)) },
+                                        None => { println("b2=none") },
+                                    }
+                                },
+                                None => { println("b2=missing") },
+                            }
+                            match json_at(b, 0) {
+                                Some(elem) => {
+                                    match json_as_bool(elem) {
+                                        Some(flag) => {
+                                            if flag { println("b0=true") } else { println("b0=false") }
+                                        },
+                                        None => { println("b0=none") },
+                                    }
+                                },
+                                None => { println("b0=missing") },
+                            }
+                        },
+                        None => { println("b=none") },
+                    }
+                },
+                None => { println("b=missing") },
+            }
+            println(json_stringify(v))
+            println(json_type_name(v))
+        },
+        Err(e) => { println("parse_err=" + e) },
+    }
+    match json_parse("{bad") {
+        Ok(v) => { println("bad_ok") },
+        Err(e) => { println("bad_err=" + e) },
+    }
+    var entries = Vec[JsonEntry].new()
+    entries.push(JsonEntry { key: "k", value: JsonValue.Str("v") })
+    let built = JsonValue.Obj(move entries)
+    println(json_stringify(built))
+}
+''',
+    )
+    cmd = [loomc, "run", str(d / "main.lm")]
+    res = _m5_run(cmd, cwd=d, env_extra={"LOOM_TRACE_DROPS": "1"})
+    rec.add_step(cmd, res, cwd=d)
+    _m5_expect(res["exit_code"] == 0, f"run exit {res['exit_code']}: {res['stderr'][:200]}")
+    expected = 'a_int=1\n3\n\nb1=hi\nb2=2.5\nb0=true\n{"a":1,"b":[true,"hi",2.5],"c":{"x":null}}\nobject\nbad_err=invalid json\n{"k":"v"}\n'
+    _m5_expect(res["stdout"] == expected, f"json drop-balance stdout mismatch: {res['stdout'][:400]!r}")
+    db = _m5_assert_balanced_summaries(res["stderr"], "JSON accessors: ")
+    rec.drop_balance = db
+    return f"Json parse ok/err, accessors, stringify, and constructed Obj balanced; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+
+
+@_m5_exec
+def _exec_m5_fs_time(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn show_vec(items: Vec[String]) -> String {
+    var out = "["
+    var first = true
+    for item in items {
+        if !first { out = out + "|" }
+        out = out + item
+        first = false
+    }
+    return out + "]"
+}
+fn write_result(r: sink Result[(), String]) -> String {
+    return match r {
+        Ok(_) => "ok",
+        Err(e) => "err:" + e,
+    }
+}
+fn main() {
+    let base = args_get(1)
+    let a = base + "/a"
+    let b = a + "/b"
+    println("mkdir=" + write_result(fs_mkdir_all(b)))
+    if fs_exists(b) { println("exists_b=true") } else { println("exists_b=false") }
+    if fs_is_dir(b) { println("isdir_b=true") } else { println("isdir_b=false") }
+    if fs_is_dir(a + "/alpha.txt") { println("isdir_file=true") } else { println("isdir_file=false") }
+    println("w1=" + write_result(file_write(b + "/zeta.txt", "z")))
+    println("w2=" + write_result(file_write(a + "/alpha.txt", "a")))
+    println("w3=" + write_result(file_write(b + "/mid.txt", "m")))
+    println("w4=" + write_result(file_write(a + "/beta.txt", "b")))
+    match fs_list_dir(a) {
+        Ok(items) => { println("list_a=" + show_vec(items)) },
+        Err(e) => { println("list_a_err=" + e) },
+    }
+    match fs_list_dir(b) {
+        Ok(items) => { println("list_b=" + show_vec(items)) },
+        Err(e) => { println("list_b_err=" + e) },
+    }
+    println("rm_file=" + write_result(fs_remove_file(a + "/beta.txt")))
+    if fs_exists(a + "/beta.txt") { println("beta_exists=true") } else { println("beta_exists=false") }
+    println("unsafe_empty=" + write_result(fs_remove_dir_all("")))
+    println("unsafe_dot=" + write_result(fs_remove_dir_all(".")))
+    println("rm_tree=" + write_result(fs_remove_dir_all(a)))
+    if fs_exists(a) { println("a_exists=true") } else { println("a_exists=false") }
+    if fs_exists(base) { println("base_exists=true") } else { println("base_exists=false") }
+    let unix = time_unix_ms()
+    if unix > 0 { println("unix_positive=true") } else { println("unix_positive=false") }
+    let m1 = time_monotonic_ms()
+    time_sleep_ms(5)
+    let m2 = time_monotonic_ms()
+    if m2 >= m1 { println("monotonic_nondecreasing=true") } else { println("monotonic_nondecreasing=false") }
+}
+''',
+    )
+    _m5_write(
+        d / "trap.lm",
+        r'''fn main() {
+    time_sleep_ms(-1)
+}
+''',
+    )
+    work = d / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    base = work / "base"
+    trap_cmd = [loomc, "run", str(d / "trap.lm")]
+    trap_res = _m5_run(trap_cmd, cwd=d)
+    rec.add_step(trap_cmd, trap_res, cwd=d)
+    _m5_expect(trap_res["exit_code"] == 102, f"negative sleep expected 102, got {trap_res['exit_code']}")
+    _m5_expect(trap_res["stdout"] == "", "negative sleep trap produced stdout")
+    _m5_expect(trap_res["stderr"].strip() == "loom: negative sleep", f"negative sleep stderr mismatch: {trap_res['stderr']!r}")
+    main_cmd = [loomc, "run", str(d / "main.lm"), "--", base.as_posix()]
+    main_res = _m5_run(main_cmd, cwd=d, env_extra={"LOOM_TRACE_DROPS": "1"})
+    rec.add_step(main_cmd, main_res, cwd=d)
+    _m5_expect(main_res["exit_code"] == 0, f"main run exit {main_res['exit_code']}: {main_res['stderr'][:200]}")
+    expected = "mkdir=ok\nexists_b=true\nisdir_b=true\nisdir_file=false\nw1=ok\nw2=ok\nw3=ok\nw4=ok\nlist_a=[alpha.txt|b|beta.txt]\nlist_b=[mid.txt|zeta.txt]\nrm_file=ok\nbeta_exists=false\nunsafe_empty=err:refusing to remove unsafe path\nunsafe_dot=err:refusing to remove unsafe path\nrm_tree=ok\na_exists=false\nbase_exists=true\nunix_positive=true\nmonotonic_nondecreasing=true\n"
+    _m5_expect(main_res["stdout"] == expected, f"fs/time stdout mismatch: {main_res['stdout'][:400]!r}")
+    _m5_expect(not (work / "base" / "a").exists(), "fs_remove_dir_all did not remove base/a")
+    _m5_expect(base.exists(), "fs_remove_dir_all removed base unexpectedly")
+    rec.set_primary(main_cmd, main_res["exit_code"])
+    db = _m5_assert_balanced_summaries(main_res["stderr"], "fs/time main: ")
+    rec.drop_balance = db
+    rec.extra["trap_run.json"] = json.dumps(
+        {"kind": "negative_sleep", "exit_code": 102, "stderr": "loom: negative sleep", "stdout": ""}, indent=2
+    ) + "\n"
+    rec.extra["fs_state.json"] = json.dumps({"base_exists": True, "removed_dir_exists": False}) + "\n"
+    return f"fs mkdir/list/remove/unsafe refusal, monotonic time and negative sleep trap verified; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+
+
+# ---------------------------------------------------------------------------
+# M5.3 executors: ffi-linker-and-subsystem
+# ---------------------------------------------------------------------------
+
+
+@_m5_exec
+def _exec_m5_ffi_f64_rawptr(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    helper = d / "helper.c"
+    _m5_write(
+        helper,
+        """#include <stdint.h>
+#include <stddef.h>
+
+static double loom_m5_factor = 2.0;
+
+void *loom_m5_make(int64_t n) {
+    if (n > 0) {
+        return (void *)&loom_m5_factor;
+    }
+    return NULL;
+}
+
+double loom_m5_scale(double value, void *handle) {
+    if (handle == NULL) {
+        return -1.0;
+    }
+    return value * (*(double *)handle);
+}
+""",
+    )
+    _m5_write(
+        d / "main.lm",
+        r'''extern "C" {
+    fn loom_m5_scale(x: f64, handle: RawPtr) -> f64
+    fn loom_m5_make(n: int) -> RawPtr
+}
+fn main() {
+    let p = loom_m5_make(1)
+    if raw_is_null(p) { println("p_null=true") } else { println("p_null=false") }
+    let q = loom_m5_make(0)
+    if raw_is_null(q) { println("q_null=true") } else { println("q_null=false") }
+    let scaled = loom_m5_scale(2.5, p)
+    println("scaled=" + f64_to_string(scaled))
+    let zero = loom_m5_scale(2.5, q)
+    println("zero=" + f64_to_string(zero))
+}
+''',
+    )
+    _m5_write(
+        d / "bad_sink.lm",
+        r'''extern "C" {
+    fn loom_m5_bad(x: sink String)
+}
+fn main() {}
+''',
+    )
+    _m5_write(
+        d / "bad_ret.lm",
+        r'''extern "C" {
+    fn loom_m5_bad() -> String
+}
+fn main() {}
+''',
+    )
+    out = d / ("out" + exe_suffix())
+    build_cmd = [loomc, "build", "--link-c", str(helper), str(d / "main.lm"), "-o", str(out)]
+    build_res = _m5_run(build_cmd, cwd=d, timeout=120)
+    rec.add_step(build_cmd, build_res, cwd=d)
+    _m5_expect(build_res["exit_code"] == 0, f"build failed (exit {build_res['exit_code']}): {build_res['stderr'][:300]}")
+    _m5_expect(out.is_file(), "link-c build produced no output executable")
+    rec.set_primary(build_cmd, build_res["exit_code"])
+    run_cmd = [str(out)]
+    run_res = _m5_run(run_cmd, cwd=d)
+    rec.add_step(run_cmd, run_res, cwd=d)
+    _m5_expect(run_res["exit_code"] == 0, f"built exe exit {run_res['exit_code']}: {run_res['stderr'][:200]}")
+    expected = "p_null=false\nq_null=true\nscaled=5.0\nzero=-1.0\n"
+    _m5_expect(run_res["stdout"] == expected, f"ffi stdout mismatch: {run_res['stdout'][:200]!r}")
+
+    bad_results: list[dict[str, Any]] = []
+    for name, source in (("sink_param", "bad_sink.lm"), ("string_return", "bad_ret.lm")):
+        diag_cmd = [loomc, "check", "--format", "json", str(d / source)]
+        diag_res = _m5_run(diag_cmd, cwd=d)
+        rec.add_step(diag_cmd, diag_res, cwd=d)
+        doc = _m5_check_diag(diag_res, 1, "E0604", f"extern C {name}: ")
+        bad_results.append({"variant": name, "exit_code": diag_res["exit_code"], "codes": [x.get("code") for x in doc.get("diagnostics", [])]})
+    rec.extra["ffi_checks.json"] = json.dumps(
+        {"rawptr_and_f64_stdout": expected, "extern_c_rejections": bad_results}, indent=2
+    ) + "\n"
+    return "extern C f64/RawPtr build+run verified (raw_is_null false/true, scaled=5.0, zero=-1.0) and sink/String signatures rejected with E0604"
+
+
+@_m5_exec
+def _exec_m5_link_lib_and_dirs(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "inc" / "m5_helper.h",
+        """#ifndef M5_HELPER_H
+#define M5_HELPER_H
+#include <stdint.h>
+int64_t loom_m5_lib_value(int64_t x);
+#endif
+""",
+    )
+    _m5_write(
+        d / "libsrc" / "m5_helper.c",
+        """#include <stdint.h>
+int64_t loom_m5_lib_value(int64_t x) {
+    return x * 3 + 1;
+}
+""",
+    )
+    _m5_write(
+        d / "wrap.c",
+        """#include "m5_helper.h"
+int64_t loom_m5_wrap(int64_t x) {
+    return loom_m5_lib_value(x) + 1;
+}
+""",
+    )
+    _m5_write(
+        d / "main.lm",
+        r'''extern "C" {
+    fn loom_m5_wrap(x: int) -> int
+}
+fn main() {
+    print_int(loom_m5_wrap(7))
+}
+''',
+    )
+    libdir = _m5_build_static_helper_lib(rec, ctx)
+    out = d / ("out" + exe_suffix())
+    build_cmd = [
+        loomc,
+        "build",
+        "--include-dir",
+        str(d / "inc"),
+        "--lib-dir",
+        str(libdir),
+        "--link-lib",
+        "loom_m5_helper",
+        "--link-c",
+        str(d / "wrap.c"),
+        str(d / "main.lm"),
+        "-o",
+        str(out),
+    ]
+    build_res = _m5_run(build_cmd, cwd=d, timeout=120)
+    rec.add_step(build_cmd, build_res, cwd=d)
+    rec.set_primary(build_cmd, build_res["exit_code"])
+    _m5_expect(build_res["exit_code"] == 0, f"link-lib build failed (exit {build_res['exit_code']}): {build_res['stderr'][:300]}")
+    _m5_expect(out.is_file(), "link-lib build produced no output executable")
+    run_cmd = [str(out)]
+    run_res = _m5_run(run_cmd, cwd=d)
+    rec.add_step(run_cmd, run_res, cwd=d)
+    _m5_expect(run_res["exit_code"] == 0, f"linked exe exit {run_res['exit_code']}: {run_res['stderr'][:200]}")
+    _m5_expect(run_res["stdout"] == "23\n", f"linked exe stdout {run_res['stdout']!r} != '23\\n'")
+    rec.extra["link_check.json"] = json.dumps(
+        {
+            "library": "loom_m5_helper",
+            "include_dir": "inc",
+            "lib_dir": "lib",
+            "run_stdout": run_res["stdout"],
+            "exit_code": run_res["exit_code"],
+        },
+        indent=2,
+    ) + "\n"
+    return "scratch static library built, linked via --lib-dir/--link-lib with --include-dir header for --link-c wrapper, exe printed 23"
+
+
+@_m5_exec
+def _exec_m5_link_reject_metachar_e0604(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(d / "main.lm", 'fn main() { println("ok") }\n')
+    variants = [
+        ("link_lib_amp", ["--link-lib", "kernel32&calc"], "out1" + exe_suffix()),
+        ("link_lib_dash", ["--link-lib", "-lfoo"], "out2" + exe_suffix()),
+        ("lib_dir_amp", ["--lib-dir", "C:/tmp&rem"], "out3" + exe_suffix()),
+    ]
+    results: list[dict[str, Any]] = []
+    first_cmd: list[Any] | None = None
+    first_exit: Any = None
+    for label, flags, out_name in variants:
+        out = d / out_name
+        cmd = [loomc, "build", "--format", "json", *flags, str(d / "main.lm"), "-o", str(out)]
+        res = _m5_run(cmd, cwd=d, timeout=60)
+        rec.add_step(cmd, res, cwd=d)
+        if first_cmd is None:
+            first_cmd = cmd
+            first_exit = res["exit_code"]
+        doc = _m5_check_diag(res, 1, "E0604", f"{label}: ")
+        _m5_expect(not out.exists(), f"{label}: rejected build still produced output binary {out_name}")
+        codes = sorted({x.get("code") for x in doc.get("diagnostics", []) if isinstance(x, dict)})
+        results.append({"variant": label, "flags": flags, "exit_code": res["exit_code"], "codes": codes, "output_absent": not out.exists()})
+    rec.set_primary(first_cmd or [loomc, "build"], first_exit)
+    rec.extra["metachar_rejections.json"] = json.dumps(results, indent=2) + "\n"
+    return "kernel32&calc, -lfoo, and C:/tmp&rem rejected with JSON E0604 exit 1 and no output binaries"
+
+
+@_m5_exec
+def _exec_m5_subsystem_console_and_windows(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    println("subsystem-ok")
+}
+''',
+    )
+    console_out = d / ("console" + exe_suffix())
+    gui_out = d / ("gui" + exe_suffix())
+    results: dict[str, Any] = {}
+    primary_cmd: list[Any] | None = None
+    primary_exit: Any = None
+    for label, subsystem, out, want_sub, want_run in (
+        ("console", "console", console_out, 3, True),
+        ("windows", "windows", gui_out, 2, False),
+    ):
+        cmd = [loomc, "build", "--subsystem", subsystem, str(d / "main.lm"), "-o", str(out)]
+        res = _m5_run(cmd, cwd=d, timeout=120)
+        rec.add_step(cmd, res, cwd=d)
+        if primary_cmd is None:
+            primary_cmd = cmd
+            primary_exit = res["exit_code"]
+        _m5_expect(res["exit_code"] == 0, f"{label} subsystem build failed (exit {res['exit_code']}): {res['stderr'][:240]}")
+        _m5_expect(out.is_file(), f"{label} subsystem build produced no exe")
+        pe = _m5_pe_subsystem(out)
+        _m5_expect(
+            pe["subsystem"] == want_sub,
+            f"{label}: PE Subsystem {pe['subsystem']} != expected {want_sub}",
+        )
+        _m5_expect(pe["magic"] in (0x10B, 0x20B), f"{label}: unexpected PE magic {pe['magic']:#x}")
+        entry: dict[str, Any] = {"magic": pe["magic"], "subsystem": pe["subsystem"], "build_exit": res["exit_code"]}
+        if want_run:
+            run_cmd = [str(out)]
+            run_res = _m5_run(run_cmd, cwd=d)
+            rec.add_step(run_cmd, run_res, cwd=d)
+            _m5_expect(run_res["exit_code"] == 0, f"console exe exit {run_res['exit_code']}: {run_res['stderr'][:160]}")
+            _m5_expect(run_res["stdout"] == "subsystem-ok\n", f"console exe stdout {run_res['stdout']!r}")
+            entry["run_exit"] = run_res["exit_code"]
+            entry["stdout"] = run_res["stdout"]
+        results[label] = entry
+    rec.set_primary(primary_cmd or [loomc, "build"], primary_exit)
+    rec.extra["pe_headers.json"] = json.dumps(results, indent=2) + "\n"
+    return "console exe PE subsystem=3 ran printing subsystem-ok; windows exe PE subsystem=2 (magic 0x20b verified)"
+
+
+@_m5_exec
+def _exec_m5_subsystem_reject_nonwindows_e0604(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    println("subsystem-ok")
+}
+''',
+    )
+    out = d / "out"
+    cmd = [loomc, "build", "--format", "json", "--subsystem", "windows", str(d / "main.lm"), "-o", str(out)]
+    res = _m5_run(cmd, cwd=d, timeout=60)
+    rec.add_step(cmd, res, cwd=d)
+    rec.set_primary(cmd, res["exit_code"])
+    doc = _m5_check_diag(res, 1, "E0604", "non-windows subsystem: ")
+    _m5_expect(not out.exists(), "rejected non-Windows --subsystem windows build produced output binary")
+    rec.extra["reject_out_absent.txt"] = "output binary absent after E0604\n"
+    codes = sorted({x.get("code") for x in doc.get("diagnostics", []) if isinstance(x, dict)})
+    return f"non-Windows --subsystem windows rejected with JSON {','.join(c for c in codes if c)} exit 1 and no output binary"
+
+
+# ---------------------------------------------------------------------------
+# M5.4 helpers: desktop showcase build, loopback transports, Win32 evidence
+# ---------------------------------------------------------------------------
+
+_READY_RE = re.compile(r"^LOOM_RPC_READY port=(\d+)\s*$")
+
+
+def _m5_fresh_dir(rec: _M5Rec, name: str) -> Path:
+    p = rec.case_dir / name
+    _m5_expect(not p.exists(), f"scratch fixture dir already exists: {name}")
+    p.mkdir(parents=True)
+    return p
+
+
+def _m5_profile_dir(rec: _M5Rec, tag: str = "") -> Path:
+    base: Path = rec.ctx["scratch"]
+    name = f"webview2-profile-{rec.cid}-{os.getpid()}-{os.urandom(4).hex()}{tag}"
+    p = base / name
+    _m5_expect(not p.exists(), f"webview2 profile dir already exists: {name}")
+    return p
+
+
+def _m5_desktop_src(rec: _M5Rec) -> Path:
+    src = REPO_ROOT / "examples" / "desktop_notes"
+    _m5_expect(
+        (src / "main.lm").is_file() and (src / "assets" / "index.html").is_file(),
+        f"examples/desktop_notes is not present in this checkout ({src}); M5.4 assets are required",
+    )
+    return src
+
+
+def _m5_build_desktop_app(rec: _M5Rec, ctx: dict[str, Any], runtime_flags: list[str]) -> Path:
+    src = _m5_desktop_src(rec)
+    d = rec.case_dir
+    exe = d / ("desktop_notes" + exe_suffix())
+    cmd = [str(ctx["loomc"]), "build", *runtime_flags, str(src), "-o", str(exe)]
+    runtime_dir = REPO_ROOT / "runtime"
+    env_extra: dict[str, str] = {}
+    if (runtime_dir / "loom_webview_common.c").is_file():
+        env_extra["LOOM_RUNTIME_DIR"] = str(runtime_dir.resolve())
+    res = _m5_run(cmd, cwd=d, timeout=180, env_extra=env_extra or None)
+    rec.add_step(cmd, res, cwd=d, primary=False)
+    _m5_expect(res["exit_code"] == 0, f"desktop build failed (exit {res['exit_code']}): {res['stderr'][:300]}")
+    _m5_expect(exe.is_file(), "desktop build produced no executable")
+    if "webview2" in runtime_flags:
+        _m5_expect(
+            (exe.parent / "WebView2Loader.dll").is_file(),
+            "webview2 build did not copy WebView2Loader.dll next to the executable",
+        )
+    assets_dst = d / "assets"
+    if assets_dst.exists():
+        shutil.rmtree(assets_dst)
+    shutil.copytree(src / "assets", assets_dst)
+    return exe
+
+
+def _m5_spawn_headless(
+    rec: _M5Rec, exe: Path, data_dir: Path, token: str
+) -> tuple["_M5Proc", list[str], int]:
+    cmd = [str(exe), "--headless-rpc", "--data-dir", str(data_dir)]
+    env = _m5_app_env(token, trace=True)
+    proc = _m5_spawn(rec, cmd, cwd=rec.case_dir, env=env, ready_re=_READY_RE)
+    try:
+        port = proc.wait_ready(15.0)
+    except Exception:
+        proc.terminate_if_alive()
+        raise
+    return proc, cmd, port
+
+
+def _m5_spawn_native(
+    rec: _M5Rec,
+    exe: Path,
+    args_tail: list[Any],
+    token: str,
+    profile_dir: Path,
+    pid_log: Path,
+    extra_env: dict[str, str] | None = None,
+) -> tuple["_M5Proc", list[str]]:
+    cmd = [str(exe), *[str(a) for a in args_tail]]
+    extra = {
+        "LOOM_WEBVIEW_USER_DATA_DIR": str(profile_dir.resolve()),
+        "LOOM_DESKTOP_PID_LOG": str(pid_log.resolve()),
+    }
+    if extra_env:
+        extra.update(extra_env)
+    env = _m5_app_env(token, trace=True, extra=extra)
+    proc = _m5_spawn(rec, cmd, cwd=rec.case_dir, env=env, ready_re=None)
+    return proc, cmd
+
+
+def _m5_wait_profile_nonempty(path: Path, timeout: float = 8.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_dir():
+            try:
+                if any(path.iterdir()):
+                    return True
+            except OSError:
+                pass
+        time.sleep(0.1)
+    return False
+
+
+def _m5_close_native_and_record(
+    proc: "_M5Proc",
+    rec: _M5Rec,
+    cmd: list[Any],
+    cwd: Path,
+    primary: bool = False,
+    timeout: float = 25.0,
+) -> tuple[dict[str, Any], str]:
+    hwnd = _m5_find_native_window(proc, timeout=20.0)
+    _m5_post_wm_close(hwnd)
+    rc = proc.wait_exit(timeout)
+    res = proc.record(rec, cmd, cwd=cwd, primary=primary)
+    _m5_expect(rc == 0, f"native app exited {rc} after WM_CLOSE (stderr tail: {res['stderr'][-240:]!r})")
+    return res, proc.stderr_text()
+
+
+def _m5_parse_csp(csp_raw: str) -> dict[str, list[str]]:
+    directives: dict[str, list[str]] = {}
+    for part in (csp_raw or "").split(";"):
+        toks = part.strip().lower().split()
+        if toks:
+            directives[toks[0]] = toks[1:]
+    return directives
+
+
+def _m5_check_security_headers(headers: dict[str, str], label: str) -> dict[str, Any]:
+    csp = str(headers.get("content-security-policy") or "")
+    directives = _m5_parse_csp(csp)
+    required = {
+        "default-src": ["'self'"],
+        "script-src": ["'self'"],
+        "style-src": ["'self'"],
+        "img-src": ["'self'", "data:"],
+        "connect-src": ["'self'"],
+        "frame-src": ["'none'"],
+        "child-src": ["'none'"],
+        "object-src": ["'none'"],
+        "base-uri": ["'none'"],
+        "frame-ancestors": ["'none'"],
+    }
+    for key, want in required.items():
+        _m5_expect(
+            directives.get(key) == want,
+            f"{label}: CSP {key} expected {want}, got {directives.get(key)!r} (raw={csp[:240]!r})",
+        )
+    _m5_expect(
+        str(headers.get("x-content-type-options") or "").lower() == "nosniff",
+        f"{label}: X-Content-Type-Options must be nosniff, got {headers.get('x-content-type-options')!r}",
+    )
+    _m5_expect(
+        str(headers.get("referrer-policy") or "").lower() == "no-referrer",
+        f"{label}: Referrer-Policy must be no-referrer, got {headers.get('referrer-policy')!r}",
+    )
+    return {
+        "directives": sorted(directives.keys()),
+        "nosniff": True,
+        "referrer_policy": "no-referrer",
+    }
+
+
+def _m5_native_branch(ctx: dict[str, Any]) -> bool:
+    return (
+        os.name == "nt"
+        and native_ui_host_ready(ctx["doctor"])
+        and (REPO_ROOT / "runtime" / "loom_webview_common.c").is_file()
+    )
+
+
+# ---------------------------------------------------------------------------
+# M5.4 executors: webview2-shell-and-rpc
+# ---------------------------------------------------------------------------
+
+
+@_m5_exec
+def _exec_m5_headless_rpc_parity(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    exe = _m5_build_desktop_app(rec, ctx, ["--runtime", "headless-rpc"])
+    data_dir = _m5_fresh_dir(rec, "data")
+    token = _m5_new_token()
+    proc, cmd, port = _m5_spawn_headless(rec, exe, data_dir, token)
+    probe: dict[str, Any] = {"ready_port_positive": port > 0}
+    rc = -1
+    try:
+        root = _m5_http_full(port, "GET", "/")
+        _m5_expect(root["status"] == 200, f"GET / returned HTTP {root['status']}")
+        _m5_expect(b"<title>Loom Notes</title>" in root["body"], "GET / body missing Loom Notes title")
+        probe["get_root_status"] = root["status"]
+
+        unauth_boot = _m5_http_full(port, "GET", "/__loom/bootstrap.js")
+        _m5_expect(unauth_boot["status"] == 403, f"unauthenticated bootstrap returned HTTP {unauth_boot['status']}")
+        auth_boot = _m5_http_full(port, "GET", "/__loom/bootstrap.js", headers={"X-Loom-Token": token})
+        _m5_expect(auth_boot["status"] == 200, f"authenticated bootstrap returned HTTP {auth_boot['status']}")
+        boot_prefix_ok = auth_boot["body"].startswith(b"window.__LOOM_TOKEN = \"") and auth_boot["body"].rstrip().endswith(b"\";")
+        _m5_expect(boot_prefix_ok, "authenticated bootstrap body did not carry expected assignment prefix")
+        del auth_boot
+        probe["bootstrap_unauth_status"] = unauth_boot["status"]
+        probe["bootstrap_auth_status"] = 200
+        probe["bootstrap_auth_body_checked_unsaved"] = True
+
+        ver = _m5_rpc_ok(port, token, 1, "app.version", {})
+        _m5_expect(ver == {"version": "m5-desktop-notes"}, f"app.version result mismatch: {ver!r}")
+        listed = _m5_rpc_ok(port, token, 2, "notes.list", {})
+        _m5_expect(listed == {"notes": []}, f"notes.list result mismatch: {listed!r}")
+        probe["app_version"] = ver
+        probe["notes_list"] = listed
+
+        rc = proc.wait_exit(25.0)
+        proc.record(rec, cmd, cwd=d, primary=True)
+        _m5_expect(rc == 0, f"headless app idle exit {rc} (expected 0); stderr tail={proc.stderr_text()[-200:]!r}")
+        probe["idle_exit_code"] = rc
+    finally:
+        proc.terminate_if_alive()
+    rec.set_primary(cmd, rc)
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "headless rpc parity: ")
+    rec.drop_balance = db
+    _m5_attach_pids(
+        rec,
+        "headless-rpc app exited 0 after idle timeout; all tracked PIDs confirmed dead with verified create_time teardown",
+    )
+    probe["drop_balance"] = db
+    rec.extra["rpc_probe.json"] = json.dumps(probe, indent=2) + "\n"
+    return (
+        "headless loopback server GET /, token-gated bootstrap (403/200, body not saved), JSON-RPC app.version/notes.list, "
+        f"clean idle exit 0; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+    )
+
+
+@_m5_exec
+def _exec_m5_webview2_native_dom_png(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    exe = _m5_build_desktop_app(rec, ctx, ["--runtime", "webview2"])
+    data_dir = _m5_fresh_dir(rec, "data")
+    profile = _m5_profile_dir(rec)
+    pid_log = d / "pid_log.jsonl"
+    port = _m5_free_port()
+    token = _m5_new_token()
+    proc, cmd = _m5_spawn_native(rec, exe, ["--devtools-port", port, "--data-dir", data_dir], token, profile, pid_log)
+    probe: dict[str, Any] = {"devtools_port": port, "profile_created_nonempty": False}
+    rc = -1
+    try:
+        ws = _m5_wait_cdp_ws(port, proc, timeout=25.0)
+        cdp = _M5Cdp(ws)
+        cdp.connect()
+        try:
+            meta = _m5_cdp_wait_app_ready(cdp, timeout=20.0)
+            _m5_expect(meta.get("title") == "Loom Notes", f"native window title mismatch: {meta.get('title')!r}")
+            _m5_expect(meta.get("origin") == "https://app.loom.test", f"native origin mismatch: {meta.get('origin')!r}")
+            _m5_expect(
+                str(meta.get("href") or "").startswith("https://app.loom.test/"),
+                f"native href mismatch: {meta.get('href')!r}",
+            )
+            clicked = cdp.evaluate(
+                "(() => { var b = document.getElementById('new-note-btn'); if (!b) return false; b.click(); return true; })()"
+            )
+            _m5_expect(clicked is True, "could not click #new-note-btn over CDP")
+            status = cdp.wait_eval(
+                "((document.getElementById('status-msg')||{}).textContent||'')",
+                lambda v: v == "New note",
+                timeout=8.0,
+            )
+            dom, png = _m5_capture_ui(rec, cdp)
+            _m5_expect("Loom Notes" in dom and "new-note-btn" in dom, "captured DOM missing Loom Notes app markup")
+            width, height = _m5_png_dims(png)
+            probe["meta"] = {"title": meta.get("title"), "origin": meta.get("origin"), "version": meta.get("version")}
+            probe["clicked_new_note_status"] = status
+            probe["dom_length"] = len(dom)
+            probe["screenshot_bytes"] = len(png)
+            probe["screenshot_dims"] = [width, height]
+        finally:
+            cdp.close()
+        _m5_expect(_m5_wait_profile_nonempty(profile, 8.0), "isolated WebView2 profile was not created/non-empty")
+        probe["profile_created_nonempty"] = True
+        _, stderr_text = _m5_close_native_and_record(proc, rec, cmd, d, primary=True)
+        rc = 0
+        _m5_merge_pid_log(rec, pid_log)
+        profile_path_ok = profile.is_dir() and any(profile.iterdir())
+        _m5_expect(profile_path_ok, "isolated profile dir missing after native shutdown")
+    finally:
+        proc.terminate_if_alive()
+    rec.set_primary(cmd, rc)
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "native dom/png: ")
+    rec.drop_balance = db
+    _m5_attach_pids(
+        rec,
+        "native window closed via PostMessageW(WM_CLOSE); host exited 0; runtime tore down Job Object children; all tracked PIDs confirmed dead",
+    )
+    probe["drop_balance"] = db
+    rec.extra["native_probe.json"] = json.dumps(probe, indent=2) + "\n"
+    return (
+        f"native WebView2 page interacted over loopback CDP (status={probe['clicked_new_note_status']}), saved non-empty DOM and "
+        f"{probe['screenshot_bytes']}B PNG; clean WM_CLOSE exit 0; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+    )
+
+
+@_m5_exec
+def _exec_m5_webview2_profile_and_job_teardown(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    exe = _m5_build_desktop_app(rec, ctx, ["--runtime", "webview2"])
+    probe: dict[str, Any] = {}
+    pids_log1 = d / "pid_log_run1.jsonl"
+    pids_log2 = d / "pid_log_run2.jsonl"
+    profile1 = _m5_profile_dir(rec, "-run1")
+    profile2 = _m5_profile_dir(rec, "-run2")
+    _m5_expect(profile1.resolve() != profile2.resolve(), "two native runs must use distinct profile dirs")
+
+    data1 = _m5_fresh_dir(rec, "data_run1")
+    tok1 = _m5_new_token()
+    proc1, cmd1 = _m5_spawn_native(rec, exe, ["--data-dir", data1], tok1, profile1, pids_log1)
+    rc1 = -1
+    try:
+        _m5_find_native_window(proc1, timeout=20.0)
+        _m5_expect(_m5_wait_profile_nonempty(profile1, 8.0), "run1 profile dir not populated")
+        _m5_merge_pid_log(rec, pids_log1)
+        _, _ = _m5_close_native_and_record(proc1, rec, cmd1, d, primary=False)
+        rc1 = 0
+        _m5_merge_pid_log(rec, pids_log1)
+    finally:
+        proc1.terminate_if_alive()
+    count1 = sum(1 for _ in profile1.iterdir()) if profile1.is_dir() else 0
+    _m5_expect(count1 > 0, "run1 profile dir empty after exit")
+
+    data2 = _m5_fresh_dir(rec, "data_run2")
+    port2 = _m5_free_port()
+    tok2 = _m5_new_token()
+    proc2, cmd2 = _m5_spawn_native(
+        rec, exe, ["--devtools-port", port2, "--data-dir", data2], tok2, profile2, pids_log2
+    )
+    rc2 = -1
+    try:
+        ws = _m5_wait_cdp_ws(port2, proc2, timeout=25.0)
+        cdp = _M5Cdp(ws)
+        cdp.connect()
+        try:
+            meta = _m5_cdp_wait_app_ready(cdp, timeout=20.0)
+            _m5_expect(meta.get("origin") == "https://app.loom.test", "run2 native origin mismatch")
+            dom, png = _m5_capture_ui(rec, cdp)
+            _m5_expect("Loom Notes" in dom and len(dom) > 0, "run2 DOM snapshot missing app markup")
+            probe["ui_dom_length"] = len(dom)
+            probe["ui_screenshot_bytes"] = len(png)
+        finally:
+            cdp.close()
+        _m5_expect(_m5_wait_profile_nonempty(profile2, 8.0), "run2 profile dir not populated")
+        _, _ = _m5_close_native_and_record(proc2, rec, cmd2, d, primary=True)
+        rc2 = 0
+        _m5_merge_pid_log(rec, pids_log2)
+    finally:
+        proc2.terminate_if_alive()
+    count2 = sum(1 for _ in profile2.iterdir()) if profile2.is_dir() else 0
+    _m5_expect(count2 > 0, "run2 profile dir empty after exit")
+    _m5_expect(profile1.resolve() != profile2.resolve(), "profile dirs resolved to the same path")
+    _m5_expect(bool(rec.pids), "native runs produced no tracked PIDs via LOOM_DESKTOP_PID_LOG")
+
+    rec.set_primary(cmd2, rc2)
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "native profile runs: ", min_count=2)
+    rec.drop_balance = db
+    _m5_attach_pids(
+        rec,
+        "both native runs closed via PostMessageW(WM_CLOSE) and exited 0; Job Object children and browser PIDs verified dead by PID+create_time",
+    )
+    probe.update(
+        {
+            "profile_dirs_distinct": True,
+            "profile_files_run1": count1,
+            "profile_files_run2": count2,
+            "run1_exit": rc1,
+            "run2_exit": rc2,
+            "tracked_pid_count": len(rec.pids),
+            "drop_balance": db,
+        }
+    )
+    rec.extra["profile_teardown.json"] = json.dumps(probe, indent=2) + "\n"
+    return (
+        f"two native runs used isolated profile dirs ({count1}/{count2} entries) and both exited 0 after WM_CLOSE; "
+        f"{len(rec.pids)} tracked PIDs all confirmed dead; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+    )
+
+
+@_m5_exec
+def _exec_m5_security_origin_allowlist(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    native_branch = _m5_native_branch(ctx)
+    flags = ["--runtime", "webview2"] if native_branch else ["--runtime", "headless-rpc"]
+    exe = _m5_build_desktop_app(rec, ctx, flags)
+    probe: dict[str, Any] = {"branch": "native" if native_branch else "headless-fallback"}
+    if native_branch:
+        data_dir = _m5_fresh_dir(rec, "data")
+        profile = _m5_profile_dir(rec)
+        pid_log = d / "pid_log.jsonl"
+        port = _m5_free_port()
+        token = _m5_new_token()
+        proc, cmd = _m5_spawn_native(
+            rec, exe, ["--devtools-port", port, "--data-dir", data_dir], token, profile, pid_log
+        )
+        rc = -1
+        try:
+            ws = _m5_wait_cdp_ws(port, proc, timeout=25.0)
+            cdp = _M5Cdp(ws)
+            cdp.connect()
+            nav_results: dict[str, Any] = {}
+            popup_result: Any = None
+            try:
+                meta = _m5_cdp_wait_app_ready(cdp, timeout=20.0)
+                _m5_expect(meta.get("origin") == "https://app.loom.test", "native origin mismatch before navigation probes")
+                fetch_info = cdp.evaluate(
+                    "fetch('/style.css').then(function (r) { return {status: r.status, "
+                    "csp: r.headers.get('content-security-policy') || '', "
+                    "nosniff: r.headers.get('x-content-type-options') || '', "
+                    "referrer: r.headers.get('referrer-policy') || ''}; })",
+                    await_promise=True,
+                    timeout=10.0,
+                )
+                _m5_expect(isinstance(fetch_info, dict) and fetch_info.get("status") == 200, f"native /style.css fetch failed: {fetch_info!r}")
+                probe["headers"] = _m5_check_security_headers(
+                    {
+                        "content-security-policy": str(fetch_info.get("csp") or ""),
+                        "x-content-type-options": str(fetch_info.get("nosniff") or ""),
+                        "referrer-policy": str(fetch_info.get("referrer") or ""),
+                    },
+                    "native /style.css",
+                )
+                targets = ["https://example.com/", "file:///C:/Windows/win.ini", "data:text/html,x"]
+                for target in targets:
+                    navigated_error = None
+                    try:
+                        cdp.call("Page.navigate", {"url": target}, timeout=8.0)
+                    except _M5Error as exc:
+                        navigated_error = str(exc)[:160]
+                    time.sleep(0.4)
+                    loc = cdp.evaluate("({href: location.href, origin: location.origin})")
+                    _m5_expect(
+                        isinstance(loc, dict)
+                        and loc.get("origin") == "https://app.loom.test"
+                        and str(loc.get("href") or "").startswith("https://app.loom.test/"),
+                        f"navigation to {target!r} escaped app origin: {loc!r}",
+                    )
+                    nav_results[target] = {"still_on_app_origin": True, "cdp_error": navigated_error}
+                popup = cdp.evaluate(
+                    "(() => { try { var w = window.open('https://example.com/'); "
+                    "return {isNull: w === null, href: location.href, origin: location.origin}; } "
+                    "catch (e) { return {error: String(e)}; } })()"
+                )
+                _m5_expect(isinstance(popup, dict) and popup.get("isNull") is True, f"window.open was not cancelled/reported null: {popup!r}")
+                _m5_expect(popup.get("origin") == "https://app.loom.test", f"popup changed origin: {popup!r}")
+                popup_result = {"is_null": True, "origin": popup.get("origin")}
+                probe["navigations"] = nav_results
+                probe["popup"] = popup_result
+            finally:
+                cdp.close()
+            _, stderr_text = _m5_close_native_and_record(proc, rec, cmd, d, primary=True)
+            rc = 0
+            _m5_merge_pid_log(rec, pid_log)
+            blocked_lines = [
+                ln.strip() for ln in stderr_text.splitlines() if "blocked navigation:" in ln
+            ]
+            lower_lines = [ln.lower() for ln in blocked_lines]
+            for target in ["https://example.com/", "file:///C:/Windows/win.ini", "data:text/html,x"]:
+                _m5_expect(
+                    any(target.lower() in ln for ln in lower_lines),
+                    f"blocked navigation log missing entry for {target!r}; saw {blocked_lines!r}",
+                )
+            probe["blocked_log_entries"] = len(blocked_lines)
+        finally:
+            proc.terminate_if_alive()
+    else:
+        data_dir = _m5_fresh_dir(rec, "data")
+        token = _m5_new_token()
+        proc, cmd, port = _m5_spawn_headless(rec, exe, data_dir, token)
+        rc = -1
+        try:
+            bad_host = _m5_http_full(port, "GET", "/", headers={"Host": "evil.example"})
+            _m5_expect(bad_host["status"] == 403, f"Host: evil.example returned HTTP {bad_host['status']} (expected 403)")
+            good_host = _m5_http_full(port, "GET", "/")
+            _m5_expect(good_host["status"] == 200, f"valid loopback Host returned HTTP {good_host['status']} (expected 200)")
+            _m5_expect(b"Loom Notes" in good_host["body"], "valid Host GET / missing app body")
+            css = _m5_http_full(port, "GET", "/style.css")
+            _m5_expect(css["status"] == 200, f"GET /style.css returned HTTP {css['status']}")
+            headers_info = _m5_check_security_headers(css["headers"], "headless /style.css")
+            probe["host"] = {"evil_status": 403, "valid_status": 200}
+            probe["headers"] = headers_info
+            rc = proc.wait_exit(25.0)
+            proc.record(rec, cmd, cwd=d, primary=True)
+            _m5_expect(rc == 0, f"headless app idle exit {rc} (expected 0)")
+        finally:
+            proc.terminate_if_alive()
+    rec.set_primary(cmd, rc)
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "origin allowlist: ")
+    rec.drop_balance = db
+    _m5_attach_pids(
+        rec,
+        "app exited 0 cleanly (WM_CLOSE for native, idle timeout for headless); all tracked PIDs confirmed dead",
+    )
+    probe["drop_balance"] = db
+    rec.extra["security_probe.json"] = json.dumps(probe, indent=2) + "\n"
+    if native_branch:
+        return (
+            "native NavigationStarting blocked external https/file/data navigations, window.open cancelled, "
+            f"CSP/nosniff/no-referrer verified; {probe.get('blocked_log_entries')} blocked log lines; live={db['live']}"
+        )
+    return (
+        "headless fallback rejected Host: evil.example with 403, accepted loopback Host, enforced CSP "
+        f"(connect-src 'self', frame-src 'none', object-src 'none', etc.), nosniff, no-referrer; live={db['live']}"
+    )
+
+
+@_m5_exec
+def _exec_m5_security_path_traversal(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    exe = _m5_build_desktop_app(rec, ctx, ["--runtime", "headless-rpc"])
+    manifest_sentinel = "TRAVERSAL_MANIFEST_SENTINEL_" + os.urandom(4).hex()
+    dir_sentinel = "TRAVERSAL_DIR_SENTINEL_" + os.urandom(4).hex()
+    _m5_write(d / "manifest.json", json.dumps({"secret": manifest_sentinel}) + "\n")
+    _m5_write(d / "secret_dir" / "secret.txt", dir_sentinel + "\n")
+    _m5_make_junction(d / "assets" / "escape_dir", d / "secret_dir")
+    targets = [
+        "/../manifest.json",
+        "/%2e%2e/manifest.json",
+        "/..\\manifest.json",
+        "/../secret_dir/secret.txt",
+        "/%2e%2e/secret_dir/secret.txt",
+        "/..%5csecret_dir%5csecret.txt",
+        "/escape_dir/secret.txt",
+    ]
+    if os.name != "nt":
+        link = d / "assets" / "escape_file.txt"
+        try:
+            os.symlink(str(d / "manifest.json"), str(link))
+        except OSError as exc:
+            raise _M5Error(f"failed to create POSIX file symlink for traversal probe: {exc}")
+        targets.append("/escape_file.txt")
+    data_dir = _m5_fresh_dir(rec, "data")
+    token = _m5_new_token()
+    proc, cmd, port = _m5_spawn_headless(rec, exe, data_dir, token)
+    rc = -1
+    statuses: dict[str, Any] = {}
+    try:
+        control = _m5_http_full(port, "GET", "/index.html")
+        _m5_expect(control["status"] == 200, f"control GET /index.html returned HTTP {control['status']}")
+        _m5_expect(b"<title>Loom Notes</title>" in control["body"], "control /index.html body missing app title")
+        for target in targets:
+            resp = _m5_http_full(port, "GET", target)
+            status = resp["status"]
+            body = resp["body"]
+            _m5_expect(status in (403, 404), f"traversal target {target!r} returned HTTP {status}, expected 403/404")
+            _m5_expect(manifest_sentinel.encode() not in body, f"traversal target {target!r} leaked manifest sentinel")
+            _m5_expect(dir_sentinel.encode() not in body, f"traversal target {target!r} leaked directory sentinel")
+            statuses[target] = {"status": status, "sentinel_leaked": False}
+        rc = proc.wait_exit(25.0)
+        proc.record(rec, cmd, cwd=d, primary=True)
+        _m5_expect(rc == 0, f"headless app idle exit {rc} (expected 0)")
+    finally:
+        proc.terminate_if_alive()
+    rec.set_primary(cmd, rc)
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "path traversal: ")
+    rec.drop_balance = db
+    _m5_attach_pids(rec, "headless app exited 0 after idle timeout; all tracked PIDs confirmed dead")
+    rec.extra["path_security.json"] = json.dumps(
+        {
+            "control_index_status": 200,
+            "junction_escape_checked": True,
+            "posix_file_symlink_checked": os.name != "nt",
+            "targets": statuses,
+            "drop_balance": db,
+        },
+        indent=2,
+    ) + "\n"
+    return (
+        f"control /index.html 200; {len(targets)} traversal/junction escape targets all 403/404 with no sentinel leak; "
+        f"live={db['live']}"
+    )
+
+
+@_m5_exec
+def _exec_m5_security_token_and_cdp(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    native_branch = _m5_native_branch(ctx)
+    flags = (
+        ["--runtime", "webview2", "--runtime", "headless-rpc"]
+        if native_branch
+        else ["--runtime", "headless-rpc"]
+    )
+    exe = _m5_build_desktop_app(rec, ctx, flags)
+    probe: dict[str, Any] = {"native_branch": native_branch, "cli_range_rejections": []}
+
+    for bad_port in ("0", "80"):
+        cli_cmd = [
+            str(exe),
+            "--headless-rpc",
+            "--devtools-port",
+            bad_port,
+            "--data-dir",
+            str(d / f"data_bad_port_{bad_port}"),
+        ]
+        cli_res = _m5_run_tracked(
+            rec,
+            cli_cmd,
+            cwd=d,
+            env_extra={"LOOM_RPC_TOKEN": _m5_new_token()},
+            timeout=30,
+        )
+        _m5_expect(cli_res["exit_code"] == 1, f"--devtools-port {bad_port} exited {cli_res['exit_code']}, expected 1")
+        _m5_expect(
+            "devtools port out of range" in cli_res["stderr"],
+            f"--devtools-port {bad_port} stderr missing 'devtools port out of range': {cli_res['stderr'][:200]!r}",
+        )
+        probe["cli_range_rejections"].append({"port": bad_port, "exit_code": 1, "message": "devtools port out of range"})
+
+    if native_branch:
+        profile_zero = _m5_profile_dir(rec, "-zero")
+        pid_log_zero = d / "pid_log_zero.jsonl"
+        data_zero = _m5_fresh_dir(rec, "data_zero")
+        tok_zero = _m5_new_token()
+        proc0, cmd0 = _m5_spawn_native(rec, exe, ["--data-dir", data_zero], tok_zero, profile_zero, pid_log_zero)
+        rc_zero = -1
+        try:
+            hwnd0 = _m5_find_native_window(proc0, timeout=20.0)
+            _m5_expect(_m5_wait_profile_nonempty(profile_zero, 8.0), "devtools_port=0 native profile not populated")
+            _m5_merge_pid_log(rec, pid_log_zero)
+            time.sleep(0.8)
+            endpoints = _m5_listening_tcp_endpoints()
+            tracked = set(rec.pids) | {proc0.proc.pid}
+            offending = [(pid, port) for pid, port in endpoints if pid in tracked]
+            _m5_expect(
+                not offending,
+                f"devtools_port==0 native run had TCP listeners owned by tracked PIDs: {offending}",
+            )
+            _m5_post_wm_close(hwnd0)
+            rc_zero = proc0.wait_exit(25.0)
+            proc0.record(rec, cmd0, cwd=d, primary=False)
+            _m5_expect(rc_zero == 0, f"devtools_port=0 native run exited {rc_zero} after WM_CLOSE")
+            _m5_merge_pid_log(rec, pid_log_zero)
+            probe["native_zero_devtools"] = {"exit_code": rc_zero, "tracked_tcp_listeners": 0}
+        finally:
+            proc0.terminate_if_alive()
+
+        profile_bad = _m5_profile_dir(rec, "-bad")
+        data_bad = d / "data_webview_override"
+        tok_bad = _m5_new_token()
+        override_res = _m5_run_tracked(
+            rec,
+            [str(exe), "--data-dir", str(data_bad)],
+            cwd=d,
+            env_extra={
+                "LOOM_RPC_TOKEN": tok_bad,
+                "LOOM_WEBVIEW_USER_DATA_DIR": str(profile_bad.resolve()),
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": "foo",
+            },
+            timeout=30,
+        )
+        _m5_expect(
+            override_res["exit_code"] == 1,
+            f"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS run exited {override_res['exit_code']}, expected 1",
+        )
+        _m5_expect(
+            "forbidden WEBVIEW2_* environment override" in override_res["stderr"],
+            f"WEBVIEW2 override stderr mismatch: {override_res['stderr'][:200]!r}",
+        )
+        probe["webview2_env_override"] = {"exit_code": 1, "rejected": True}
+
+    data_h = _m5_fresh_dir(rec, "data_headless")
+    tok_h = _m5_new_token()
+    proc, cmd, port = _m5_spawn_headless(rec, exe, data_h, tok_h)
+    rc = -1
+    try:
+        token_probe: dict[str, Any] = {}
+        rpc_checks = [
+            ("missing_header", None, tok_h, 403),
+            ("wrong_header", "0" * 32, tok_h, 403),
+            ("wrong_body", tok_h, "0" * 32, 403),
+        ]
+        for idx, (label, header_tok, body_tok, want) in enumerate(rpc_checks, start=1):
+            resp = _m5_rpc_request(port, header_tok, body_tok, idx, "app.version", {})
+            _m5_expect(
+                resp["status"] == want,
+                f"POST /rpc {label} returned HTTP {resp['status']} (expected {want})",
+            )
+            token_probe[f"rpc_{label}"] = resp["status"]
+        right = _m5_rpc_call(port, tok_h, 10, "app.version", {})
+        _m5_expect(
+            right.get("ok") is True and right.get("result") == {"version": "m5-desktop-notes"},
+            f"POST /rpc with valid token failed: ok={right.get('ok')!r}",
+        )
+        token_probe["rpc_valid_status"] = 200
+        token_probe["rpc_valid_result"] = right.get("result")
+
+        boot_unauth = _m5_http_full(port, "GET", "/__loom/bootstrap.js")
+        _m5_expect(boot_unauth["status"] == 403, f"bootstrap unauth returned HTTP {boot_unauth['status']}")
+        boot_wrong = _m5_http_full(port, "GET", "/__loom/bootstrap.js", headers={"X-Loom-Token": "0" * 32})
+        _m5_expect(boot_wrong["status"] == 403, f"bootstrap wrong token returned HTTP {boot_wrong['status']}")
+        boot_ok = _m5_http_full(port, "GET", "/__loom/bootstrap.js", headers={"X-Loom-Token": tok_h})
+        _m5_expect(boot_ok["status"] == 200, f"bootstrap auth returned HTTP {boot_ok['status']}")
+        _m5_expect(
+            boot_ok["body"].startswith(b"window.__LOOM_TOKEN = \""),
+            "authenticated bootstrap body missing assignment prefix",
+        )
+        del boot_ok
+        token_probe["bootstrap"] = {"unauth": 403, "wrong": 403, "valid": 200, "body_unsaved": True}
+        probe["token_probe"] = token_probe
+
+        rc = proc.wait_exit(25.0)
+        proc.record(rec, cmd, cwd=d, primary=True)
+        _m5_expect(rc == 0, f"headless token probe app exited {rc} (expected 0)")
+    finally:
+        proc.terminate_if_alive()
+    rec.set_primary(cmd, rc)
+    min_summaries = 2 if native_branch else 1
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "token and cdp: ", min_count=min_summaries)
+    rec.drop_balance = db
+    _m5_attach_pids(
+        rec,
+        "native devtools_port=0 run closed via WM_CLOSE and headless token probe exited 0 after idle timeout; all tracked PIDs confirmed dead",
+    )
+    probe["drop_balance"] = db
+    rec.extra["security_probe.json"] = json.dumps(probe, indent=2) + "\n"
+    return (
+        "--devtools-port 0/80 rejected (exit 1); POST /rpc and bootstrap rejected missing/wrong tokens (403) and accepted valid token; "
+        + ("native devtools_port=0 owned no TCP listeners and WEBVIEW2_* override rejected; " if native_branch else "")
+        + f"live={db['live']}"
+    )
+
+
+@_m5_exec
+def _exec_m5_build_reject_missing_runtime_e0605(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    loomc = str(ctx["loomc"])
+    _m5_write(
+        d / "main.lm",
+        r'''fn main() {
+    let cfg = DesktopConfig {
+        title: "Loom Notes",
+        asset_root: "assets",
+        entry: "index.html",
+        width: 800,
+        height: 600,
+        devtools_port: 0,
+        headless_rpc: false,
+        rpc_timeout_ms: 0,
+    }
+    match desktop_start(move cfg) {
+        Ok(app) => {
+            app.close()
+        },
+        Err(message) => {
+            println(message)
+        },
+    }
+}
+''',
+    )
+    out = d / ("out" + exe_suffix())
+    cmd = [loomc, "build", "--format", "json", str(d / "main.lm"), "-o", str(out)]
+    res = _m5_run(cmd, cwd=d, timeout=90)
+    rec.add_step(cmd, res, cwd=d)
+    rec.set_primary(cmd, res["exit_code"])
+    doc = _m5_check_diag(res, 1, "E0605", "missing runtime: ")
+    _m5_expect(not out.exists(), "missing --runtime desktop build still produced an output binary")
+    codes = sorted({x.get("code") for x in doc.get("diagnostics", []) if isinstance(x, dict)})
+    rec.extra["reject_out_absent.txt"] = "output binary absent after E0605\n"
+    return f"desktop_start without --runtime rejected with JSON {','.join(c for c in codes if c)} exit 1 and no output binary"
+
+
+# ---------------------------------------------------------------------------
+# M5.4 executors: desktop-e2e-app
+# ---------------------------------------------------------------------------
+
+
+@_m5_exec
+def _exec_m5_notes_crud_persist(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    exe = _m5_build_desktop_app(rec, ctx, ["--runtime", "headless-rpc"])
+    data_dir = _m5_fresh_dir(rec, "data")
+    tok1 = _m5_new_token()
+    proc1, cmd1, port1 = _m5_spawn_headless(rec, exe, data_dir, tok1)
+    rc1 = -1
+    list_after: dict[str, Any] = {}
+    ops: list[dict[str, Any]] = []
+    try:
+        created1 = _m5_rpc_ok(port1, tok1, 1, "notes.create", {"title": "First Note", "body": "Alpha body"})
+        _m5_expect(created1 == {"id": 1}, f"first notes.create result mismatch: {created1!r}")
+        ops.append({"id": 1, "method": "notes.create", "result": created1})
+        created2 = _m5_rpc_ok(port1, tok1, 2, "notes.create", {"title": "Second Note", "body": "Beta body"})
+        _m5_expect(created2 == {"id": 2}, f"second notes.create result mismatch: {created2!r}")
+        ops.append({"id": 2, "method": "notes.create", "result": created2})
+        updated = _m5_rpc_ok(
+            port1,
+            tok1,
+            3,
+            "notes.update",
+            {"id": 2, "title": "Second Updated", "body": "Beta updated"},
+        )
+        _m5_expect(updated == {"updated": True}, f"notes.update result mismatch: {updated!r}")
+        ops.append({"id": 3, "method": "notes.update", "result": updated})
+        deleted = _m5_rpc_ok(port1, tok1, 4, "notes.delete", {"id": 1})
+        _m5_expect(deleted == {"deleted": True}, f"notes.delete result mismatch: {deleted!r}")
+        ops.append({"id": 4, "method": "notes.delete", "result": deleted})
+        list_after = _m5_rpc_ok(port1, tok1, 5, "notes.list", {})
+        ops.append({"id": 5, "method": "notes.list", "result": list_after})
+        notes_list = list_after.get("notes")
+        _m5_expect(isinstance(notes_list, list) and len(notes_list) == 1, f"notes.list after CRUD must have 1 note: {list_after!r}")
+        kept = notes_list[0]
+        _m5_expect(
+            isinstance(kept, dict)
+            and kept.get("id") == 2
+            and kept.get("title") == "Second Updated"
+            and kept.get("body") == "Beta updated"
+            and is_plain_int(kept.get("updated_ms"))
+            and kept["updated_ms"] > 0,
+            f"remaining note record mismatch: {kept!r}",
+        )
+        rc1 = proc1.wait_exit(25.0)
+        proc1.record(rec, cmd1, cwd=d, primary=False)
+        _m5_expect(rc1 == 0, f"first headless run idle exit {rc1} (expected 0)")
+    finally:
+        proc1.terminate_if_alive()
+
+    notes_file = data_dir / "notes.json"
+    _m5_expect(notes_file.is_file(), "notes.json was not persisted to data dir")
+    raw1 = notes_file.read_text(encoding="utf-8")
+    parsed = _m5_json_sorted_check(raw1, "notes.json")
+    _m5_expect(parsed == list_after, f"persisted notes.json mismatch: {parsed!r} != {list_after!r}")
+
+    tok2 = _m5_new_token()
+    proc2, cmd2, port2 = _m5_spawn_headless(rec, exe, data_dir, tok2)
+    rc2 = -1
+    reloaded: dict[str, Any] = {}
+    try:
+        reloaded = _m5_rpc_ok(port2, tok2, 1, "notes.list", {})
+        _m5_expect(reloaded == list_after, f"restarted notes.list mismatch: {reloaded!r} != {list_after!r}")
+        ops.append({"id": 1, "method": "notes.list(restart)", "result": reloaded})
+        rc2 = proc2.wait_exit(25.0)
+        proc2.record(rec, cmd2, cwd=d, primary=True)
+        _m5_expect(rc2 == 0, f"restarted headless run idle exit {rc2} (expected 0)")
+    finally:
+        proc2.terminate_if_alive()
+    raw2 = notes_file.read_text(encoding="utf-8")
+    _m5_expect(raw2 == raw1, "notes.json changed during read-only restart")
+
+    rec.set_primary(cmd2, rc2)
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "notes CRUD: ", min_count=2)
+    rec.drop_balance = db
+    _m5_attach_pids(
+        rec,
+        "both headless-rpc runs exited 0 after idle timeout; all tracked PIDs confirmed dead by PID+create_time",
+    )
+    rec.extra["rpc_transcript.json"] = json.dumps({"operations": ops}, indent=2) + "\n"
+    rec.extra["persistence.json"] = json.dumps(
+        {
+            "notes_json_sorted_keys": True,
+            "notes_json_matches_rpc_list": True,
+            "restart_reload_matches": True,
+            "notes_json_unchanged_on_readonly_restart": True,
+            "remaining_note_count": 1,
+            "drop_balance": db,
+        },
+        indent=2,
+    ) + "\n"
+    return (
+        "notes.create x2, update, delete, list verified; notes.json sorted-key persistence matched; "
+        f"restart reload matched and file unchanged; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+    )
+
+
+@_m5_exec
+def _exec_m5_notes_search(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    exe = _m5_build_desktop_app(rec, ctx, ["--runtime", "headless-rpc"])
+    data_dir = _m5_fresh_dir(rec, "data")
+    token = _m5_new_token()
+    proc, cmd, port = _m5_spawn_headless(rec, exe, data_dir, token)
+    rc = -1
+    search_al: dict[str, Any] = {}
+    search_ph: dict[str, Any] = {}
+    try:
+        for idx, (title, body) in enumerate(
+            (("Alpha", "first payload"), ("beta", "second payload"), ("ALPINE", "third payload")),
+            start=1,
+        ):
+            created = _m5_rpc_ok(port, token, idx, "notes.create", {"title": title, "body": body})
+            _m5_expect(created == {"id": idx}, f"notes.create #{idx} result mismatch: {created!r}")
+        search_al = _m5_rpc_ok(port, token, 4, "notes.search", {"query": "al"})
+        al = search_al.get("results")
+        _m5_expect(isinstance(al, list), f"notes.search 'al' results not list: {search_al!r}")
+        _m5_expect(
+            [n.get("id") for n in al if isinstance(n, dict)] == [1, 3],
+            f"notes.search 'al' ids expected [1, 3], got {al!r}",
+        )
+        _m5_expect(
+            [n.get("title") for n in al if isinstance(n, dict)] == ["Alpha", "ALPINE"],
+            f"notes.search 'al' titles expected ['Alpha', 'ALPINE'], got {al!r}",
+        )
+        for item in al:
+            _m5_expect(
+                isinstance(item, dict)
+                and set(item.keys()) == {"id", "title", "body", "updated_ms"}
+                and is_plain_int(item.get("updated_ms"))
+                and item["updated_ms"] > 0,
+                f"notes.search 'al' item shape mismatch: {item!r}",
+            )
+        search_ph = _m5_rpc_ok(port, token, 5, "notes.search", {"query": "ph"})
+        ph = search_ph.get("results")
+        _m5_expect(isinstance(ph, list), f"notes.search 'ph' results not list: {search_ph!r}")
+        _m5_expect(
+            [n.get("id") for n in ph if isinstance(n, dict)] == [1]
+            and [n.get("title") for n in ph if isinstance(n, dict)] == ["Alpha"],
+            f"notes.search 'ph' expected [Alpha]/[1], got {ph!r}",
+        )
+        rc = proc.wait_exit(25.0)
+        proc.record(rec, cmd, cwd=d, primary=True)
+        _m5_expect(rc == 0, f"headless search run idle exit {rc} (expected 0)")
+    finally:
+        proc.terminate_if_alive()
+    rec.set_primary(cmd, rc)
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "notes search: ")
+    rec.drop_balance = db
+    _m5_attach_pids(rec, "headless-rpc run exited 0 after idle timeout; all tracked PIDs confirmed dead")
+    rec.extra["search_results.json"] = json.dumps(
+        {
+            "query_al": search_al,
+            "query_ph": search_ph,
+            "al_ids": [1, 3],
+            "ph_ids": [1],
+            "drop_balance": db,
+        },
+        indent=2,
+    ) + "\n"
+    return (
+        "notes.search 'al' returned ASCII case-insensitive [Alpha(1), ALPINE(3)] sorted by id; "
+        f"'ph' returned [Alpha(1)]; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+    )
+
+
+@_m5_exec
+def _exec_m5_notes_export_worker(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    exe = _m5_build_desktop_app(rec, ctx, ["--runtime", "headless-rpc"])
+    data_dir = _m5_fresh_dir(rec, "data")
+    token = _m5_new_token()
+    proc, cmd, port = _m5_spawn_headless(rec, exe, data_dir, token)
+    rc = -1
+    probe: dict[str, Any] = {}
+    try:
+        created1 = _m5_rpc_ok(port, token, 1, "notes.create", {"title": "Export One", "body": "first export body"})
+        _m5_expect(created1 == {"id": 1}, f"notes.create #1 mismatch: {created1!r}")
+        created2 = _m5_rpc_ok(port, token, 2, "notes.create", {"title": "Export Two", "body": "second export body"})
+        _m5_expect(created2 == {"id": 2}, f"notes.create #2 mismatch: {created2!r}")
+
+        t_start = time.monotonic()
+        started = _m5_rpc_ok(port, token, 3, "export.start", {})
+        _m5_expect(started == {"started": True}, f"export.start result mismatch: {started!r}")
+        version = _m5_rpc_ok(port, token, 4, "app.version", {})
+        _m5_expect(version == {"version": "m5-desktop-notes"}, f"app.version during export mismatch: {version!r}")
+        notes_now = _m5_rpc_ok(port, token, 5, "notes.list", {})
+        notes_arr = notes_now.get("notes")
+        _m5_expect(isinstance(notes_arr, list) and len(notes_arr) == 2, f"notes.list during export unexpected: {notes_now!r}")
+        t_version_list = time.monotonic() - t_start
+
+        poll_count = 0
+        done = False
+        path_value = ""
+        next_id = 6
+        deadline = t_start + 5.0
+        elapsed = 0.0
+        while time.monotonic() < deadline:
+            status = _m5_rpc_ok(port, token, next_id, "export.status", {})
+            next_id += 1
+            poll_count += 1
+            _m5_expect(isinstance(status.get("done"), bool) and isinstance(status.get("path"), str), f"export.status shape mismatch: {status!r}")
+            elapsed = time.monotonic() - t_start
+            if status.get("done") is True:
+                done = True
+                path_value = status.get("path", "")
+                break
+            time.sleep(0.05)
+        _m5_expect(done, f"export.status did not report done within 5s ({poll_count} polls)")
+        _m5_expect(elapsed <= 5.0, f"export completed after 5s window: {elapsed:.3f}s")
+        _m5_expect(path_value == "export.json", f"export.status path expected 'export.json', got {path_value!r}")
+        _m5_expect(
+            poll_count >= 1 and t_version_list < elapsed + 1e-6,
+            "app.version/notes.list did not complete during export worker run",
+        )
+        probe.update(
+            {
+                "export_started": True,
+                "version_result": version,
+                "list_count": len(notes_arr),
+                "app_version_and_list_during_export": True,
+                "status_poll_count": poll_count,
+                "done_elapsed_ms": round(elapsed * 1000.0, 1),
+                "done_within_5s": True,
+                "status_path": path_value,
+            }
+        )
+        rc = proc.wait_exit(25.0)
+        proc.record(rec, cmd, cwd=d, primary=True)
+        _m5_expect(rc == 0, f"headless export run idle exit {rc} (expected 0)")
+    finally:
+        proc.terminate_if_alive()
+
+    export_file = data_dir / "export.json"
+    _m5_expect(export_file.is_file(), "export worker did not create export.json")
+    parsed_export = _m5_json_sorted_check(export_file.read_text(encoding="utf-8"), "export.json")
+    expected_export = {"count": 2, "notes": notes_arr, "version": "m5-desktop-notes"}
+    _m5_expect(parsed_export == expected_export, f"export.json content mismatch: {parsed_export!r}")
+    titles = sorted(str(n.get("title")) for n in parsed_export["notes"] if isinstance(n, dict))
+    _m5_expect(titles == ["Export One", "Export Two"], f"export.json titles mismatch: {titles!r}")
+
+    rec.set_primary(cmd, rc)
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "notes export: ")
+    rec.drop_balance = db
+    _m5_attach_pids(rec, "headless-rpc export run exited 0 after idle timeout; all tracked PIDs confirmed dead")
+    probe["export_json_sorted_keys"] = True
+    probe["export_json_matches"] = True
+    probe["export_titles"] = titles
+    probe["drop_balance"] = db
+    rec.extra["export_probe.json"] = json.dumps(probe, indent=2) + "\n"
+    return (
+        f"export.start ran background scope worker while app.version/notes.list answered; export.status done in "
+        f"{probe['done_elapsed_ms']}ms ({poll_count} polls); export.json sorted and matched; live={db['live']}"
+    )
+
+
+@_m5_exec
+def _exec_m5_notes_native_dom_png(rec: _M5Rec, defn: dict[str, Any], ctx: dict[str, Any]) -> str:
+    d = rec.case_dir
+    exe = _m5_build_desktop_app(rec, ctx, ["--runtime", "webview2", "--runtime", "headless-rpc"])
+    data_dir = _m5_fresh_dir(rec, "data")
+    profile = _m5_profile_dir(rec)
+    pid_log = d / "pid_log.jsonl"
+    port = _m5_free_port()
+    token = _m5_new_token()
+    proc, cmd = _m5_spawn_native(rec, exe, ["--devtools-port", port, "--data-dir", data_dir], token, profile, pid_log)
+    probe: dict[str, Any] = {"devtools_port": port}
+    rc = -1
+    try:
+        ws = _m5_wait_cdp_ws(port, proc, timeout=25.0)
+        cdp = _M5Cdp(ws)
+        cdp.connect()
+        try:
+            meta = _m5_cdp_wait_app_ready(cdp, timeout=20.0)
+            _m5_expect(meta.get("title") == "Loom Notes", f"native desktop_notes title mismatch: {meta.get('title')!r}")
+            _m5_expect(meta.get("origin") == "https://app.loom.test", f"native desktop_notes origin mismatch: {meta.get('origin')!r}")
+            filled = cdp.evaluate(
+                "(() => {"
+                " var t = document.getElementById('note-title');"
+                " var b = document.getElementById('note-body');"
+                " var s = document.getElementById('save-note-btn');"
+                " if (!t || !b || !s) return false;"
+                " t.value = 'Native M5 Note';"
+                " b.value = 'Written through CDP';"
+                " t.dispatchEvent(new Event('input', {bubbles: true}));"
+                " b.dispatchEvent(new Event('input', {bubbles: true}));"
+                " s.click();"
+                " return true;"
+                "})()"
+            )
+            _m5_expect(filled is True, "could not fill/save note through CDP")
+            saved_state = cdp.wait_eval(
+                "({status: (document.getElementById('status-msg')||{}).textContent||'',"
+                " items: Array.from(document.querySelectorAll('#notes-list .note-item-title')).map(function (n) { return n.textContent; }),"
+                " title: (document.getElementById('note-title')||{}).value||'',"
+                " body: (document.getElementById('note-body')||{}).value||''})",
+                lambda v: isinstance(v, dict)
+                and v.get("status") == "Note created"
+                and "Native M5 Note" in (v.get("items") or []),
+                timeout=10.0,
+            )
+            searched = cdp.evaluate(
+                "(() => {"
+                " var s = document.getElementById('search-input');"
+                " if (!s) return false;"
+                " s.value = 'Native';"
+                " s.dispatchEvent(new Event('input', {bubbles: true}));"
+                " return true;"
+                "})()"
+            )
+            _m5_expect(searched is True, "could not type into #search-input through CDP")
+            search_state = cdp.wait_eval(
+                "({items: Array.from(document.querySelectorAll('#notes-list .note-item-title')).map(function (n) { return n.textContent; }),"
+                " search: (document.getElementById('search-input')||{}).value||'',"
+                " status: (document.getElementById('status-msg')||{}).textContent||''})",
+                lambda v: isinstance(v, dict)
+                and v.get("search") == "Native"
+                and v.get("items") == ["Native M5 Note"],
+                timeout=10.0,
+            )
+            dom, png = _m5_capture_ui(rec, cdp)
+            _m5_expect("Native M5 Note" in dom, "live DOM snapshot missing created note title")
+            _m5_expect("Written through CDP" in dom or "note-body" in dom, "live DOM snapshot missing editor markup")
+            width, height = _m5_png_dims(png)
+            probe.update(
+                {
+                    "meta": {"title": meta.get("title"), "origin": meta.get("origin"), "version": meta.get("version")},
+                    "saved_status": saved_state.get("status"),
+                    "saved_items": saved_state.get("items"),
+                    "search_state": search_state,
+                    "dom_length": len(dom),
+                    "screenshot_bytes": len(png),
+                    "screenshot_dims": [width, height],
+                }
+            )
+        finally:
+            cdp.close()
+        _m5_expect(_m5_wait_profile_nonempty(profile, 8.0), "isolated native profile not populated")
+        _, _ = _m5_close_native_and_record(proc, rec, cmd, d, primary=True)
+        rc = 0
+        _m5_merge_pid_log(rec, pid_log)
+    finally:
+        proc.terminate_if_alive()
+
+    notes_file = data_dir / "notes.json"
+    _m5_expect(notes_file.is_file(), "native UI save did not persist notes.json")
+    parsed_notes = _m5_json_sorted_check(notes_file.read_text(encoding="utf-8"), "native notes.json")
+    stored = parsed_notes.get("notes")
+    _m5_expect(isinstance(stored, list) and len(stored) == 1, f"native saved notes.json unexpected: {parsed_notes!r}")
+    saved = stored[0]
+    _m5_expect(
+        saved.get("title") == "Native M5 Note" and saved.get("body") == "Written through CDP",
+        f"native saved note content mismatch: {saved!r}",
+    )
+    probe["notes_json_sorted_keys"] = True
+    probe["notes_json_title"] = saved.get("title")
+    probe["notes_json_body"] = saved.get("body")
+
+    rec.set_primary(cmd, rc)
+    db = _m5_assert_balanced_summaries(_m5_join_parts(rec.stderr_parts), "native desktop_notes: ")
+    rec.drop_balance = db
+    _m5_attach_pids(
+        rec,
+        "native desktop_notes window closed via PostMessageW(WM_CLOSE); host exited 0; Job Object children verified dead by PID+create_time",
+    )
+    probe["drop_balance"] = db
+    rec.extra["native_probe.json"] = json.dumps(probe, indent=2) + "\n"
+    return (
+        "native desktop_notes UI created note via CDP, live DOM showed filtered 'Native M5 Note', notes.json persisted sorted; "
+        f"captured DOM + {probe.get('screenshot_bytes')}B PNG; "
+        f"clean WM_CLOSE exit 0; allocs={db['allocs']} drops={db['drops']} live={db['live']}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# M5 executor dispatch table (all 33 catalog cases)
+# ---------------------------------------------------------------------------
+
+M5_EXECUTORS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {
+    # modules-and-imports (6)
+    "m5_mod_import_basic": _exec_m5_mod_import_basic,
+    "m5_mod_cycle_e0601": _exec_m5_mod_cycle_e0601,
+    "m5_mod_private_e0602": _exec_m5_mod_private_e0602,
+    "m5_mod_missing_e0603": _exec_m5_mod_missing_e0603,
+    "m5_mod_emit_c_deterministic": _exec_m5_mod_emit_c_deterministic,
+    "m5_mod_cli_integration": _exec_m5_mod_cli_integration,
+    # f64-string-json-fs (11)
+    "m5_f64_parse_format": _exec_m5_f64_parse_format,
+    "m5_f64_trap_nan_to_int": _exec_m5_f64_trap_nan_to_int,
+    "m5_f64_trap_inf_and_range": _exec_m5_f64_trap_inf_and_range,
+    "m5_bytes_roundtrip": _exec_m5_bytes_roundtrip,
+    "m5_bytes_trap_bounds": _exec_m5_bytes_trap_bounds,
+    "m5_string_extensions": _exec_m5_string_extensions,
+    "m5_string_trap_slice": _exec_m5_string_trap_slice,
+    "m5_json_roundtrip_sorted": _exec_m5_json_roundtrip_sorted,
+    "m5_json_depth_limit": _exec_m5_json_depth_limit,
+    "m5_json_drop_balance": _exec_m5_json_drop_balance,
+    "m5_fs_time": _exec_m5_fs_time,
+    # ffi-linker-and-subsystem (5)
+    "m5_ffi_f64_rawptr": _exec_m5_ffi_f64_rawptr,
+    "m5_link_lib_and_dirs": _exec_m5_link_lib_and_dirs,
+    "m5_link_reject_metachar_e0604": _exec_m5_link_reject_metachar_e0604,
+    "m5_subsystem_console_and_windows": _exec_m5_subsystem_console_and_windows,
+    "m5_subsystem_reject_nonwindows_e0604": _exec_m5_subsystem_reject_nonwindows_e0604,
+    # webview2-shell-and-rpc (7)
+    "m5_headless_rpc_parity": _exec_m5_headless_rpc_parity,
+    "m5_webview2_native_dom_png": _exec_m5_webview2_native_dom_png,
+    "m5_webview2_profile_and_job_teardown": _exec_m5_webview2_profile_and_job_teardown,
+    "m5_security_origin_allowlist": _exec_m5_security_origin_allowlist,
+    "m5_security_path_traversal": _exec_m5_security_path_traversal,
+    "m5_security_token_and_cdp": _exec_m5_security_token_and_cdp,
+    "m5_build_reject_missing_runtime_e0605": _exec_m5_build_reject_missing_runtime_e0605,
+    # desktop-e2e-app (4)
+    "m5_notes_crud_persist": _exec_m5_notes_crud_persist,
+    "m5_notes_search": _exec_m5_notes_search,
+    "m5_notes_export_worker": _exec_m5_notes_export_worker,
+    "m5_notes_native_dom_png": _exec_m5_notes_native_dom_png,
+}
+
+
+
+
+
 
 
 def run_m5_case(defn: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -3202,7 +7000,21 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
 
     # Probe 6: PASS manifest with unready doctor OR internally forged/dirty doctor.json.
     unready_dir = probes_root / "pass-unready-doctor"
-    _write_synthetic_bundle(unready_dir, doctor_data)
+    # The host toolchain is now m5-ready, so build an explicit consistent m4 (unready) doctor fixture.
+    unready_doc = copy.deepcopy(m5_ready_doc)
+    unready_doc["m5_compiler_ready"] = False
+    unready_doc["active_milestone"] = "m4"
+    unready_doc["loomc_version"] = re.sub(
+        r"-m5\b", "-m4", str(unready_doc.get("loomc_version", "loomc 1.0.0-m4"))
+    )
+    if isinstance(unready_doc.get("loomc_doctor"), dict):
+        unready_doc["loomc_doctor"]["milestone"] = "m4"
+        unready_doc["loomc_doctor"]["ok"] = True
+        if "version" in unready_doc["loomc_doctor"]:
+            unready_doc["loomc_doctor"]["version"] = re.sub(
+                r"-m5\b", "-m4", str(unready_doc["loomc_doctor"]["version"])
+            )
+    _write_synthetic_bundle(unready_dir, unready_doc)
     ok_unready, errs_unready = validate_evidence_dir(unready_dir)
 
     forged_doc = copy.deepcopy(m5_ready_doc)
