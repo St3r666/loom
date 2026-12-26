@@ -1,8 +1,8 @@
 # Loom M5 Desktop Design (v1.1 Route A: Minimal WebView2 Platform)
 
-This document is the design contract for Loom M5 desktop support on top of `loomc 1.0.0-m4` (`docs/SPEC.md`). Route A uses the installed Microsoft Edge WebView2 Runtime through a C11 Win32 shell and adds the compiler and stdlib pieces the shell needs: multi-file modules, `f64`, `Bytes`, `String` extensions, `Json`, `fs`, `time`, linker flags, and extended `extern "C"` FFI.
+This document is the design contract for Loom M5 desktop support, built on the `loomc 1.0.0-m4` baseline and implemented in `loomc 1.1.0-m5` (`docs/SPEC.md`). Route A uses the installed Microsoft Edge WebView2 Runtime through a C11 Win32 shell and adds the compiler and stdlib pieces the shell needs: multi-file modules, `f64`, `Bytes`, `String` extensions, `Json`, `fs`, `time`, linker flags, and extended `extern "C"` FFI.
 
-Status: design complete, implementation not started. The compiled `loomc` baseline at `85f8b8ddc8a6cfa9dd410a1b8db1aa62dfcae8ca` (`fp 9c606f28be3ce14a`) reports `"milestone": "m4"`. Every M5 verification case gates as `UNMET_PRECONDITION` until the compiler reports `m5`.
+Status: implemented in `loomc 1.1.0-m5`. The compiler reports `"milestone": "m5"`, and the 33-case `verify-loom-desktop` suite runs against the integrated `runtime/` and `examples/desktop_notes/`. Historical design baseline: `loomc 1.0.0-m4` at `85f8b8ddc8a6cfa9dd410a1b8db1aa62dfcae8ca` (`fp 9c606f28be3ce14a`), which reported `"milestone": "m4"`.
 
 ## 1. Goals, non-goals, and real host baseline
 

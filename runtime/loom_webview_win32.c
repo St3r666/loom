@@ -900,6 +900,8 @@ static void on_ctrl_done(LoomWin32State *st, LoomWvHresult hr, LoomWvICoreWebVie
     }
     (void)ctrl->lpVtbl->AddRef(ctrl);
     st->controller = ctrl;
+    /* The top-level window starts hidden; without explicit TRUE the WebView2 page stays hidden/throttled. */
+    (void)ctrl->lpVtbl->put_IsVisible(ctrl, TRUE);
     if (ctrl->lpVtbl->get_CoreWebView2(ctrl, &wv) != LOOM_WV_S_OK || wv == NULL) {
         win32_fail_init(st);
         return;
