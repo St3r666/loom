@@ -12,8 +12,9 @@ struct Context {
     locals: Env,
     ret: Type,
 }
-struct Lower<'a> {
-    file: &'a str,
+struct Lower {
+    cur_file: String,
+    cur_module: usize,
     src: Program,
     out: Program,
     instances: Map<String, (String, Vec<Type>)>,
@@ -46,6 +47,9 @@ fn prelude(name: &str, params: &[&str], good: &str, bad: &str) -> StructDecl {
         fields: vec![],
         span,
         builtin: None,
+        is_pub: true,
+        module: usize::MAX,
+        file: String::new(),
     }
 }
 
@@ -58,6 +62,9 @@ pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
         natives: Map::new(),
         interfaces: src.interfaces.clone(),
         obligations: vec![],
+        imports: Vec::new(),
+        modules: src.modules.clone(),
+        hash_width: src.hash_width,
         functions: vec![],
         structs: vec![],
         methods: vec![],
@@ -65,7 +72,8 @@ pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
         externs: src.externs.clone(),
     };
     let mut l = Lower {
-        file,
+        cur_file: file.to_string(),
+        cur_module: usize::MAX,
         src,
         out,
         instances: Map::new(),
@@ -122,9 +130,9 @@ fn test(name: &str, tag: usize, span: Span) -> Expr {
     }
 }
 
-impl Lower<'_> {
+impl Lower {
     fn err(&self, span: Span, msg: &str) -> Diagnostic {
-        Diagnostic::new("E0101", msg, self.file, span)
+        Diagnostic::new("E0101", msg, &self.cur_file, span)
     }
     fn fresh(&mut self) -> String {
         self.serial += 1;
@@ -139,11 +147,14 @@ impl Lower<'_> {
             "Id".to_string(),
         ]);
         for d in self.src.structs.clone() {
+            if !d.file.is_empty() {
+                self.cur_file = d.file.clone();
+            }
             if !names.insert(d.name.clone()) {
                 return Err(Diagnostic::new(
                     "E0103",
                     "duplicate type",
-                    self.file,
+                    &self.cur_file,
                     d.span,
                 ));
             }
@@ -152,6 +163,9 @@ impl Lower<'_> {
             }
         }
         for m in &self.src.methods {
+            if !m.func.file.is_empty() {
+                self.cur_file = m.func.file.clone();
+            }
             if self
                 .src
                 .interfaces
@@ -165,7 +179,7 @@ impl Lower<'_> {
                 return Err(Diagnostic::new(
                     "E0102",
                     "unknown impl target",
-                    self.file,
+                    &self.cur_file,
                     m.span,
                 ));
             }
@@ -180,6 +194,9 @@ impl Lower<'_> {
         names.clear();
         let mut extern_names = Set::new();
         for e in self.src.externs.clone() {
+            if !e.file.is_empty() {
+                self.cur_file = e.file.clone();
+            }
             if e.name.starts_with("LoomNative")
                 || e.name.starts_with("LoomTask")
                 || matches!(e.name.as_str(), "chan" | "main")
@@ -190,7 +207,7 @@ impl Lower<'_> {
                 return Err(Diagnostic::new(
                     "E0103",
                     "duplicate function",
-                    self.file,
+                    &self.cur_file,
                     e.span,
                 ));
             }
@@ -207,12 +224,15 @@ impl Lower<'_> {
             }
         }
         for f in self.src.functions.clone() {
+            if !f.file.is_empty() {
+                self.cur_file = f.file.clone();
+            }
             for (_, bound) in &f.bounds {
                 if !self.src.interfaces.contains(bound) {
                     return Err(Diagnostic::new(
                         "E0303",
                         format!("unknown interface {bound}"),
-                        self.file,
+                        &self.cur_file,
                         f.span,
                     ));
                 }
@@ -227,7 +247,7 @@ impl Lower<'_> {
                 return Err(Diagnostic::new(
                     "E0103",
                     "duplicate function",
-                    self.file,
+                    &self.cur_file,
                     f.span,
                 ));
             }
@@ -236,6 +256,10 @@ impl Lower<'_> {
             }
         }
         while let Some((owner, mut f, subst)) = self.queue.pop_front() {
+            if !f.file.is_empty() {
+                self.cur_file = f.file.clone();
+            }
+            self.cur_module = f.module;
             let locals = f
                 .params
                 .iter()
@@ -272,7 +296,7 @@ impl Lower<'_> {
         self.src
             .applications
             .get(n)
-            .cloned()
+            .map(|(b, a, _)| (b.clone(), a.clone()))
             .unwrap_or_else(|| (n.into(), vec![]))
     }
     fn origin(&self, t: &Type) -> Option<(String, Vec<Type>)> {
@@ -382,7 +406,7 @@ impl Lower<'_> {
             Type::Struct(n) if self.src.interfaces.contains(n) => Err(Diagnostic::new(
                 "E0203",
                 "interface borrow cannot escape",
-                self.file,
+                &self.cur_file,
                 span,
             )),
             Type::Vec(e) => self.value_type(e, span),
@@ -402,7 +426,7 @@ impl Lower<'_> {
                     return Err(Diagnostic::new(
                         "E0203",
                         "borrow cannot be a type argument",
-                        self.file,
+                        &self.cur_file,
                         span,
                     ))
                 }
@@ -425,7 +449,7 @@ impl Lower<'_> {
         for (param, bound) in &f.bounds {
             self.out
                 .obligations
-                .push((env[param].clone(), bound.clone(), f.span));
+                .push((env[param].clone(), bound.clone(), f.span, f.module));
         }
         if owner.is_none() {
             f.name = mangle(&f.name, &args)
@@ -436,7 +460,7 @@ impl Lower<'_> {
                 return Err(Diagnostic::new(
                     "E0103",
                     "duplicate specialization or method",
-                    self.file,
+                    &self.cur_file,
                     f.span,
                 ));
             }
@@ -562,6 +586,9 @@ impl Lower<'_> {
                 generics: vec![],
                 span,
                 builtin: None,
+                is_pub: true,
+                module: usize::MAX,
+                file: String::new(),
             });
         }
         Ok(named(&name))
@@ -664,6 +691,9 @@ impl Lower<'_> {
             generics: vec![],
             span,
             builtin: Some(builtin),
+            is_pub: true,
+            module: usize::MAX,
+            file: String::new(),
         });
         Ok(named(&name))
     }
@@ -694,6 +724,9 @@ impl Lower<'_> {
             body: vec![],
             bounds: vec![],
             generics: vec![],
+            is_pub: true,
+            module: usize::MAX,
+            file: String::new(),
         };
         self.out.natives.insert(name.clone(), (f, kind));
         name
@@ -848,6 +881,9 @@ impl Lower<'_> {
                         span: *span,
                         bounds: vec![],
                         generics: vec![],
+                        is_pub: false,
+                        module: self.cur_module,
+                        file: self.cur_file.clone(),
                     });
                 }
                 Stmt::Let {
@@ -984,7 +1020,7 @@ impl Lower<'_> {
                 .iter()
                 .enumerate()
                 .find(|(_, p)| p.name == v)
-                .ok_or_else(|| Diagnostic::new("E0102", "unknown variant", self.file, span))?;
+                .ok_or_else(|| Diagnostic::new("E0102", "unknown variant", &self.cur_file, span))?;
             if args.len() != variant.payload.len() {
                 return Err(self.err(span, "wrong variant payload arity"));
             }
@@ -994,7 +1030,7 @@ impl Lower<'_> {
                     return Err(Diagnostic::new(
                         "E0203",
                         "borrow cannot escape into enum",
-                        self.file,
+                        &self.cur_file,
                         arg.span,
                     ));
                 }
@@ -1079,7 +1115,7 @@ impl Lower<'_> {
                             return Err(Diagnostic::new(
                                 "E0102",
                                 "unknown container method",
-                                self.file,
+                                &self.cur_file,
                                 *span,
                             ));
                         }
@@ -1142,7 +1178,7 @@ impl Lower<'_> {
                             return Err(Diagnostic::new(
                                 "E0102",
                                 "unknown channel method",
-                                self.file,
+                                &self.cur_file,
                                 *span,
                             ))
                         }
@@ -1224,7 +1260,7 @@ impl Lower<'_> {
                                 params.len(),
                                 args.len()
                             ),
-                            self.file,
+                            &self.cur_file,
                             *span,
                         ));
                     }
@@ -1294,7 +1330,7 @@ impl Lower<'_> {
             Expr::StructLit { name, fields, span } => {
                 let (n, types) = self.application(name);
                 let Some(d) = self.decl(&n).cloned() else {
-                    return Err(Diagnostic::new("E0102", "unknown struct", self.file, *span));
+                    return Err(Diagnostic::new("E0102", "unknown struct", &self.cur_file, *span));
                 };
                 self.value_type(&named(&n), *span)?;
                 if !d.variants.is_empty() {
@@ -1308,7 +1344,7 @@ impl Lower<'_> {
                 }
                 for (k, v, s) in fields {
                     let Some(f) = d.fields.iter().find(|f| f.name == *k) else {
-                        return Err(Diagnostic::new("E0102", "unknown field", self.file, *s));
+                        return Err(Diagnostic::new("E0102", "unknown field", &self.cur_file, *s));
                     };
                     let hint = self.hint(&f.ty, &env, &d.generics, *s)?;
                     let actual = self.expr(cx, v, hint.as_ref())?;
@@ -1482,7 +1518,7 @@ impl Lower<'_> {
                         return Err(Diagnostic::new(
                             "E0101",
                             "Map.get requires a copy or cloneable value type",
-                            self.file,
+                            &self.cur_file,
                             span,
                         ));
                     }
@@ -1507,7 +1543,7 @@ impl Lower<'_> {
                     return Err(Diagnostic::new(
                         "E0102",
                         format!("unknown Map method '{}'", method),
-                        self.file,
+                        &self.cur_file,
                         span,
                     ))
                 }
@@ -1527,7 +1563,7 @@ impl Lower<'_> {
                         return Err(Diagnostic::new(
                             "E0101",
                             "Pool.get requires a copy or cloneable element type",
-                            self.file,
+                            &self.cur_file,
                             span,
                         ));
                     }
@@ -1559,7 +1595,7 @@ impl Lower<'_> {
                     return Err(Diagnostic::new(
                         "E0102",
                         format!("unknown Pool method '{}'", method),
-                        self.file,
+                        &self.cur_file,
                         span,
                     ))
                 }
@@ -1575,7 +1611,7 @@ impl Lower<'_> {
                     explicit.len(),
                     args.len()
                 ),
-                self.file,
+                &self.cur_file,
                 span,
             ));
         }
@@ -1625,7 +1661,7 @@ impl Lower<'_> {
                 return Err(Diagnostic::new(
                     "E0302",
                     "unreachable match arm",
-                    self.file,
+                    &self.cur_file,
                     s,
                 ));
             }
@@ -1690,7 +1726,7 @@ impl Lower<'_> {
             return Err(Diagnostic::new(
                 "E0301",
                 "non-exhaustive match",
-                self.file,
+                &self.cur_file,
                 span,
             ));
         }

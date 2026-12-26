@@ -33,6 +33,8 @@ pub enum TokenKind {
     TyString,
     TyVec,
     Extern,
+    Import,
+    Pub,
     Ident(String),
     IntLit(i64),
     StringLit(String),
@@ -203,6 +205,8 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 "match" => TokenKind::Match,
                 "interface" => TokenKind::Interface,
                 "extern" => TokenKind::Extern,
+                "import" => TokenKind::Import,
+                "pub" => TokenKind::Pub,
                 _ => TokenKind::Ident(word),
             };
             tokens.push(Token { kind, span });

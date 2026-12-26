@@ -254,6 +254,8 @@ fn can_end_expr(t: &Tok) -> bool {
                 | "match"
                 | "select"
                 | "scope"
+                | "pub"
+                | "import"
         ),
         Kind::Number | Kind::Str => true,
         Kind::Punct => matches!(t.text.as_str(), ")" | "]" | "}" | "?"),
@@ -287,7 +289,7 @@ fn is_top_level_start(t: &Tok) -> bool {
     t.kind == Kind::Word
         && matches!(
             t.text.as_str(),
-            "fn" | "struct" | "enum" | "impl" | "interface" | "extern" | "test"
+            "fn" | "struct" | "enum" | "impl" | "interface" | "extern" | "test" | "import" | "pub"
         )
 }
 
@@ -632,6 +634,11 @@ fn format_tokens(toks: &[Tok]) -> Result<String, String> {
         if p.indent == 0
             && !p.cur.is_empty()
             && is_top_level_start(tok)
+            && !(p
+                .prev_code
+                .as_ref()
+                .map(|prev| prev.kind == Kind::Word && prev.text == "pub")
+                .unwrap_or(false))
             && !(tok.is_word("fn")
                 && p.prev_code
                     .as_ref()

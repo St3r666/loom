@@ -1,17 +1,35 @@
 use crate::ast::{
-    ArgMode, Arm, BinOp, CallArg, Diagnostic, Expr, ExternDecl, FieldDecl, Func, MethodDecl,
-    Param, ParamMode, Program, Receive, Span, Stmt, StructDecl, Type, UnaryOp, Variant,
+    ArgMode, Arm, BinOp, CallArg, Diagnostic, Expr, ExternDecl, FieldDecl, Func, ImportDecl,
+    MethodDecl, ModuleMeta, Param, ParamMode, Program, Receive, Span, Stmt, StructDecl, Type,
+    UnaryOp, Variant,
 };
 use crate::lexer::{Token, TokenKind};
 
 const MAX_DEPTH: usize = 64;
 
+#[allow(dead_code)]
 pub fn parse(tokens: &[Token], file: &str) -> Result<Program, Vec<Diagnostic>> {
+    let program = parse_raw(tokens, file)?;
+    crate::specialize::lower(program, file)
+}
+
+#[allow(dead_code)]
+pub fn parse_raw(tokens: &[Token], file: &str) -> Result<Program, Vec<Diagnostic>> {
+    parse_raw_module(tokens, file, 0)
+}
+
+pub fn parse_raw_module(
+    tokens: &[Token],
+    file: &str,
+    module: usize,
+) -> Result<Program, Vec<Diagnostic>> {
     let mut parser = Parser {
         scope: None,
         tokens,
         pos: 0,
         applications: Default::default(),
+        import_names: Default::default(),
+        module,
         file: file.to_string(),
         depth: 0,
         diags: Vec::new(),
@@ -21,7 +39,7 @@ pub fn parse(tokens: &[Token], file: &str) -> Result<Program, Vec<Diagnostic>> {
     };
     let program = parser.parse_program();
     if parser.diags.is_empty() {
-        crate::specialize::lower(program, file)
+        Ok(program)
     } else {
         Err(parser.diags)
     }
@@ -31,7 +49,9 @@ struct Parser<'a> {
     scope: Option<(String, usize)>,
     tokens: &'a [Token],
     pos: usize,
-    applications: std::collections::BTreeMap<String, (String, Vec<Type>)>,
+    applications: std::collections::BTreeMap<String, (String, Vec<Type>, Span)>,
+    import_names: std::collections::BTreeSet<String>,
+    module: usize,
     file: String,
     depth: usize,
     diags: Vec<Diagnostic>,
@@ -98,41 +118,122 @@ impl<'a> Parser<'a> {
         let mut structs = Vec::new();
         let mut methods = Vec::new();
         let mut externs = Vec::new();
+        let mut imports = Vec::new();
+        let mut saw_item = false;
         while !matches!(self.peek().kind, TokenKind::Eof) {
             self.eat_semicolons();
             if matches!(self.peek().kind, TokenKind::Eof) {
                 break;
             }
+            // `test "name" { ... }` blocks are handled by `loomc test`; when a
+            // module containing tests is compiled normally, skip them.
+            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "test") {
+                let test_span = self.advance().span;
+                if !matches!(self.peek().kind, TokenKind::StringLit(_)) {
+                    self.err("E0002", "expected test name string after 'test'", test_span);
+                    self.sync_top_level();
+                    continue;
+                }
+                self.advance();
+                if !matches!(self.peek().kind, TokenKind::LBrace) {
+                    let sp = self.peek().span;
+                    self.err("E0002", "expected '{' to start test block", sp);
+                    self.sync_top_level();
+                    continue;
+                }
+                self.advance();
+                let mut depth = 1usize;
+                while depth > 0 && !matches!(self.peek().kind, TokenKind::Eof) {
+                    match self.peek().kind {
+                        TokenKind::LBrace => depth += 1,
+                        TokenKind::RBrace => depth -= 1,
+                        _ => {}
+                    }
+                    self.advance();
+                }
+                if depth > 0 {
+                    self.err("E0002", "unterminated test block", test_span);
+                }
+                continue;
+            }
+            if matches!(self.peek().kind, TokenKind::Import) {
+                let kw_span = self.advance().span;
+                if saw_item {
+                    self.err(
+                        "E0002",
+                        "import declarations must appear before other top-level items",
+                        kw_span,
+                    );
+                }
+                let path_span = self.peek().span;
+                let path = match self.peek().kind.clone() {
+                    TokenKind::StringLit(p) => {
+                        self.advance();
+                        p
+                    }
+                    _ => {
+                        self.err("E0002", "expected module path string after 'import'", path_span);
+                        self.sync_top_level();
+                        continue;
+                    }
+                };
+                if let Some(last) = path.rsplit('/').next() {
+                    if !last.is_empty() {
+                        self.import_names.insert(last.to_string());
+                    }
+                }
+                imports.push(ImportDecl {
+                    path,
+                    span: path_span,
+                });
+                self.eat_semicolons();
+                continue;
+            }
+            saw_item = true;
+            let is_pub = matches!(self.peek().kind, TokenKind::Pub);
+            if is_pub {
+                let decl_span = self.advance().span;
+                if matches!(self.peek().kind, TokenKind::Impl) {
+                    self.err("E0002", "'pub' is not allowed on 'impl' blocks", decl_span);
+                    self.advance();
+                    self.sync_top_level();
+                    continue;
+                }
+            }
             match &self.peek().kind {
                 TokenKind::Fn => {
-                    if let Some(func) = self.parse_func_decl(None, false) {
+                    if let Some(func) = self.parse_func_decl(None, false, is_pub) {
                         functions.push(func);
                     } else {
                         self.sync_top_level();
                     }
                 }
                 TokenKind::Enum => {
-                    if let Some(decl) = self.parse_enum() {
+                    if let Some(decl) = self.parse_enum(is_pub) {
                         structs.push(decl);
                     } else {
                         self.sync_top_level();
                     }
                 }
                 TokenKind::Struct => {
-                    if let Some(decl) = self.parse_struct_decl() {
+                    if let Some(decl) = self.parse_struct_decl(is_pub) {
                         structs.push(decl);
                     } else {
                         self.sync_top_level();
                     }
                 }
                 TokenKind::Impl => {
-                    self.parse_impl_decl(&mut methods, None);
+                    self.parse_impl_decl(&mut methods, None, false);
                 }
                 TokenKind::Interface => {
-                    self.parse_impl_decl(&mut methods, Some((&mut interfaces, &mut structs)));
+                    self.parse_impl_decl(
+                        &mut methods,
+                        Some((&mut interfaces, &mut structs)),
+                        is_pub,
+                    );
                 }
                 TokenKind::Extern => {
-                    if self.parse_extern_block(&mut externs).is_none() {
+                    if self.parse_extern_block(&mut externs, is_pub).is_none() {
                         self.sync_top_level();
                     }
                 }
@@ -140,7 +241,7 @@ impl<'a> Parser<'a> {
                     let span = self.peek().span;
                     self.err(
                         "E0002",
-                        "expected top-level declaration ('fn', 'struct', 'enum', 'impl', or 'extern')",
+                        "expected top-level declaration ('fn', 'struct', 'enum', 'impl', 'interface', or 'extern')",
                         span,
                     );
                     self.advance();
@@ -153,6 +254,14 @@ impl<'a> Parser<'a> {
             natives: Default::default(),
             interfaces,
             obligations: vec![],
+            imports,
+            modules: vec![ModuleMeta {
+                id: self.module,
+                canonical: "<root>".to_string(),
+                file: self.file.clone(),
+                is_root: true,
+            }],
+            hash_width: 12,
             applications: std::mem::take(&mut self.applications),
             externs,
             functions,
@@ -161,7 +270,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_extern_block(&mut self, externs: &mut Vec<ExternDecl>) -> Option<()> {
+    fn parse_qualified_ident(&mut self, msg: &str) -> Option<String> {
+        let name = self.parse_ident(msg)?;
+        if self.import_names.contains(&name) && matches!(self.peek().kind, TokenKind::Dot) {
+            self.advance();
+            let sym = self.parse_ident("expected item name after '.'")?;
+            Some(format!("@mod:{}.{}", name, sym))
+        } else {
+            Some(name)
+        }
+    }
+
+    fn parse_extern_block(
+        &mut self,
+        externs: &mut Vec<ExternDecl>,
+        block_pub: bool,
+    ) -> Option<()> {
         let span = self.advance().span;
         let abi = match self.peek().kind.clone() {
             TokenKind::StringLit(s) => {
@@ -181,13 +305,32 @@ impl<'a> Parser<'a> {
                 span,
             );
         }
-        if !self.expect(TokenKind::LBrace, "'{' after extern ABI") {
+        if !matches!(self.peek().kind, TokenKind::LBrace) {
+            // Single extern declaration form: `extern "C" fn name(...) -> T`.
+            let mut decl_pub = block_pub;
+            if matches!(self.peek().kind, TokenKind::Pub) {
+                self.advance();
+                decl_pub = true;
+            }
+            if matches!(self.peek().kind, TokenKind::Fn) {
+                self.parse_extern_decl(externs, decl_pub)?;
+                self.eat_semicolons();
+                return Some(());
+            }
+            let s = self.peek().span;
+            self.err("E0002", "'{' after extern ABI", s);
             return None;
         }
+        self.advance();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             self.eat_semicolons();
             if matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
                 break;
+            }
+            let mut decl_pub = block_pub;
+            if matches!(self.peek().kind, TokenKind::Pub) {
+                self.advance();
+                decl_pub = true;
             }
             if !matches!(self.peek().kind, TokenKind::Fn) {
                 let s = self.peek().span;
@@ -195,70 +338,82 @@ impl<'a> Parser<'a> {
                 self.advance();
                 continue;
             }
-            let fspan = self.peek().span;
-            self.advance();
-            let name = self.parse_ident("expected extern function name")?;
-            if !self.expect(TokenKind::LParen, "'('") {
-                return None;
-            }
-            let mut params = Vec::new();
-            if !matches!(self.peek().kind, TokenKind::RParen) {
-                loop {
-                    let p_span = self.peek().span;
-                    let p_name = self.parse_ident("expected parameter name")?;
-                    if !self.expect(TokenKind::Colon, "':'") {
-                        return None;
-                    }
-                    let mode = match self.peek().kind {
-                        TokenKind::In => {
-                            self.advance();
-                            ParamMode::In
-                        }
-                        TokenKind::InOut => {
-                            self.advance();
-                            ParamMode::InOut
-                        }
-                        TokenKind::Sink => {
-                            self.advance();
-                            ParamMode::Sink
-                        }
-                        _ => ParamMode::In,
-                    };
-                    let ty = self.parse_type()?;
-                    params.push(Param {
-                        name: p_name,
-                        mode,
-                        ty,
-                        span: p_span,
-                    });
-                    if matches!(self.peek().kind, TokenKind::Comma) {
-                        self.advance();
-                        if matches!(self.peek().kind, TokenKind::RParen) {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-            if !self.expect(TokenKind::RParen, "')'") {
-                return None;
-            }
-            let ret = if matches!(self.peek().kind, TokenKind::Arrow) {
-                self.advance();
-                self.parse_type()?
-            } else {
-                Type::Unit
-            };
-            externs.push(ExternDecl {
-                name,
-                params,
-                ret,
-                span: fspan,
-            });
+            self.parse_extern_decl(externs, decl_pub)?;
             self.eat_semicolons();
         }
         self.expect(TokenKind::RBrace, "'}' to close extern block");
+        Some(())
+    }
+
+    fn parse_extern_decl(
+        &mut self,
+        externs: &mut Vec<ExternDecl>,
+        is_pub: bool,
+    ) -> Option<()> {
+        let fspan = self.peek().span;
+        self.advance();
+        let name = self.parse_ident("expected extern function name")?;
+        if !self.expect(TokenKind::LParen, "'('") {
+            return None;
+        }
+        let mut params = Vec::new();
+        if !matches!(self.peek().kind, TokenKind::RParen) {
+            loop {
+                let p_span = self.peek().span;
+                let p_name = self.parse_ident("expected parameter name")?;
+                if !self.expect(TokenKind::Colon, "':'") {
+                    return None;
+                }
+                let mode = match self.peek().kind {
+                    TokenKind::In => {
+                        self.advance();
+                        ParamMode::In
+                    }
+                    TokenKind::InOut => {
+                        self.advance();
+                        ParamMode::InOut
+                    }
+                    TokenKind::Sink => {
+                        self.advance();
+                        ParamMode::Sink
+                    }
+                    _ => ParamMode::In,
+                };
+                let ty = self.parse_type()?;
+                params.push(Param {
+                    name: p_name,
+                    mode,
+                    ty,
+                    span: p_span,
+                });
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.advance();
+                    if matches!(self.peek().kind, TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if !self.expect(TokenKind::RParen, "')'") {
+            return None;
+        }
+        let ret = if matches!(self.peek().kind, TokenKind::Arrow) {
+            self.advance();
+            self.parse_type()?
+        } else {
+            Type::Unit
+        };
+        externs.push(ExternDecl {
+            name,
+            params,
+            ret,
+            span: fspan,
+            is_pub,
+            module: self.module,
+            file: self.file.clone(),
+        });
         Some(())
     }
 
@@ -270,13 +425,16 @@ impl<'a> Parser<'a> {
                 | TokenKind::Enum
                 | TokenKind::Struct
                 | TokenKind::Impl
+                | TokenKind::Interface
                 | TokenKind::Extern
+                | TokenKind::Import
+                | TokenKind::Pub
         ) {
             self.advance();
         }
     }
 
-    fn parse_struct_decl(&mut self) -> Option<StructDecl> {
+    fn parse_struct_decl(&mut self, is_pub: bool) -> Option<StructDecl> {
         let span = self.peek().span;
         self.expect(TokenKind::Struct, "'struct'");
         let name = self.parse_ident("expected struct name")?;
@@ -317,6 +475,9 @@ impl<'a> Parser<'a> {
             generics,
             variants: vec![],
             builtin: None,
+            is_pub,
+            module: self.module,
+            file: self.file.clone(),
         })
     }
 
@@ -327,20 +488,16 @@ impl<'a> Parser<'a> {
             &mut std::collections::BTreeSet<String>,
             &mut Vec<StructDecl>,
         )>,
+        interface_pub: bool,
     ) {
         let signature = declaration.is_some();
         let span = self.advance().span;
         let Some(generics) = self.generics() else {
             return;
         };
-        let struct_name = match self.peek().kind.clone() {
-            TokenKind::Ident(s) => {
-                self.advance();
-                s
-            }
-            _ => {
-                let s = self.peek().span;
-                self.err("E0002", "expected struct name after 'impl'", s);
+        let struct_name = match self.parse_qualified_ident("expected struct name after 'impl'") {
+            Some(s) => s,
+            None => {
                 self.sync_impl();
                 return;
             }
@@ -357,6 +514,9 @@ impl<'a> Parser<'a> {
                 generics: vec![],
                 span,
                 builtin: None,
+                is_pub: interface_pub,
+                module: self.module,
+                file: self.file.clone(),
             });
         }
         let Some(struct_name) = self.application(struct_name) else {
@@ -371,9 +531,15 @@ impl<'a> Parser<'a> {
             if matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
                 break;
             }
+            let mut method_pub = false;
+            if matches!(self.peek().kind, TokenKind::Pub) {
+                self.advance();
+                method_pub = true;
+            }
             if matches!(self.peek().kind, TokenKind::Fn) {
                 let mspan = self.peek().span;
-                if let Some(mut func) = self.parse_func_decl(Some(&struct_name), signature) {
+                let effective_pub = method_pub || (signature && interface_pub);
+                if let Some(mut func) = self.parse_func_decl(Some(&struct_name), signature, effective_pub) {
                     if !func.generics.is_empty() {
                         self.err("E0101", "put method type parameters on impl", mspan);
                     }
@@ -420,7 +586,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_func_decl(&mut self, method_owner: Option<&str>, signature: bool) -> Option<Func> {
+    fn parse_func_decl(
+        &mut self,
+        method_owner: Option<&str>,
+        signature: bool,
+        is_pub: bool,
+    ) -> Option<Func> {
         let span = self.peek().span;
         self.expect(TokenKind::Fn, "'fn'");
         let name = self.parse_ident("expected function name")?;
@@ -536,6 +707,9 @@ impl<'a> Parser<'a> {
             ret,
             body,
             span,
+            is_pub,
+            module: self.module,
+            file: self.file.clone(),
         })
     }
 
@@ -586,8 +760,8 @@ impl<'a> Parser<'a> {
                     None
                 }
             }
-            TokenKind::Ident(name) => {
-                self.advance();
+            TokenKind::Ident(_) => {
+                let name = self.parse_qualified_ident("expected type")?;
                 Some(Type::Struct(self.application(name)?))
             }
             TokenKind::In => {
@@ -1165,7 +1339,17 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Match => self.parse_match(span),
             TokenKind::Ident(name) => {
-                self.advance();
+                let qualified = self.import_names.contains(&name)
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Dot)
+                    );
+                let name = if qualified {
+                    self.parse_qualified_ident("expected identifier")?
+                } else {
+                    self.advance();
+                    name
+                };
                 let name = if self.is_application() {
                     self.application(name)?
                 } else {
@@ -1244,7 +1428,7 @@ impl<'a> Parser<'a> {
                 }
                 if self.peek().kind == TokenKind::Colon {
                     self.advance();
-                    let bound = self.parse_ident("expected interface bound")?;
+                    let bound = self.parse_qualified_ident("expected interface bound")?;
                     if let Some(b) = &mut bounds {
                         b.push((name.clone(), bound));
                     } else {
@@ -1302,6 +1486,7 @@ impl<'a> Parser<'a> {
         if self.peek().kind != TokenKind::LBracket {
             return Some(name);
         }
+        let span = self.peek().span;
         self.advance();
         let mut args = vec![];
         loop {
@@ -1313,11 +1498,11 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::RBracket, "']'");
         let key = format!("@{}", self.applications.len());
-        self.applications.insert(key.clone(), (name, args));
+        self.applications.insert(key.clone(), (name, args, span));
         Some(key)
     }
 
-    fn parse_enum(&mut self) -> Option<StructDecl> {
+    fn parse_enum(&mut self, is_pub: bool) -> Option<StructDecl> {
         let span = self.advance().span;
         let name = self.parse_ident("expected enum name")?;
         let generics = self.generics()?;
@@ -1364,6 +1549,9 @@ impl<'a> Parser<'a> {
             fields: vec![],
             span,
             builtin: None,
+            is_pub,
+            module: self.module,
+            file: self.file.clone(),
         })
     }
 
@@ -1379,7 +1567,7 @@ impl<'a> Parser<'a> {
         let mut arms = vec![];
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             let span = self.peek().span;
-            let mut name = self.parse_ident("expected pattern")?;
+            let mut name = self.parse_qualified_ident("expected pattern")?;
             let owner = if self.peek().kind == TokenKind::Dot {
                 self.advance();
                 Some(std::mem::replace(

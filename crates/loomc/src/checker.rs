@@ -19,6 +19,8 @@ pub struct StructDef {
     pub variants: Vec<crate::ast::Variant>,
     pub fields: Vec<(String, Type)>,
     pub span: Span,
+    pub module: usize,
+    pub file: String,
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +232,10 @@ fn satisfies(
         })
 }
 
+fn decl_file<'a>(decl_file: &'a str, fallback: &'a str) -> &'a str {
+    if decl_file.is_empty() { fallback } else { decl_file }
+}
+
 pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>> {
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut sigs: BTreeMap<String, FnSig> = BTreeMap::new();
@@ -284,11 +290,12 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
     }
     // Pass 1: collect struct declarations.
     for decl in &program.structs {
+        let dfile = decl_file(&decl.file, file);
         if structs.contains_key(&decl.name) {
             diags.push(Diagnostic::new(
                 "E0103",
                 format!("duplicate struct definition '{}'", decl.name),
-                file,
+                dfile,
                 decl.span,
             ));
             continue;
@@ -300,7 +307,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
                 diags.push(Diagnostic::new(
                     "E0103",
                     format!("duplicate field '{}' in struct '{}'", f.name, decl.name),
-                    file,
+                    dfile,
                     f.span,
                 ));
                 continue;
@@ -316,6 +323,8 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
                 variants: decl.variants.clone(),
                 fields,
                 span: decl.span,
+                module: decl.module,
+                file: decl.file.clone(),
             },
         );
     }
@@ -326,8 +335,9 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         if structs.get(&decl.name).map(|d| d.span) != Some(decl.span) {
             continue;
         }
+        let dfile = decl_file(&decl.file, file);
         for f in &decl.fields {
-            validate_type(&f.ty, f.span, TypeCtx::StructField, &struct_names, file, &mut diags);
+            validate_type(&f.ty, f.span, TypeCtx::StructField, &struct_names, dfile, &mut diags);
         }
     }
 
@@ -349,13 +359,14 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
 
     // Pass 2: collect function signatures.
     for f in &program.functions {
+        let ffile = decl_file(&f.file, file);
         let mut param_seen = HashSet::new();
         for p in &f.params {
             if !param_seen.insert(p.name.clone()) {
                 diags.push(Diagnostic::new(
                     "E0103",
                     format!("duplicate parameter '{}'", p.name),
-                    file,
+                    ffile,
                     p.span,
                 ));
             }
@@ -363,18 +374,18 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
                 diags.push(Diagnostic::new(
                     "E0101",
                     format!("parameter '{}' cannot have type '()'", p.name),
-                    file,
+                    ffile,
                     p.span,
                 ));
             }
-            validate_type(&p.ty, p.span, TypeCtx::Param, &struct_names, file, &mut diags);
+            validate_type(&p.ty, p.span, TypeCtx::Param, &struct_names, ffile, &mut diags);
         }
-        validate_type(&f.ret, f.span, TypeCtx::Return, &struct_names, file, &mut diags);
+        validate_type(&f.ret, f.span, TypeCtx::Return, &struct_names, ffile, &mut diags);
         if sigs.contains_key(&f.name) {
             diags.push(Diagnostic::new(
                 "E0103",
                 format!("duplicate function definition '{}'", f.name),
-                file,
+                ffile,
                 f.span,
             ));
             continue;
@@ -390,12 +401,13 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
 
     // Pass 3: collect method signatures.
     for md in &program.methods {
+        let mfile = decl_file(&md.func.file, file);
         let target_ok = structs.contains_key(&md.struct_name);
         if !target_ok {
             diags.push(Diagnostic::new(
                 "E0102",
                 format!("impl for undefined struct '{}'", md.struct_name),
-                file,
+                mfile,
                 md.span,
             ));
         }
@@ -406,7 +418,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
                 diags.push(Diagnostic::new(
                     "E0103",
                     format!("duplicate parameter '{}'", p.name),
-                    file,
+                    mfile,
                     p.span,
                 ));
             }
@@ -417,13 +429,13 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
                 diags.push(Diagnostic::new(
                     "E0101",
                     format!("parameter '{}' cannot have type '()'", p.name),
-                    file,
+                    mfile,
                     p.span,
                 ));
             }
-            validate_type(&p.ty, p.span, TypeCtx::Param, &struct_names, file, &mut diags);
+            validate_type(&p.ty, p.span, TypeCtx::Param, &struct_names, mfile, &mut diags);
         }
-        validate_type(&f.ret, f.span, TypeCtx::Return, &struct_names, file, &mut diags);
+        validate_type(&f.ret, f.span, TypeCtx::Return, &struct_names, mfile, &mut diags);
         if target_ok {
             let entry = methods.entry(md.struct_name.clone()).or_default();
             if entry.contains_key(&f.name) {
@@ -433,7 +445,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
                         "duplicate method '{}' on struct '{}'",
                         f.name, md.struct_name
                     ),
-                    file,
+                    mfile,
                     md.span,
                 ));
             } else {
@@ -450,12 +462,13 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
 
     // Extern declarations are callable FFI functions with scalar C types.
     for e in &program.externs {
+        let efile = decl_file(&e.file, file);
         let mut ok = true;
         if e.name == "main" || sigs.contains_key(&e.name) {
             diags.push(Diagnostic::new(
                 "E0103",
                 format!("duplicate or reserved extern function '{}'", e.name),
-                file,
+                efile,
                 e.span,
             ));
             ok = false;
@@ -465,7 +478,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
                 diags.push(Diagnostic::new(
                     "E0101",
                     format!("unsupported extern parameter type '{}'", p.ty),
-                    file,
+                    efile,
                     p.span,
                 ));
                 ok = false;
@@ -475,7 +488,7 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
             diags.push(Diagnostic::new(
                 "E0101",
                 format!("unsupported extern return type '{}'", e.ret),
-                file,
+                efile,
                 e.span,
             ));
             ok = false;
@@ -494,23 +507,34 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         }
     }
 
-    for (ty, interface, span) in &program.obligations {
+    for (ty, interface, span, module) in &program.obligations {
         if !satisfies(&methods, &structs, ty, interface) {
+            let ofile = program
+                .modules
+                .get(*module)
+                .map(|m| m.file.as_str())
+                .unwrap_or(file);
             diags.push(Diagnostic::new(
                 "E0303",
                 format!("{ty} does not satisfy {interface}"),
-                file,
+                ofile,
                 *span,
             ));
         }
     }
     // Entry point check.
+    let root_file = program
+        .modules
+        .iter()
+        .find(|m| m.is_root)
+        .map(|m| m.file.clone())
+        .unwrap_or_else(|| file.to_string());
     match sigs.get("main") {
         None => {
             diags.push(Diagnostic::new(
                 "E0104",
                 "missing entry function 'fn main() -> int' or 'fn main()'",
-                file,
+                &root_file,
                 Span { line: 1, col: 1 },
             ));
         }
@@ -522,24 +546,44 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
                     .find(|f| f.name == "main")
                     .map(|f| f.span)
                     .unwrap_or(Span { line: 1, col: 1 });
+                let mfile = program
+                    .functions
+                    .iter()
+                    .find(|f| f.name == "main")
+                    .map(|f| decl_file(&f.file, file))
+                    .unwrap_or(&root_file);
                 diags.push(Diagnostic::new(
                     "E0104",
                     "invalid 'main' signature: expected 'fn main() -> int' or 'fn main()'",
-                    file,
+                    mfile,
                     main_span,
                 ));
             }
         }
     }
 
+    let method_vis: BTreeMap<(String, String), (bool, usize)> = program
+        .methods
+        .iter()
+        .map(|md| {
+            (
+                (md.struct_name.clone(), md.func.name.clone()),
+                (md.func.is_pub, md.func.module),
+            )
+        })
+        .collect();
+
     // Pass 4: check bodies.
     for f in &program.functions {
+        let ffile = decl_file(&f.file, file);
         let mut checker = FnChecker::new(
-            file,
+            ffile,
             &sigs,
             &methods,
             &structs,
             f.ret.clone(),
+            f.module,
+            &method_vis,
         );
         checker.check_func(f);
         diags.extend(checker.diags);
@@ -548,7 +592,16 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
         if md.signature {
             continue;
         }
-        let mut checker = FnChecker::new(file, &sigs, &methods, &structs, md.func.ret.clone());
+        let mfile = decl_file(&md.func.file, file);
+        let mut checker = FnChecker::new(
+            mfile,
+            &sigs,
+            &methods,
+            &structs,
+            md.func.ret.clone(),
+            md.func.module,
+            &method_vis,
+        );
         checker.check_func(&md.func);
         diags.extend(checker.diags);
     }
@@ -592,10 +645,11 @@ fn struct_visit(
                 let child_state = *state.get(child).unwrap_or(&0);
                 if child == name || child_state == 1 {
                     if reported_cycles.insert(name.to_string()) {
+                        let cfile = if def.file.is_empty() { file } else { &def.file };
                         diags.push(Diagnostic::new(
                             "E0101",
                             format!("recursive struct type '{}' cannot contain itself by value", name),
-                            file,
+                            cfile,
                             def.span,
                         ));
                     }
@@ -716,9 +770,11 @@ struct Deferred {
 
 struct FnChecker<'a> {
     file: String,
+    module: usize,
     sigs: &'a BTreeMap<String, FnSig>,
     methods: &'a BTreeMap<String, BTreeMap<String, FnSig>>,
     structs: &'a BTreeMap<String, StructDef>,
+    method_vis: &'a BTreeMap<(String, String), (bool, usize)>,
     ret_ty: Type,
     scopes: Scopes,
     pending: Vec<Deferred>,
@@ -730,18 +786,23 @@ struct FnChecker<'a> {
 }
 
 impl<'a> FnChecker<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         file: &str,
         sigs: &'a BTreeMap<String, FnSig>,
         methods: &'a BTreeMap<String, BTreeMap<String, FnSig>>,
         structs: &'a BTreeMap<String, StructDef>,
         ret_ty: Type,
+        module: usize,
+        method_vis: &'a BTreeMap<(String, String), (bool, usize)>,
     ) -> Self {
         Self {
             file: file.to_string(),
+            module,
             sigs,
             methods,
             structs,
+            method_vis,
             ret_ty,
             scopes: vec![HashMap::new()],
             pending: Vec::new(),
@@ -1871,6 +1932,25 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    fn check_method_visibility(&mut self, s: &str, method: &str, span: Span) -> bool {
+        if let Some(&(is_pub, mmod)) = self.method_vis.get(&(s.to_string(), method.to_string())) {
+            let smod = self
+                .structs
+                .get(s)
+                .map(|d| d.module)
+                .unwrap_or(usize::MAX);
+            if !is_pub && smod != self.module && mmod != self.module && mmod != usize::MAX {
+                self.err(
+                    "E0602",
+                    format!("method '{}' on '{}' is private", method, s),
+                    span,
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     fn check_method_call(
         &mut self,
         receiver: &Expr,
@@ -1953,6 +2033,12 @@ impl<'a> FnChecker<'a> {
                             return None;
                         }
                     };
+                    if !self.check_method_visibility(&s, method, span) {
+                        return Some(ExprInfo {
+                            ty: sig.ret,
+                            borrowed: false,
+                        });
+                    }
                     let self_mode = sig.params.first().map(|p| p.0).unwrap_or(ParamMode::In);
                     let arg_params = sig.params[1..].to_vec();
                     let _ =
@@ -2053,6 +2139,12 @@ impl<'a> FnChecker<'a> {
                             return None;
                         }
                     };
+                    if !self.check_method_visibility(&s, method, span) {
+                        return Some(ExprInfo {
+                            ty: sig.ret,
+                            borrowed: false,
+                        });
+                    }
                     let self_mode = sig.params.first().map(|p| p.0).unwrap_or(ParamMode::In);
                     match self_mode {
                         ParamMode::InOut => {

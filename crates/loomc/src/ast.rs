@@ -174,6 +174,9 @@ pub struct StructDecl {
     pub fields: Vec<FieldDecl>,
     pub span: Span,
     pub builtin: Option<Builtin>,
+    pub is_pub: bool,
+    pub module: usize,
+    pub file: String,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +193,23 @@ pub struct ExternDecl {
     pub params: Vec<Param>,
     pub ret: Type,
     pub span: Span,
+    pub is_pub: bool,
+    pub module: usize,
+    pub file: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub path: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleMeta {
+    pub id: usize,
+    pub canonical: String,
+    pub file: String,
+    pub is_root: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -197,9 +217,12 @@ pub struct Program {
     pub channels: std::collections::BTreeMap<String, Type>,
     pub natives: std::collections::BTreeMap<String, (Func, Native)>,
     pub interfaces: std::collections::BTreeSet<String>,
-    pub obligations: Vec<(Type, String, Span)>,
+    pub obligations: Vec<(Type, String, Span, usize)>,
+    pub imports: Vec<ImportDecl>,
+    pub modules: Vec<ModuleMeta>,
+    pub hash_width: usize,
     // Explicit type applications shared by type and expression syntax.
-    pub applications: std::collections::BTreeMap<String, (String, Vec<Type>)>,
+    pub applications: std::collections::BTreeMap<String, (String, Vec<Type>, Span)>,
     pub externs: Vec<ExternDecl>,
     pub functions: Vec<Func>,
     pub structs: Vec<StructDecl>,
@@ -215,6 +238,9 @@ pub struct Func {
     pub ret: Type,
     pub body: Vec<Stmt>,
     pub span: Span,
+    pub is_pub: bool,
+    pub module: usize,
+    pub file: String,
 }
 
 #[derive(Debug, Clone)]

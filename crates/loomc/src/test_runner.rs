@@ -162,7 +162,7 @@ fn function_name(src: &str, start: usize) -> Result<Option<&str>, String> {
 }
 
 fn is_top_level_decl_word(b: &[u8], i: usize) -> bool {
-    ["fn", "struct", "enum", "impl", "interface", "extern", "test"]
+    ["fn", "struct", "enum", "impl", "interface", "extern", "test", "import", "pub"]
         .iter()
         .any(|w| word_at(b, i, w))
 }
@@ -248,6 +248,25 @@ fn extract_tests(src: &str) -> Result<Extracted, String> {
                     tests.push(tc);
                     removed.push((i, end));
                     i = end;
+                } else if word_at(b, i, "pub") {
+                    let j = skip_trivia(b, i + 3)?;
+                    if word_at(b, j, "fn") {
+                        let end = find_decl_end(src, j, "fn")?;
+                        if function_name(src, j)? == Some("main") {
+                            removed.push((i, end));
+                        }
+                        i = end;
+                    } else if word_at(b, j, "struct") {
+                        i = find_decl_end(src, j, "struct")?;
+                    } else if word_at(b, j, "enum") {
+                        i = find_decl_end(src, j, "enum")?;
+                    } else if word_at(b, j, "interface") {
+                        i = find_decl_end(src, j, "interface")?;
+                    } else if word_at(b, j, "extern") {
+                        i = find_decl_end(src, j, "extern")?;
+                    } else {
+                        i += 1;
+                    }
                 } else if word_at(b, i, "fn") {
                     let end = find_decl_end(src, i, "fn")?;
                     if function_name(src, i)? == Some("main") {
@@ -481,6 +500,8 @@ fn run_test_with_timeout(
     file_label: &str,
     test: &TestCase,
     shared_decls: &str,
+    project_root: &Path,
+    relative_base: &Path,
     timeout: Duration,
 ) -> Result<TestOutcome, String> {
     let dir = make_temp_dir()?;
@@ -498,6 +519,10 @@ fn run_test_with_timeout(
 
         let mut cmd = Command::new(loomc_exe);
         cmd.arg("run")
+            .arg("--import-project-root")
+            .arg(project_root)
+            .arg("--import-base-dir")
+            .arg(relative_base)
             .arg(&test_path)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
@@ -564,24 +589,262 @@ struct SuiteRun {
     outcomes: Vec<TestOutcome>,
 }
 
+#[derive(Debug, Clone)]
+struct ModuleJob {
+    disk: PathBuf,
+    label: String,
+    project_root: PathBuf,
+    relative_base: PathBuf,
+}
+
+fn collect_all_lm(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries = Vec::new();
+    let rd = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {}", dir.display(), e))?;
+    for entry in rd {
+        let entry =
+            entry.map_err(|e| format!("failed to read directory '{}': {}", dir.display(), e))?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_all_lm(&path, out)?;
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("lm")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn canonical_rel_of(path: &Path, root: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn scan_deps(
+    disk: &Path,
+    importer_canonical: &str,
+    project_root: &Path,
+    relative_base: Option<&Path>,
+) -> Vec<(String, PathBuf)> {
+    let src = match fs::read_to_string(disk) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let display = disk.display().to_string();
+    let imports = match crate::modules::scan_imports(&src, &display) {
+        Ok(i) => i,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for imp in imports {
+        if let Ok((target_disk, canonical)) = crate::modules::resolve_test_import(
+            &imp.path,
+            importer_canonical,
+            project_root,
+            relative_base,
+        ) {
+            out.push((canonical, target_disk));
+        }
+    }
+    out
+}
+
+struct Graph {
+    deps: std::collections::BTreeMap<String, Vec<String>>,
+    disks: std::collections::BTreeMap<String, PathBuf>,
+}
+
+fn visit_graph(
+    g: &mut Graph,
+    key: &str,
+    disk: &Path,
+    importer_canonical: &str,
+    project_root: &Path,
+    relative_base: Option<&Path>,
+) {
+    if g.deps.contains_key(key) {
+        return;
+    }
+    g.deps.insert(key.to_string(), Vec::new());
+    g.disks.insert(key.to_string(), disk.to_path_buf());
+    let found = scan_deps(disk, importer_canonical, project_root, relative_base);
+    let mut deps = Vec::new();
+    for (canonical, target_disk) in found {
+        deps.push(canonical.clone());
+        let base = target_disk.parent().map(|p| p.to_path_buf());
+        visit_graph(g, &canonical, &target_disk, &canonical, project_root, base.as_deref());
+    }
+    g.deps.insert(key.to_string(), deps);
+}
+
+fn collect_jobs(paths: &[PathBuf]) -> Result<Vec<ModuleJob>, String> {
+    let _ = discover_files(paths)?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut jobs: Vec<ModuleJob> = Vec::new();
+    let mut seen_disk: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for arg in paths {
+        let abs = if arg.is_absolute() {
+            arg.clone()
+        } else {
+            std::env::current_dir()
+                .map(|c| c.join(arg))
+                .unwrap_or_else(|_| arg.clone())
+        };
+        let canon_arg = fs::canonicalize(&abs).unwrap_or(abs.clone());
+        if canon_arg.is_dir() {
+            let project_root = canon_arg.clone();
+            let mut files = Vec::new();
+            collect_all_lm(&project_root, &mut files)?;
+            let mut g = Graph {
+                deps: std::collections::BTreeMap::new(),
+                disks: std::collections::BTreeMap::new(),
+            };
+            for file in &files {
+                let canon_file = fs::canonicalize(file).unwrap_or_else(|_| file.clone());
+                let Some(key) = canonical_rel_of(&canon_file, &project_root) else {
+                    continue;
+                };
+                visit_graph(&mut g, &key, &canon_file, &key, &project_root, None);
+            }
+            let main_key = g.disks.contains_key("main.lm").then(|| "main.lm".to_string());
+            let root_entry = if main_key.is_some() {
+                main_key
+            } else {
+                let roots: Vec<String> = g
+                    .disks
+                    .keys()
+                    .filter(|k| !k.contains('/'))
+                    .cloned()
+                    .collect();
+                if roots.len() == 1 {
+                    Some(roots[0].clone())
+                } else {
+                    None
+                }
+            };
+            let keys: Vec<String> = g.disks.keys().cloned().collect();
+            let roots: Vec<String> = root_entry.clone().into_iter().collect();
+            let order = crate::modules::order_modules(&keys, &g.deps, &roots);
+            for key in order {
+                let Some(disk) = g.disks.get(&key).cloned() else {
+                    continue;
+                };
+                if !seen_disk.insert(disk.clone()) {
+                    continue;
+                }
+                let label = if Some(&key) == root_entry.as_ref() {
+                    crate::modules::display_rel(&disk, &cwd)
+                } else {
+                    key.clone()
+                };
+                let relative_base = disk
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| project_root.clone());
+                jobs.push(ModuleJob {
+                    disk,
+                    label,
+                    project_root: project_root.clone(),
+                    relative_base,
+                });
+            }
+        } else if canon_arg.is_file() {
+            let project_root = canon_arg
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| canon_arg.clone());
+            let mut g = Graph {
+                deps: std::collections::BTreeMap::new(),
+                disks: std::collections::BTreeMap::new(),
+            };
+            visit_graph(
+                &mut g,
+                "<root>",
+                &canon_arg,
+                "<root>",
+                &project_root,
+                Some(&project_root),
+            );
+            let keys: Vec<String> = g.disks.keys().cloned().collect();
+            let order = crate::modules::order_modules(&keys, &g.deps, &["<root>".to_string()]);
+            let root_label = arg.display().to_string();
+            for key in order {
+                let Some(disk) = g.disks.get(&key).cloned() else {
+                    continue;
+                };
+                if !seen_disk.insert(disk.clone()) {
+                    continue;
+                }
+                let label = if key == "<root>" {
+                    root_label.clone()
+                } else {
+                    key.clone()
+                };
+                let relative_base = disk
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| project_root.clone());
+                jobs.push(ModuleJob {
+                    disk,
+                    label,
+                    project_root: project_root.clone(),
+                    relative_base,
+                });
+            }
+        } else {
+            return Err(format!(
+                "path '{}' does not exist or is not a file/directory",
+                arg.display()
+            ));
+        }
+    }
+    Ok(jobs)
+}
+
 fn run_suite(args: &[String], loomc_exe: &Path) -> Result<SuiteRun, String> {
     let cli = parse_cli(args)?;
-    let files = discover_files(&cli.paths)?;
+    let jobs = collect_jobs(&cli.paths)?;
     let mut outcomes = Vec::new();
-    for path in files {
-        let label = path.display().to_string();
-        let bytes =
-            fs::read(&path).map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
-        let src = String::from_utf8(bytes)
-            .map_err(|_| format!("source file '{}' is not valid UTF-8", path.display()))?;
+    for job in jobs {
+        if !job.disk.is_file() {
+            continue;
+        }
+        let src = match fs::read(&job.disk) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    return Err(format!(
+                        "source file '{}' is not valid UTF-8",
+                        job.disk.display()
+                    ))
+                }
+            },
+            Err(e) => {
+                return Err(format!("failed to read '{}': {}", job.disk.display(), e));
+            }
+        };
         let extracted = extract_tests(&src)
-            .map_err(|e| format!("failed to parse tests in '{}': {}", label, e))?;
+            .map_err(|e| format!("failed to parse tests in '{}': {}", job.label, e))?;
         for test in &extracted.tests {
             let outcome = run_test_with_timeout(
                 loomc_exe,
-                &label,
+                &job.label,
                 test,
                 &extracted.shared_decls,
+                &job.project_root,
+                &job.relative_base,
                 TEST_TIMEOUT,
             )?;
             outcomes.push(outcome);

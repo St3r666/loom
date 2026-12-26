@@ -5,6 +5,7 @@ mod codegen;
 mod concurrency;
 mod fmt;
 mod lexer;
+mod modules;
 mod parser;
 mod stdlib;
 mod test_runner;
@@ -178,43 +179,148 @@ fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
-fn compile_source(file_path: &Path) -> Result<(String, Vec<Diagnostic>), (ExitCode, String)> {
-    let source = match fs::read(file_path) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(_) => {
-                let d = Diagnostic::new(
-                    "E0001",
-                    "source file is not valid UTF-8",
-                    file_path.display().to_string(),
-                    ast::Span { line: 1, col: 1 },
-                );
-                return Ok((String::new(), vec![d]));
-            }
-        },
+#[derive(Clone, Default)]
+struct CompileContext {
+    project_root: Option<PathBuf>,
+    relative_base: Option<PathBuf>,
+    resolve_directory: bool,
+}
+
+fn resolve_input_path(
+    input: &Path,
+    cwd: &Path,
+) -> Result<Result<PathBuf, Vec<Diagnostic>>, (ExitCode, String)> {
+    let abs = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        cwd.join(input)
+    };
+    let meta = match fs::metadata(&abs) {
+        Ok(m) => m,
         Err(e) => {
             return Err((
                 ExitCode::from(2),
-                format!("error: failed to read '{}': {}", file_path.display(), e),
+                format!("error: failed to read '{}': {}", input.display(), e),
             ));
         }
     };
-
-    let display_name = file_path.display().to_string();
-    let tokens = match lexer::lex(&source, &display_name) {
-        Ok(t) => t,
-        Err(diags) => return Ok((String::new(), diags)),
+    if meta.is_file() {
+        return Ok(Ok(abs));
+    }
+    if !meta.is_dir() {
+        let d = Diagnostic::new(
+            "E0603",
+            format!("'{}' is neither a .lm file nor a project directory", input.display()),
+            modules::display_rel(&abs, cwd),
+            ast::Span { line: 1, col: 1 },
+        );
+        return Ok(Err(vec![d]));
+    }
+    let main_path = abs.join("main.lm");
+    if main_path.is_file() {
+        return Ok(Ok(main_path));
+    }
+    let mut root_files: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&abs) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("lm") {
+                root_files.push(p);
+            }
+        }
+    }
+    if root_files.len() == 1 {
+        return Ok(Ok(root_files.remove(0)));
+    }
+    let message = if root_files.is_empty() {
+        format!(
+            "directory '{}' has no main.lm and no root .lm module",
+            input.display()
+        )
+    } else {
+        format!(
+            "directory '{}' has no main.lm and multiple root .lm modules",
+            input.display()
+        )
     };
-    let program = match parser::parse(&tokens, &display_name) {
+    let d = Diagnostic::new(
+        "E0603",
+        message,
+        modules::display_rel(&abs, cwd),
+        ast::Span { line: 1, col: 1 },
+    );
+    Ok(Err(vec![d]))
+}
+
+fn compile_source_ctx(
+    file_path: &Path,
+    ctx: &CompileContext,
+) -> Result<(String, Vec<Diagnostic>), (ExitCode, String)> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resolved = if ctx.resolve_directory {
+        match resolve_input_path(file_path, &cwd)? {
+            Ok(p) => p,
+            Err(diags) => return Ok((String::new(), diags)),
+        }
+    } else if file_path.is_absolute() {
+        file_path.to_path_buf()
+    } else {
+        cwd.join(file_path)
+    };
+    let display_name = modules::display_rel(&resolved, &cwd);
+    let project_root = match &ctx.project_root {
+        Some(p) => p.clone(),
+        None => match fs::canonicalize(&resolved) {
+            Ok(p) => p
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| cwd.clone()),
+            Err(e) => {
+                return Err((
+                    ExitCode::from(2),
+                    format!("error: failed to read '{}': {}", file_path.display(), e),
+                ));
+            }
+        },
+    };
+    let opts = modules::ResolveOptions {
+        project_root: &project_root,
+        root_relative_base: ctx.relative_base.as_deref(),
+    };
+    let loaded = match modules::load_project(&resolved, &cwd, opts) {
+        Ok(l) => l,
+        Err(modules::LoadFailure::Cli(msg)) => return Err((ExitCode::from(2), msg)),
+        Err(modules::LoadFailure::Diagnostics(diags)) => {
+            return Ok((String::new(), diags));
+        }
+    };
+    let root_file = loaded
+        .modules
+        .get(loaded.root_id)
+        .map(|m| m.display.clone())
+        .unwrap_or_else(|| display_name.clone());
+    let merged = match modules::merge(&loaded) {
         Ok(p) => p,
         Err(diags) => return Ok((String::new(), diags)),
     };
-    let info = match checker::check(&program, &display_name) {
+    let program = match specialize::lower(merged, &root_file) {
+        Ok(p) => p,
+        Err(diags) => return Ok((String::new(), diags)),
+    };
+    let info = match checker::check(&program, &root_file) {
         Ok(s) => s,
         Err(diags) => return Ok((String::new(), diags)),
     };
     let c_code = codegen::emit_c11(&program, &info);
     Ok((c_code, Vec::new()))
+}
+
+fn compile_source(file_path: &Path) -> Result<(String, Vec<Diagnostic>), (ExitCode, String)> {
+    let ctx = CompileContext {
+        resolve_directory: true,
+        ..CompileContext::default()
+    };
+    compile_source_ctx(file_path, &ctx)
 }
 
 fn emit_diagnostics(diags: &[Diagnostic], format: OutputFormat) {
@@ -524,6 +630,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut sanitize = SanitizeMode::None;
     let mut link_c: Vec<PathBuf> = Vec::new();
     let mut prog_args: Vec<String> = Vec::new();
+    let mut hidden_project_root: Option<PathBuf> = None;
+    let mut hidden_base_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -576,6 +684,22 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 link_c.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--import-project-root" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --import-project-root requires a directory");
+                    return ExitCode::from(2);
+                }
+                hidden_project_root = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--import-base-dir" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --import-base-dir requires a directory");
+                    return ExitCode::from(2);
+                }
+                hidden_base_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{}' for run", arg);
                 return ExitCode::from(2);
@@ -596,7 +720,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let c_code = match compile_source(&file_path) {
+    let hidden_mode = hidden_project_root.is_some() || hidden_base_dir.is_some();
+    let ctx = CompileContext {
+        project_root: hidden_project_root,
+        relative_base: hidden_base_dir,
+        resolve_directory: !hidden_mode,
+    };
+    let c_code = match compile_source_ctx(&file_path, &ctx) {
         Err((code, msg)) => {
             eprintln!("{}", msg);
             return code;
