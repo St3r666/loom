@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Loom Desktop Verification Run Manifest (M5)",
+  "description": "Strict evidence contract for .cursor/skills/verify-loom-desktop. Enforces desktop transport modes, PASS oracle agreement, native WebView2 DOM and PNG proof, drop balance, zero-orphan PID teardown, and relative artifact confinement. Semantic checks that JSON Schema cannot express (path containment, PNG magic bytes, doctor consistency, allocation balance) are enforced by check-evidence in scripts/loom_desktop_verify.py and documented in SKILL.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "timestamp_utc",
+    "git_commit",
+    "loomc_version",
+    "milestone",
+    "status",
+    "doctor_artifact",
+    "summary",
+    "cases"
+  ],
+  "properties": {
+    "schema_version": { "const": "verify-loom-desktop/v1" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "timestamp_utc": { "type": "string", "minLength": 1 },
+    "git_commit": { "type": "string", "minLength": 1 },
+    "loomc_version": { "type": "string", "minLength": 1 },
+    "milestone": { "enum": ["m5", "all"] },
+    "status": { "enum": ["PASS", "FAIL"] },
+    "doctor_artifact": { "$ref": "#/$defs/relativePath" },
+    "summary": { "$ref": "#/$defs/summary" },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/case" }
+    }
+  },
+  "$defs": {
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?![A-Za-z]:)(?![\\\\/])",
+      "description": "Path relative to the run directory or the case evidence_dir. Absolute paths, drive prefixes, UNC paths, and '..' segments are rejected by check-evidence."
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "failed", "skipped_env", "unmet_precondition"],
+      "properties": {
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "skipped_env": { "type": "integer", "minimum": 0 },
+        "unmet_precondition": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "dropBalance": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Parsed from LOOM_TRACE_DROPS=1 stderr summary line. Must satisfy live == allocs - drops, and for PASS cases live == 0 with allocs == drops.",
+      "required": ["allocs", "drops", "live"],
+      "properties": {
+        "allocs": { "type": "integer", "minimum": 0 },
+        "drops": { "type": "integer", "minimum": 0 },
+        "live": { "type": "integer" }
+      }
+    },
+    "processCleanup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spawned_pids", "lingering_pids_after_teardown", "teardown"],
+      "properties": {
+        "spawned_pids": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "uniqueItems": true
+        },
+        "lingering_pids_after_teardown": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "uniqueItems": true,
+          "description": "PIDs still alive after teardown. Must be empty for every PASS case."
+        },
+        "teardown": { "type": "string", "minLength": 1 }
+      }
+    },
+    "uiArtifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dom_snapshot", "screenshot_png"],
+      "properties": {
+        "dom_snapshot": { "$ref": "#/$defs/relativePath" },
+        "screenshot_png": {
+          "$ref": "#/$defs/relativePath",
+          "description": "Real PNG file inside the case evidence_dir. check-evidence verifies the 8-byte PNG signature and IHDR chunk."
+        }
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "feature",
+        "entry_point",
+        "mode",
+        "milestone",
+        "status",
+        "command",
+        "exit_code",
+        "expected_exit_code",
+        "expected_error_code",
+        "observed_error_codes",
+        "reason",
+        "evidence_dir",
+        "artifacts"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "feature": { "type": "string", "minLength": 1 },
+        "entry_point": { "type": "string", "minLength": 1 },
+        "mode": { "enum": ["compiler", "headless-rpc", "native-webview2", "security", "meta"] },
+        "milestone": { "enum": ["m5"] },
+        "status": { "enum": ["PASS", "FAIL", "SKIPPED_ENV", "UNMET_PRECONDITION"] },
+        "command": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "exit_code": { "type": ["integer", "null"] },
+        "expected_exit_code": { "type": ["integer", "null"] },
+        "expected_error_code": { "type": ["string", "null"] },
+        "observed_error_codes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "reason": { "type": "string", "minLength": 1 },
+        "evidence_dir": { "$ref": "#/$defs/relativePath" },
+        "artifacts": {
+          "type": "object",
+          "required": ["cmd.txt", "stdout.txt", "stderr.txt", "exit_code.txt"],
+          "additionalProperties": { "$ref": "#/$defs/relativePath" }
+        },
+        "requires_drop_balance": { "type": "boolean" },
+        "drop_balance": { "$ref": "#/$defs/dropBalance" },
+        "process_cleanup": { "$ref": "#/$defs/processCleanup" },
+        "ui_artifacts": { "$ref": "#/$defs/uiArtifacts" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["status"],
+            "properties": { "status": { "const": "PASS" } }
+          },
+          "then": {
+            "properties": {
+              "exit_code": { "type": "integer" },
+              "process_cleanup": {
+                "properties": {
+                  "lingering_pids_after_teardown": { "maxItems": 0 }
+                }
+              },
+              "drop_balance": {
+                "properties": { "live": { "const": 0 } }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["status", "mode"],
+            "properties": {
+              "status": { "const": "PASS" },
+              "mode": { "const": "native-webview2" }
+            }
+          },
+          "then": {
+            "required": ["ui_artifacts"]
+          }
+        },
+        {
+          "if": {
+            "required": ["status", "mode"],
+            "properties": {
+              "status": { "const": "PASS" },
+              "mode": { "enum": ["headless-rpc", "native-webview2"] }
+            }
+          },
+          "then": {
+            "required": ["drop_balance", "process_cleanup"],
+            "properties": {
+              "process_cleanup": {
+                "properties": {
+                  "spawned_pids": { "minItems": 1 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["status", "requires_drop_balance"],
+            "properties": {
+              "status": { "const": "PASS" },
+              "requires_drop_balance": { "const": true }
+            }
+          },
+          "then": {
+            "required": ["drop_balance"]
+          }
+        }
+      ]
+    }
+  },
+  "$comment": "A PASS manifest whose cases include any mode other than 'meta' requires doctor.json with ok == true, host_support_ok == true, stale_binary == false, fingerprint_match == true, skill_structure.ok == true, loomc_doctor.c_compiler.c11_strict == true, matching checkout_source_fingerprint and binary_source_fingerprint, and m5_compiler_ready == true. Meta-only self-check manifests require the same health fields except m5_compiler_ready may be false while loomc is below m5."
+}
