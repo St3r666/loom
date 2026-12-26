@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Loom Notes</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">L</span>
+      <h1 class="brand-name">Loom Notes</h1>
+      <span id="app-version" class="version-badge" title="Application version">loading</span>
+    </div>
+    <div class="topbar-actions">
+      <span id="export-status" class="export-status" role="status" aria-live="polite">No export yet</span>
+      <button id="export-btn" class="btn btn-secondary" type="button">Export</button>
+      <button id="new-note-btn" class="btn btn-primary" type="button">New Note</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="sidebar" aria-label="Notes">
+      <div class="search-box">
+        <label class="sr-only" for="search-input">Search notes</label>
+        <input id="search-input" class="search-input" type="search" placeholder="Search notes..." autocomplete="off" spellcheck="false">
+      </div>
+      <div id="notes-list" class="notes-list" aria-label="Note list"></div>
+    </aside>
+
+    <section class="editor-pane" aria-label="Note editor">
+      <label class="sr-only" for="note-title">Title</label>
+      <input id="note-title" class="title-input" type="text" placeholder="Note title" autocomplete="off" maxlength="200">
+      <label class="sr-only" for="note-body">Body</label>
+      <textarea id="note-body" class="body-input" placeholder="Start writing..." spellcheck="false"></textarea>
+      <footer class="editor-footer">
+        <div class="editor-actions">
+          <button id="save-note-btn" class="btn btn-primary" type="button">Save</button>
+          <button id="delete-note-btn" class="btn btn-danger" type="button" disabled>Delete</button>
+        </div>
+        <p id="status-msg" class="status-msg" role="status" aria-live="polite">Loading...</p>
+      </footer>
+    </section>
+  </main>
+
+  <script src="/__loom/bootstrap.js"></script>
+  <script src="/bridge.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,53 @@
+// search.lm - ASCII case-insensitive substring filter over note titles and bodies.
+
+import "notes"
+
+fn ascii_lower(byte: int) -> int {
+    if byte >= 65 && byte <= 90 {
+        return byte + 32
+    }
+    return byte
+}
+
+fn bytes_contain(haystack: Bytes, needle: Bytes) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    var i = 0
+    while i + nlen <= hlen {
+        var matched = true
+        var j = 0
+        while j < nlen {
+            if ascii_lower(haystack[i + j]) != ascii_lower(needle[j]) {
+                matched = false
+                break
+            }
+            j = j + 1
+        }
+        if matched {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn text_matches(text: String, needle: Bytes) -> bool {
+    return bytes_contain(bytes_from_string(text), needle)
+}
+
+pub fn filter_notes(items: Vec[notes.Note], query: String) -> Vec[notes.Note] {
+    let needle = bytes_from_string(query)
+    var matches = Vec[notes.Note].new()
+    for item in items {
+        if text_matches(item.title, needle) || text_matches(item.body, needle) {
+            matches.push(notes.clone_note(item))
+        }
+    }
+    return notes.sort_notes_by_id(matches)
+}
