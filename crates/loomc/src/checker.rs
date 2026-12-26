@@ -60,8 +60,8 @@ fn is_copy_ty_rec(
     visiting: &mut HashSet<String>,
 ) -> bool {
     match ty {
-        Type::Int | Type::Bool | Type::Unit => true,
-        Type::BoxInt | Type::String | Type::Vec(_) => false,
+        Type::Int | Type::Bool | Type::Unit | Type::F64 | Type::RawPtr => true,
+        Type::BoxInt | Type::String | Type::Vec(_) | Type::Bytes => false,
         Type::Borrow(_, _) => false,
         Type::Struct(name) => {
             if !visiting.insert(name.clone()) {
@@ -104,7 +104,7 @@ fn validate_type(
     diags: &mut Vec<Diagnostic>,
 ) -> bool {
     match ty {
-        Type::Int | Type::Bool | Type::BoxInt | Type::String => true,
+        Type::Int | Type::Bool | Type::BoxInt | Type::String | Type::F64 | Type::RawPtr | Type::Bytes => true,
         Type::Unit => {
             if matches!(ctx, TypeCtx::Return | TypeCtx::StructField) {
                 true
@@ -474,9 +474,20 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
             ok = false;
         }
         for p in &e.params {
-            if !matches!(p.ty, Type::Int | Type::Bool | Type::String) {
+            if p.mode != ParamMode::In {
                 diags.push(Diagnostic::new(
-                    "E0101",
+                    "E0604",
+                    "extern \"C\" parameters cannot use 'sink' or 'inout'",
+                    efile,
+                    p.span,
+                ));
+                ok = false;
+            } else if !matches!(
+                p.ty,
+                Type::Int | Type::Bool | Type::String | Type::F64 | Type::RawPtr
+            ) {
+                diags.push(Diagnostic::new(
+                    "E0604",
                     format!("unsupported extern parameter type '{}'", p.ty),
                     efile,
                     p.span,
@@ -484,10 +495,17 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
                 ok = false;
             }
         }
-        if !matches!(e.ret, Type::Int | Type::Bool | Type::Unit) {
+        if !matches!(
+            e.ret,
+            Type::Int | Type::Bool | Type::Unit | Type::F64 | Type::RawPtr
+        ) {
             diags.push(Diagnostic::new(
-                "E0101",
-                format!("unsupported extern return type '{}'", e.ret),
+                "E0604",
+                if e.ret == Type::String {
+                    "owned String return is not supported in extern \"C\"".to_string()
+                } else {
+                    format!("unsupported extern return type '{}'", e.ret)
+                },
                 efile,
                 e.span,
             ));
@@ -1359,6 +1377,22 @@ impl<'a> FnChecker<'a> {
                                     }
                                     elem_opt = Some(*elem);
                                 }
+                                Type::Bytes => {
+                                    let _ = self.check_path_inout(&bp.root, &bp.fields, *span);
+                                    if let Some(it) = self.check_expr(index, Ctx::Share) {
+                                        if it.ty != Type::Int {
+                                            self.err(
+                                                "E0101",
+                                                format!(
+                                                    "Bytes index must be 'int', got '{}'",
+                                                    it.ty
+                                                ),
+                                                *span,
+                                            );
+                                        }
+                                    }
+                                    elem_opt = Some(Type::Int);
+                                }
                                 other => {
                                     self.err(
                                         "E0101",
@@ -1374,7 +1408,7 @@ impl<'a> FnChecker<'a> {
                                     self.err(
                                         "E0101",
                                         format!(
-                                            "cannot assign '{}' to Vec element of type '{}'",
+                                            "cannot assign '{}' to index element of type '{}'",
                                             vt.ty, elem
                                         ),
                                         *span,
@@ -1587,10 +1621,11 @@ impl<'a> FnChecker<'a> {
                 };
                 let elem = match iter_ty {
                     Type::Vec(elem) => *elem,
+                    Type::Bytes => Type::Int,
                     other => {
                         self.err(
                             "E0101",
-                            format!("'for' loop requires a Vec iterator, got '{}'", other),
+                            format!("'for' loop requires a Vec or Bytes iterator, got '{}'", other),
                             p.span,
                         );
                         return Flow::fall();
@@ -2220,6 +2255,10 @@ impl<'a> FnChecker<'a> {
                 ty: Type::Int,
                 borrowed: false,
             }),
+            Expr::FloatLit(_) => Some(ExprInfo {
+                ty: Type::F64,
+                borrowed: false,
+            }),
             Expr::BoolLit(_) => Some(ExprInfo {
                 ty: Type::Bool,
                 borrowed: false,
@@ -2317,8 +2356,10 @@ impl<'a> FnChecker<'a> {
             }
             Expr::Index { base, index, span } => {
                 let base_info = self.check_expr(base, Ctx::Share)?;
+                let is_bytes = matches!(base_info.ty, Type::Bytes);
                 let elem = match &base_info.ty {
                     Type::Vec(e) => (**e).clone(),
+                    Type::Bytes => Type::Int,
                     other => {
                         self.err(
                             "E0101",
@@ -2332,7 +2373,11 @@ impl<'a> FnChecker<'a> {
                     if ii.ty != Type::Int {
                         self.err(
                             "E0101",
-                            format!("Vec index must be 'int', got '{}'", ii.ty),
+                            format!(
+                                "{} index must be 'int', got '{}'",
+                                if is_bytes { "Bytes" } else { "Vec" },
+                                ii.ty
+                            ),
                             *span,
                         );
                     }
@@ -2359,6 +2404,10 @@ impl<'a> FnChecker<'a> {
                 match (op, &inner.ty) {
                     (UnaryOp::Neg, Type::Int) => Some(ExprInfo {
                         ty: Type::Int,
+                        borrowed: false,
+                    }),
+                    (UnaryOp::Neg, Type::F64) => Some(ExprInfo {
+                        ty: Type::F64,
                         borrowed: false,
                     }),
                     (UnaryOp::Not, Type::Bool) => Some(ExprInfo {
@@ -2390,6 +2439,11 @@ impl<'a> FnChecker<'a> {
                                 ty: Type::Int,
                                 borrowed: false,
                             })
+                        } else if lt == Type::F64 && rt == Type::F64 {
+                            Some(ExprInfo {
+                                ty: Type::F64,
+                                borrowed: false,
+                            })
                         } else if lt == Type::String && rt == Type::String {
                             Some(ExprInfo {
                                 ty: Type::String,
@@ -2413,11 +2467,16 @@ impl<'a> FnChecker<'a> {
                                 ty: Type::Int,
                                 borrowed: false,
                             })
+                        } else if lt == Type::F64 && rt == Type::F64 && *op != BinOp::Mod {
+                            Some(ExprInfo {
+                                ty: Type::F64,
+                                borrowed: false,
+                            })
                         } else {
                             self.err(
                                 "E0101",
                                 format!(
-                                    "arithmetic operator requires 'int', got '{}' and '{}'",
+                                    "arithmetic operator requires matching 'int' or 'f64', got '{}' and '{}'",
                                     lt, rt
                                 ),
                                 *span,
@@ -2426,7 +2485,9 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        if lt == Type::Int && rt == Type::Int {
+                        if (lt == Type::Int && rt == Type::Int)
+                            || (lt == Type::F64 && rt == Type::F64)
+                        {
                             Some(ExprInfo {
                                 ty: Type::Bool,
                                 borrowed: false,
@@ -2435,7 +2496,7 @@ impl<'a> FnChecker<'a> {
                             self.err(
                                 "E0101",
                                 format!(
-                                    "comparison operator requires 'int', got '{}' and '{}'",
+                                    "comparison operator requires matching 'int' or 'f64', got '{}' and '{}'",
                                     lt, rt
                                 ),
                                 *span,
@@ -2467,7 +2528,8 @@ impl<'a> FnChecker<'a> {
                                 self.structs.get(n).and_then(|d| d.builtin.as_ref()),
                                 Some(Builtin::Id(_))
                             ));
-                        let ok = (lt == rt && matches!(lt, Type::Bool | Type::Int))
+                        let ok = (lt == rt
+                            && matches!(lt, Type::Bool | Type::Int | Type::F64))
                             || (lt == Type::String && rt == Type::String)
                             || id_equal;
                         if ok {

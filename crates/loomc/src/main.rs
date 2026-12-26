@@ -1,5 +1,10 @@
 mod specialize;
 mod ast;
+#[allow(dead_code)]
+mod data_m5_spec;
+mod ffi;
+#[allow(dead_code)]
+mod stdlib_m5_spec;
 mod checker;
 mod codegen;
 mod concurrency;
@@ -17,9 +22,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use ast::{diagnostics_to_json, json_escape, Diagnostic};
-use toolchain::{compile_c11, discover_c_compiler, make_scratch_dir, probe_capabilities, SanitizeMode};
+use ffi::Subsystem;
+use toolchain::{compile_c11, discover_c_compiler, make_scratch_dir, probe_capabilities, CCompiler, SanitizeMode};
 
-const VERSION: &str = "1.0.0-m4";
+const VERSION: &str = "1.1.0-m5";
 const GIT_REV: &str = env!("LOOM_GIT_REV");
 const SRC_FINGERPRINT: &str = env!("LOOM_SRC_FINGERPRINT");
 
@@ -131,7 +137,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     if json {
         println!(
-            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m4\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
+            "{{\"version\":\"{}\",\"git_rev\":\"{}\",\"source_fingerprint\":\"{}\",\"milestone\":\"m5\",\"loomc_exe\":\"{}\",\"ok\":{},\"c_compiler\":{{\"found\":{},\"kind\":\"{}\",\"path\":\"{}\",\"c11_strict\":{}}},\"sanitizers\":{{\"address\":{},\"undefined\":{},\"thread\":{},\"rtc\":{}}}}}",
             json_escape(VERSION),
             json_escape(GIT_REV),
             json_escape(SRC_FINGERPRINT),
@@ -488,6 +494,10 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut cc_override: Option<String> = None;
     let mut sanitize = SanitizeMode::None;
     let mut link_c: Vec<PathBuf> = Vec::new();
+    let mut link_libs: Vec<String> = Vec::new();
+    let mut lib_dirs: Vec<String> = Vec::new();
+    let mut include_dirs: Vec<String> = Vec::new();
+    let mut subsystem = Subsystem::Console;
 
     let mut i = 0;
     while i < args.len() {
@@ -544,6 +554,44 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 link_c.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--link-lib" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --link-lib requires a library name");
+                    return ExitCode::from(2);
+                }
+                link_libs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--lib-dir" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --lib-dir requires a directory");
+                    return ExitCode::from(2);
+                }
+                lib_dirs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--include-dir" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --include-dir requires a directory");
+                    return ExitCode::from(2);
+                }
+                include_dirs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--subsystem" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --subsystem requires 'console' or 'windows'");
+                    return ExitCode::from(2);
+                }
+                match Subsystem::parse(&args[i + 1]) {
+                    Ok(s) => subsystem = s,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{}' for build", arg);
                 return ExitCode::from(2);
@@ -567,6 +615,20 @@ fn cmd_build(args: &[String]) -> ExitCode {
         eprintln!("error: build requires -o <out_bin>");
         return ExitCode::from(2);
     };
+    let file_display = file_path.display().to_string();
+    let link_opts = match ffi::validate_link_options(
+        &link_libs,
+        &lib_dirs,
+        &include_dirs,
+        subsystem,
+        &file_display,
+    ) {
+        Ok(o) => o,
+        Err(d) => {
+            emit_diagnostics(&[d], format);
+            return ExitCode::from(1);
+        }
+    };
 
     let c_code = match compile_source(&file_path) {
         Err((code, msg)) => {
@@ -586,6 +648,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
         eprintln!("error: no supported C11 compiler found (run 'loomc doctor' for details)");
         return ExitCode::from(2);
     };
+    if let Err(d) = ffi::validate_subsystem_for_compiler(
+        &link_opts,
+        matches!(cc, CCompiler::Msvc { .. }),
+        &file_display,
+    ) {
+        emit_diagnostics(&[d], format);
+        return ExitCode::from(1);
+    }
 
     if let Some(parent) = out_bin_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -612,7 +682,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let out_bin_abs = absolute_path(&out_bin_path);
     let extra_c: Vec<PathBuf> = link_c.iter().map(|p| absolute_path(p)).collect();
-    let res = compile_c11(&cc, &c_path, &extra_c, &out_bin_abs, &scratch, sanitize);
+    let res = compile_c11(&cc, &c_path, &extra_c, &out_bin_abs, &scratch, sanitize, &link_opts);
     let _ = fs::remove_dir_all(&scratch);
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -629,6 +699,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut cc_override: Option<String> = None;
     let mut sanitize = SanitizeMode::None;
     let mut link_c: Vec<PathBuf> = Vec::new();
+    let mut link_libs: Vec<String> = Vec::new();
+    let mut lib_dirs: Vec<String> = Vec::new();
+    let mut include_dirs: Vec<String> = Vec::new();
+    let mut subsystem = Subsystem::Console;
     let mut prog_args: Vec<String> = Vec::new();
     let mut hidden_project_root: Option<PathBuf> = None;
     let mut hidden_base_dir: Option<PathBuf> = None;
@@ -684,6 +758,44 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 link_c.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--link-lib" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --link-lib requires a library name");
+                    return ExitCode::from(2);
+                }
+                link_libs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--lib-dir" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --lib-dir requires a directory");
+                    return ExitCode::from(2);
+                }
+                lib_dirs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--include-dir" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --include-dir requires a directory");
+                    return ExitCode::from(2);
+                }
+                include_dirs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--subsystem" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --subsystem requires 'console' or 'windows'");
+                    return ExitCode::from(2);
+                }
+                match Subsystem::parse(&args[i + 1]) {
+                    Ok(s) => subsystem = s,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
             "--import-project-root" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --import-project-root requires a directory");
@@ -720,6 +832,21 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    let file_display = file_path.display().to_string();
+    let link_opts = match ffi::validate_link_options(
+        &link_libs,
+        &lib_dirs,
+        &include_dirs,
+        subsystem,
+        &file_display,
+    ) {
+        Ok(o) => o,
+        Err(d) => {
+            emit_diagnostics(&[d], format);
+            return ExitCode::from(1);
+        }
+    };
+
     let hidden_mode = hidden_project_root.is_some() || hidden_base_dir.is_some();
     let ctx = CompileContext {
         project_root: hidden_project_root,
@@ -744,6 +871,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
         eprintln!("error: no supported C11 compiler found (run 'loomc doctor' for details)");
         return ExitCode::from(2);
     };
+    if let Err(d) = ffi::validate_subsystem_for_compiler(
+        &link_opts,
+        matches!(cc, CCompiler::Msvc { .. }),
+        &file_display,
+    ) {
+        emit_diagnostics(&[d], format);
+        return ExitCode::from(1);
+    }
 
     let scratch = match make_scratch_dir("run") {
         Ok(d) => d,
@@ -763,7 +898,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     let extra_c: Vec<PathBuf> = link_c.iter().map(|p| absolute_path(p)).collect();
-    if let Err(e) = compile_c11(&cc, &c_path, &extra_c, &bin_path, &scratch, sanitize) {
+    if let Err(e) = compile_c11(&cc, &c_path, &extra_c, &bin_path, &scratch, sanitize, &link_opts) {
         let _ = fs::remove_dir_all(&scratch);
         eprintln!("error: {}", e);
         return ExitCode::from(2);
@@ -1181,7 +1316,7 @@ fn main() {
         for (src, code) in [
             ("extern \"C\" { fn main() -> int } fn main() {}", "E0101"),
             ("extern \"C\" { fn f(x: int) } extern \"C\" { fn f(y: int) } fn main() {}", "E0103"),
-            ("extern \"C\" { fn f(x: Vec[int]) } fn main() {}", "E0101"),
+            ("extern \"C\" { fn f(x: Vec[int]) } fn main() {}", "E0604"),
             ("extern \"C\" { fn f[T](x: T) } fn main() {}", "E0002"),
             ("extern \"C\" { fn f(x: int) -> int } fn f(x: int) -> int { return x } fn main() {}", "E0103"),
             ("extern \"C\" { fn f(x: int) -> int } fn main() { f(1, 2) }", "E0101"),
@@ -1233,6 +1368,295 @@ fn main() {
         ] {
             let errors = check_str(src).unwrap_err();
             assert!(errors.iter().any(|d| d.code == code), "{src}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn m5_f64_and_scalar_codegen() {
+        let src = r#"
+fn main() {
+    let a: f64 = 1.5
+    let b = 2.5e-3
+    var c = a * b + 1.0 / 0.0 - -0.0
+    if c > 1.0 && c <= 2.0 { print_int(f64_to_int(c)) }
+    let nan = 0.0 / 0.0
+    if f64_is_nan(nan) { println(f64_to_string(c)) }
+    if f64_is_finite(a) { let q: f64 = f64_from_int(3) }
+    match parse_f64("3.5") {
+        Ok(x) => { print_int(f64_to_int(x)) },
+        Err(e) => { println(e) },
+    }
+    match parse_int("42") {
+        Ok(n) => { print_int(n) },
+        Err(e) => { println(e) },
+    }
+}
+"#;
+        let c = check_str(src).expect("f64 program should compile");
+        assert!(c.contains("Generated by loomc 1.1.0-m5"));
+        for sym in [
+            "loom_f64_div",
+            "loom_f64_to_int",
+            "loom_f64_from_int",
+            "loom_f64_is_nan",
+            "loom_f64_is_finite",
+            "loom_f64_to_string",
+            "loom_parse_f64",
+            "loom_parse_int",
+            "loom_ryu_d2s",
+        ] {
+            assert!(c.contains(sym), "missing runtime symbol {sym}");
+        }
+        assert!(c.starts_with("#ifndef _WIN32\n#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n#endif\n"));
+        for (bad, code) in [
+            ("fn main() { let x: f64 = 1 }", "E0101"),
+            ("fn main() { let x: int = 1.0 }", "E0101"),
+            ("fn main() { let x = 1.0 % 2.0 }", "E0101"),
+            ("fn main() { let x = f64_from_int(1.0) }", "E0101"),
+            ("fn main() { let x = f64_to_int(1) }", "E0101"),
+        ] {
+            let errors = check_str(bad).unwrap_err();
+            assert!(errors.iter().any(|d| d.code == code), "{bad}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn m5_bytes_and_string_extensions_codegen() {
+        let src = r#"
+fn main() {
+    var b = Bytes.new()
+    b.push(65)
+    b[0] = 66
+    let c = b.clone()
+    let n = c.len()
+    if c.is_empty() { print_int(0) } else { print_int(n) }
+    for x in c { print_int(x) }
+    match file_write_bytes("p.bin", c) {
+        Ok(_) => {},
+        Err(e) => { println(e) },
+    }
+    match file_read_bytes("p.bin") {
+        Ok(d) => {
+            match bytes_to_string(d) {
+                Ok(s) => { println(s) },
+                Err(e) => { println(e) },
+            }
+        },
+        Err(e) => { println(e) },
+    }
+    let raw = bytes_from_string("abc")
+    print_int(raw.len())
+    let s = "  hi,there  "
+    println(s.trim())
+    if s.contains("there") { print_int(1) }
+    if s.starts_with("  hi") { print_int(1) }
+    if s.ends_with("  ") { print_int(1) }
+    println(s.replace("there", "loom"))
+    let parts = "a,b,".split(",")
+    for p in parts { println(p) }
+    println("abc".slice(1, 3))
+}
+"#;
+        let c = check_str(src).expect("bytes/string program should compile");
+        for sym in [
+            "loom_bytes_new",
+            "loom_bytes_push",
+            "loom_bytes_get",
+            "loom_bytes_set",
+            "loom_bytes_clone",
+            "loom_bytes_len",
+            "loom_bytes_is_empty",
+            "loom_file_write_bytes",
+            "loom_file_read_bytes",
+            "loom_bytes_to_string",
+            "loom_bytes_from_string",
+            "loom_str_trim",
+            "loom_str_contains",
+            "loom_str_starts_with",
+            "loom_str_ends_with",
+            "loom_str_replace",
+            "loom_str_split",
+            "loom_str_slice",
+        ] {
+            assert!(c.contains(sym), "missing runtime symbol {sym}");
+        }
+        assert!(c.starts_with("#ifndef _WIN32\n#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n#endif\n"));
+        for (bad, code) in [
+            ("fn main() { let b = Bytes.new() b.push(1) }", "E0205"),
+            ("fn main() { var b = Bytes.new() var c = b print_int(b.len()) }", "E0201"),
+            ("fn main() { var b = Bytes.new() b[0] = 1.0 }", "E0101"),
+            ("fn main() { let x: int = Bytes.new() }", "E0101"),
+            ("fn main() { let xs = BoxInt }", "E0002"),
+        ] {
+            let errors = match check_str(bad) {
+                Err(e) => e,
+                Ok(_) => panic!("expected {code} for {bad}"),
+            };
+            assert!(errors.iter().any(|d| d.code == code), "{bad}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn m5_json_codegen_and_accessors() {
+        let src = r#"
+fn main() {
+    match json_parse("{\"a\":1}") {
+        Ok(v) => {
+            if json_type_name(v) == "object" { println(json_stringify(v)) }
+            match json_get(v, "a") {
+                Some(x) => {
+                    match json_as_int(x) {
+                        Some(n) => { print_int(n) },
+                        None => {},
+                    }
+                },
+                None => {},
+            }
+            match json_at(v, 0) {
+                Some(x) => { println(json_type_name(x)) },
+                None => {},
+            }
+            match json_as_f64(v) {
+                Some(f) => { println(f64_to_string(f)) },
+                None => { println("nof") },
+            }
+            match json_as_bool(v) {
+                Some(b) => { if b { print_int(1) } },
+                None => {},
+            }
+            match json_as_string(v) {
+                Some(s) => { println(s) },
+                None => {},
+            }
+            match json_as_array(v) {
+                Some(arr) => { print_int(arr.len()) },
+                None => {},
+            }
+        },
+        Err(e) => { println(e) },
+    }
+    var items = Vec[JsonValue].new()
+    items.push(JsonValue.Int(7))
+    items.push(JsonValue.Str("x"))
+    items.push(JsonValue.Null)
+    var entries = Vec[JsonEntry].new()
+    entries.push(JsonEntry { key: "k", value: JsonValue.Arr(move items) })
+    var obj = JsonValue.Obj(entries)
+    match obj {
+        JsonValue.Obj(es) => { print_int(es.len()) },
+        _ => {},
+    }
+}
+"#;
+        let c = check_str(src).expect("json program should compile");
+        for sym in [
+            "loom_json_parse",
+            "loom_json_stringify",
+            "loom_json_get",
+            "loom_json_at",
+            "loom_json_as_int",
+            "loom_json_as_f64",
+            "loom_json_as_bool",
+            "loom_json_as_string",
+            "loom_json_as_array",
+            "loom_json_type_name",
+            "loom_json_value_drop",
+            "loom_json_value_clone",
+            "LoomVec_JsonValue",
+            "LoomVec_JsonEntry",
+        ] {
+            assert!(c.contains(sym), "missing json runtime symbol {sym}");
+        }
+        let lf = c.replace("\r\n", "\n");
+        assert_eq!(lf.matches("\nstruct LoomJsonValue {\n    int64_t f_tag;").count(), 1);
+        assert_eq!(lf.matches("\nstruct LoomJsonEntry {\n    loom_string key;").count(), 1);
+    }
+
+    #[test]
+    fn m5_fs_time_codegen() {
+        let src = r#"
+fn main() {
+    if fs_exists("x") { println("exists") }
+    if fs_is_dir("x") { println("dir") }
+    match fs_mkdir_all("x/y") {
+        Ok(_) => {},
+        Err(e) => { println(e) },
+    }
+    match fs_list_dir("x") {
+        Ok(xs) => { for x in xs { println(x) } },
+        Err(e) => { println(e) },
+    }
+    match fs_remove_file("x/y/z") {
+        Ok(_) => {},
+        Err(e) => { println(e) },
+    }
+    match fs_remove_dir_all("x") {
+        Ok(_) => {},
+        Err(e) => { println(e) },
+    }
+    let u = time_unix_ms()
+    let m = time_monotonic_ms()
+    time_sleep_ms(1)
+    print_int(u)
+    print_int(m)
+}
+"#;
+        let c = check_str(src).expect("fs/time program should compile");
+        for sym in [
+            "loom_fs_exists",
+            "loom_fs_is_dir",
+            "loom_fs_mkdir_all",
+            "loom_fs_list_dir",
+            "loom_fs_remove_file",
+            "loom_fs_remove_dir_all",
+            "loom_time_unix_ms",
+            "loom_time_monotonic_ms",
+            "loom_time_sleep_ms",
+            "loom: negative sleep",
+        ] {
+            assert!(c.contains(sym), "missing fs/time runtime symbol {sym}");
+        }
+        assert!(c.starts_with("#ifndef _WIN32\n#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n#endif\n"));
+    }
+
+    #[test]
+    fn m5_ffi_rawptr_f64_and_rejections() {
+        let src = r#"
+extern "C" {
+    fn helper_f64(x: f64, p: RawPtr, s: String) -> f64
+    fn helper_bool(p: RawPtr) -> bool
+    fn helper_ptr(n: int) -> RawPtr
+}
+struct Wrap { p: RawPtr, x: f64 }
+fn main() {
+    let p = helper_ptr(1)
+    if raw_is_null(p) { println("null") }
+    let w = Wrap { p: p, x: helper_f64(1.0, p, "hi") }
+    println(f64_to_string(w.x))
+    if helper_bool(w.p) { print_int(1) }
+}
+"#;
+        let c = check_str(src).expect("extended extern C should compile");
+        assert!(c.contains("extern double helper_f64(double, void *, const char *);"));
+        assert!(c.contains("extern bool helper_bool(void *);"));
+        assert!(c.contains("extern void * helper_ptr(int64_t);"));
+        assert!(c.contains("== NULL"), "raw_is_null wrapper should compare against NULL");
+        for (bad, msg) in [
+            ("extern \"C\" { fn h(s: sink String) } fn main() {}", "parameters cannot use"),
+            ("extern \"C\" { fn h(s: inout int) } fn main() {}", "parameters cannot use"),
+            ("extern \"C\" { fn h() -> String } fn main() {}", "owned String return"),
+            ("extern \"C\" { fn h(x: Vec[int]) } fn main() {}", "unsupported extern parameter type"),
+            ("extern \"C\" { fn h() -> Vec[int] } fn main() {}", "unsupported extern return type"),
+            ("extern \"C\" { fn h(x: Bytes) } fn main() {}", "unsupported extern parameter type"),
+        ] {
+            let errors = match check_str(bad) {
+                Err(e) => e,
+                Ok(_) => panic!("expected E0604 for {bad}"),
+            };
+            assert!(
+                errors.iter().any(|d| d.code == "E0604" && d.message.contains(msg)),
+                "{bad}: {errors:?}"
+            );
         }
     }
 }

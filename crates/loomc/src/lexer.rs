@@ -1,6 +1,6 @@
 use crate::ast::{Diagnostic, Span};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     Enum,
     Match,
@@ -32,11 +32,15 @@ pub enum TokenKind {
     TyBoxInt,
     TyString,
     TyVec,
+    TyF64,
+    TyRawPtr,
+    TyBytes,
     Extern,
     Import,
     Pub,
     Ident(String),
     IntLit(i64),
+    FloatLit(f64),
     StringLit(String),
     LParen,
     RParen,
@@ -143,18 +147,69 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 i += 1;
                 col += 1;
             }
+            let mut is_float = false;
+            if i + 1 < chars.len()
+                && chars[i] == '.'
+                && (chars[i + 1].is_ascii_digit() || chars[i + 1] == '_')
+            {
+                is_float = true;
+                i += 1;
+                col += 1;
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    i += 1;
+                    col += 1;
+                }
+            }
+            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                is_float = true;
+                i += 1;
+                col += 1;
+                if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                    i += 1;
+                    col += 1;
+                }
+                let digits_start = i;
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    i += 1;
+                    col += 1;
+                }
+                if i == digits_start {
+                    diags.push(Diagnostic::new(
+                        "E0001",
+                        "invalid float literal: exponent requires digits",
+                        file,
+                        span,
+                    ));
+                    continue;
+                }
+            }
             let raw: String = chars[start_i..i].iter().filter(|c| **c != '_').collect();
-            match raw.parse::<i64>() {
-                Ok(v) => tokens.push(Token {
-                    kind: TokenKind::IntLit(v),
-                    span,
-                }),
-                Err(_) => diags.push(Diagnostic::new(
-                    "E0001",
-                    format!("integer literal out of 64-bit signed range: '{}'", raw),
-                    file,
-                    span,
-                )),
+            if is_float {
+                match raw.parse::<f64>() {
+                    Ok(v) => tokens.push(Token {
+                        kind: TokenKind::FloatLit(v),
+                        span,
+                    }),
+                    Err(_) => diags.push(Diagnostic::new(
+                        "E0001",
+                        format!("invalid float literal: '{}'", raw),
+                        file,
+                        span,
+                    )),
+                }
+            } else {
+                match raw.parse::<i64>() {
+                    Ok(v) => tokens.push(Token {
+                        kind: TokenKind::IntLit(v),
+                        span,
+                    }),
+                    Err(_) => diags.push(Diagnostic::new(
+                        "E0001",
+                        format!("integer literal out of 64-bit signed range: '{}'", raw),
+                        file,
+                        span,
+                    )),
+                }
             }
             continue;
         }
@@ -201,6 +256,9 @@ pub fn lex(source: &str, file: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 "BoxInt" => TokenKind::TyBoxInt,
                 "String" => TokenKind::TyString,
                 "Vec" => TokenKind::TyVec,
+                "f64" => TokenKind::TyF64,
+                "RawPtr" => TokenKind::TyRawPtr,
+                "Bytes" => TokenKind::TyBytes,
                 "enum" => TokenKind::Enum,
                 "match" => TokenKind::Match,
                 "interface" => TokenKind::Interface,

@@ -3,6 +3,8 @@
 use crate::ast::{Native, Program, Type};
 use crate::checker::CheckInfo;
 use crate::codegen::{c_type, fn_header};
+use crate::data_m5_spec::{DataFnSpec, DataRet, DataTy, M5_FS_FNS, M5_JSON_FNS, M5_TIME_FNS};
+use crate::stdlib_m5_spec::{M5MethodSpec, M5Ret, M5ScalarFnSpec, M5Ty, M5_BYTES_METHODS, M5_SCALAR_FNS, M5_STRING_METHODS};
 
 pub const MAP_RUNTIME: &str = r#"
 typedef struct {
@@ -378,6 +380,7 @@ pub fn wrappers(program: &Program, _info: &CheckInfo, out: &mut String) {
                 | Native::PoolContains(_)
                 | Native::PoolLen(_)
                 | Native::PoolIsEmpty(_)
+                | Native::M5(_)
         ) {
             continue;
         }
@@ -417,6 +420,7 @@ pub fn wrappers(program: &Program, _info: &CheckInfo, out: &mut String) {
                 | Native::PoolContains(_)
                 | Native::PoolLen(_)
                 | Native::PoolIsEmpty(_)
+                | Native::M5(_)
         ) {
             continue;
         }
@@ -513,9 +517,133 @@ pub fn wrappers(program: &Program, _info: &CheckInfo, out: &mut String) {
                     "    {ret} r;\n    FILE *fp = NULL;\n    char *buf = NULL;\n    size_t len = 0;\n    size_t cap = 0;\n    memset(&r, 0, sizeof(r));\n#ifdef _MSC_VER\n    if (fopen_s(&fp, loom_p_a0->ptr, \"rb\") != 0) {{ fp = NULL; }}\n#else\n    fp = fopen(loom_p_a0->ptr, \"rb\");\n#endif\n    if (fp == NULL) {{\n        r.f_tag = 2;\n        r.f_data.v2.p0 = loom_string_new(\"file_read failed\", 16);\n        return r;\n    }}\n    for (;;) {{\n        size_t n;\n        if (len == cap) {{\n            size_t ncap = cap == 0 ? 4096 : cap * 2;\n            char *nb;\n            if (ncap < cap || ncap > (size_t)INT64_MAX) {{\n                fclose(fp);\n                free(buf);\n                r.f_tag = 2;\n                r.f_data.v2.p0 = loom_string_new(\"file_read failed\", 16);\n                return r;\n            }}\n            nb = (char *)realloc(buf, ncap);\n            if (nb == NULL) {{\n                fclose(fp);\n                free(buf);\n                r.f_tag = 2;\n                r.f_data.v2.p0 = loom_string_new(\"file_read failed\", 16);\n                return r;\n            }}\n            buf = nb;\n            cap = ncap;\n        }}\n        n = fread(buf + len, 1, cap - len, fp);\n        len += n;\n        if (n == 0) {{\n            if (ferror(fp)) {{\n                fclose(fp);\n                free(buf);\n                r.f_tag = 2;\n                r.f_data.v2.p0 = loom_string_new(\"file_read failed\", 16);\n                return r;\n            }}\n            break;\n        }}\n    }}\n    fclose(fp);\n    r.f_tag = 1;\n    if (len > 0) {{ r.f_data.v1.p0 = loom_string_new(buf, (int64_t)len); }}\n    else {{ r.f_data.v1.p0 = loom_string_new(\"\", 0); }}\n    free(buf);\n    return r;\n"
                 ));
             }
+            Native::M5(key) => {
+                emit_m5_wrapper(key, &ret, out);
+            }
             _ => {}
         }
         out.push_str("}\n\n");
+    }
+}
+
+fn m5_args(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("loom_p_a{}", i))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn emit_m5_result(tag_ok: bool, ok_unit: bool, call: &str, out: &mut String) {
+    out.push_str("    const char *err = NULL;\n    bool ok;\n");
+    if tag_ok {
+        out.push_str("    memset(&r, 0, sizeof(r));\n");
+    }
+    out.push_str(&format!("    ok = {};\n", call));
+    out.push_str("    if (ok) {\n        r.f_tag = 1;\n");
+    if ok_unit {
+        out.push_str("        r.f_data.v1.p0 = 0;\n");
+    }
+    out.push_str("    } else {\n        const char *emsg = err != NULL ? err : \"error\";\n        r.f_tag = 2;\n        r.f_data.v2.p0 = loom_string_new(emsg, (int64_t)strlen(emsg));\n    }\n    return r;\n");
+}
+
+fn emit_m5_scalar(spec: &M5ScalarFnSpec, ret: &str, out: &mut String) {
+    let args = m5_args(spec.params.len());
+    match spec.ret {
+        M5Ret::Plain(t) => {
+            if t == M5Ty::Unit {
+                out.push_str(&format!("    {}({});\n", spec.c_helper, args));
+            } else {
+                out.push_str(&format!("    return {}({});\n", spec.c_helper, args));
+            }
+        }
+        M5Ret::Result(t) => {
+            out.push_str(&format!("    {} r;\n", ret));
+            let call = if t == M5Ty::Unit {
+                format!("{}({}, &err)", spec.c_helper, args)
+            } else {
+                format!("{}({}, &r.f_data.v1.p0, &err)", spec.c_helper, args)
+            };
+            emit_m5_result(true, t == M5Ty::Unit, &call, out);
+        }
+    }
+}
+
+fn emit_m5_method(spec: &M5MethodSpec, ret: &str, out: &mut String) {
+    let args = m5_args(spec.params.len() + 1);
+    match spec.ret {
+        M5Ret::Plain(t) => {
+            if t == M5Ty::Unit {
+                out.push_str(&format!("    {}({});\n", spec.c_helper, args));
+            } else {
+                out.push_str(&format!("    return {}({});\n", spec.c_helper, args));
+            }
+        }
+        M5Ret::Result(t) => {
+            out.push_str(&format!("    {} r;\n", ret));
+            let call = if t == M5Ty::Unit {
+                format!("{}({}, &err)", spec.c_helper, args)
+            } else {
+                format!("{}({}, &r.f_data.v1.p0, &err)", spec.c_helper, args)
+            };
+            emit_m5_result(true, t == M5Ty::Unit, &call, out);
+        }
+    }
+}
+
+fn emit_m5_data(spec: &DataFnSpec, ret: &str, out: &mut String) {
+    let args = m5_args(spec.params.len());
+    match spec.ret {
+        DataRet::Plain(t) => {
+            if t == DataTy::Unit {
+                out.push_str(&format!("    {}({});\n", spec.c_helper, args));
+            } else {
+                out.push_str(&format!("    return {}({});\n", spec.c_helper, args));
+            }
+        }
+        DataRet::Result(t) => {
+            out.push_str(&format!("    {} r;\n", ret));
+            let call = if t == DataTy::Unit {
+                format!("{}({}, &err)", spec.c_helper, args)
+            } else {
+                format!("{}({}, &r.f_data.v1.p0, &err)", spec.c_helper, args)
+            };
+            emit_m5_result(true, t == DataTy::Unit, &call, out);
+        }
+        DataRet::Option(_) => {
+            out.push_str(&format!("    {} r;\n    bool found;\n    memset(&r, 0, sizeof(r));\n", ret));
+            out.push_str(&format!(
+                "    found = {}({}, &r.f_data.v1.p0);\n    r.f_tag = found ? 1 : 2;\n    return r;\n",
+                spec.c_helper, args
+            ));
+        }
+    }
+}
+
+fn emit_m5_wrapper(key: &str, ret: &str, out: &mut String) {
+    if key == "raw_is_null" {
+        out.push_str("    return loom_p_a0 == NULL;\n");
+        return;
+    }
+    if let Some(spec) = M5_SCALAR_FNS.iter().find(|s| s.loom_name == key) {
+        emit_m5_scalar(spec, ret, out);
+        return;
+    }
+    if let Some(spec) = M5_STRING_METHODS
+        .iter()
+        .chain(M5_BYTES_METHODS.iter())
+        .find(|m| format!("{}.{}", m.receiver, m.name) == key)
+    {
+        emit_m5_method(spec, ret, out);
+        return;
+    }
+    if let Some(spec) = M5_JSON_FNS
+        .iter()
+        .chain(M5_FS_FNS.iter())
+        .chain(M5_TIME_FNS.iter())
+        .find(|s| s.loom_name == key)
+    {
+        emit_m5_data(spec, ret, out);
+        return;
     }
 }
 

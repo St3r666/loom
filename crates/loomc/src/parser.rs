@@ -741,6 +741,18 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Some(Type::String)
             }
+            TokenKind::TyF64 => {
+                self.advance();
+                Some(Type::F64)
+            }
+            TokenKind::TyRawPtr => {
+                self.advance();
+                Some(Type::RawPtr)
+            }
+            TokenKind::TyBytes => {
+                self.advance();
+                Some(Type::Bytes)
+            }
             TokenKind::TyVec => {
                 self.advance();
                 if !self.expect(TokenKind::LBracket, "'[' after 'Vec'") {
@@ -1295,6 +1307,10 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Some(Expr::IntLit(v))
             }
+            TokenKind::FloatLit(v) => {
+                self.advance();
+                Some(Expr::FloatLit(v))
+            }
             TokenKind::True => {
                 self.advance();
                 Some(Expr::BoolLit(true))
@@ -1336,6 +1352,29 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 Some(Expr::VecNew { elem, span })
+            }
+            TokenKind::TyBytes => {
+                self.advance();
+                if !self.expect(TokenKind::Dot, "'.new()' after 'Bytes'") {
+                    return None;
+                }
+                let mname = self.parse_ident("expected 'new'")?;
+                if mname != "new" {
+                    let s = self.peek().span;
+                    self.err("E0002", "expected 'Bytes.new()'", s);
+                    return None;
+                }
+                if !self.expect(TokenKind::LParen, "'('") {
+                    return None;
+                }
+                if !self.expect(TokenKind::RParen, "')'") {
+                    return None;
+                }
+                Some(Expr::Call {
+                    callee: "Bytes.new".to_string(),
+                    args: Vec::new(),
+                    span,
+                })
             }
             TokenKind::Match => self.parse_match(span),
             TokenKind::Ident(name) => {
@@ -1470,6 +1509,9 @@ impl<'a> Parser<'a> {
                                         | TokenKind::TyString
                                         | TokenKind::TyBoxInt
                                         | TokenKind::TyVec
+                                        | TokenKind::TyF64
+                                        | TokenKind::TyRawPtr
+                                        | TokenKind::TyBytes
                                 ) || matches!(&self.tokens[self.pos+1].kind,TokenKind::Ident(n) if n.starts_with(char::is_uppercase))
                             }
                             _ => false,

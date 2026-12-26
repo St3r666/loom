@@ -2,6 +2,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::ffi::{LinkOptions, Subsystem};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +184,7 @@ pub fn compile_c11(
     out_bin: &Path,
     scratch_dir: &Path,
     sanitize: SanitizeMode,
+    link: &LinkOptions,
 ) -> Result<(), String> {
     match cc {
         CCompiler::GnuLike {
@@ -189,6 +192,9 @@ pub fn compile_c11(
             extra_prefix,
             ..
         } => {
+            if link.subsystem == Subsystem::Windows {
+                return Err("--subsystem windows is only supported with MSVC cl.exe".to_string());
+            }
             let mut cmd = Command::new(program);
             cmd.args(extra_prefix);
             cmd.args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic-errors"]);
@@ -210,9 +216,18 @@ pub fn compile_c11(
             if cfg!(unix) {
                 cmd.arg("-pthread");
             }
+            for dir in &link.include_dirs {
+                cmd.arg(format!("-I{}", dir));
+            }
             cmd.arg(c_path);
             for extra in extra_c {
                 cmd.arg(extra);
+            }
+            for dir in &link.lib_dirs {
+                cmd.arg(format!("-L{}", dir));
+            }
+            for lib in &link.link_libs {
+                cmd.arg(LinkOptions::gnu_lib_arg(lib));
             }
             cmd.arg("-o").arg(out_bin);
             let output = cmd
@@ -236,39 +251,89 @@ pub fn compile_c11(
             if let Err(e) = fs::create_dir_all(&obj_dir) {
                 return Err(format!("failed to create MSVC object dir: {}", e));
             }
-            let san_flags = match sanitize {
-                SanitizeMode::None => "/O2",
-                SanitizeMode::Address => "/Od /Zi /fsanitize=address",
-                SanitizeMode::Rtc => "/Od /RTC1",
+            let mut args: Vec<String> = vec![
+                "/nologo".to_string(),
+                "/std:c11".to_string(),
+                "/W4".to_string(),
+                "/WX".to_string(),
+            ];
+            match sanitize {
+                SanitizeMode::None => args.push("/O2".to_string()),
+                SanitizeMode::Address => {
+                    args.push("/Od".to_string());
+                    args.push("/Zi".to_string());
+                    args.push("/fsanitize=address".to_string());
+                }
+                SanitizeMode::Rtc => {
+                    args.push("/Od".to_string());
+                    args.push("/RTC1".to_string());
+                }
                 SanitizeMode::Undefined => {
                     return Err("sanitizer mode 'undefined' (UBSan) is not supported by MSVC cl.exe".to_string());
                 }
                 SanitizeMode::Thread => {
                     return Err("sanitizer mode 'thread' (TSan) is not supported by MSVC cl.exe".to_string());
                 }
-            };
-            let bat_path = scratch_dir.join("loom_msvc_build.cmd");
-            let mut sources = format!("\"{}\"", c_path.display());
-            for extra in extra_c {
-                sources.push_str(&format!(" \"{}\"", extra.display()));
             }
-            let bs = r"\\";
-            let bat_content = format!(
-                "@echo off\r\ncall \"{}\" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl /nologo /std:c11 /W4 /WX {} \"/Fe:{}\" \"/Fo:{}{}\" {}\r\n",
-                vcvars64.display(),
-                san_flags,
-                out_bin.display(),
-                obj_dir.display(),
-                bs,
-                sources
-            );
-            fs::write(&bat_path, bat_content)
-                .map_err(|e| format!("failed to write MSVC build wrapper script: {}", e))?;
-            let output = Command::new("cmd")
+            args.push(format!("/Fe:{}", out_bin.display()));
+            args.push(format!("/Fo:{}\\", obj_dir.display()));
+            for dir in &link.include_dirs {
+                args.push(format!("/I{}", dir));
+            }
+            args.push(c_path.display().to_string());
+            for extra in extra_c {
+                args.push(extra.display().to_string());
+            }
+            args.push("/link".to_string());
+            for dir in &link.lib_dirs {
+                args.push(format!("/LIBPATH:{}", dir));
+            }
+            match link.subsystem {
+                Subsystem::Console => args.push("/SUBSYSTEM:CONSOLE".to_string()),
+                Subsystem::Windows => {
+                    args.push("/SUBSYSTEM:WINDOWS".to_string());
+                    args.push("/ENTRY:mainCRTStartup".to_string());
+                }
+            }
+            for lib in &link.link_libs {
+                args.push(LinkOptions::msvc_lib_arg(lib));
+            }
+
+            // Fixed env-capture script: no user-controlled linker values touch cmd.exe.
+            let env_bat = scratch_dir.join("loom_msvc_env.bat");
+            let bat_content = format!("@call \"{}\" >nul && set\r\n", vcvars64.display());
+            fs::write(&env_bat, bat_content)
+                .map_err(|e| format!("failed to write MSVC env capture script: {}", e))?;
+            let env_out = Command::new("cmd")
                 .arg("/C")
-                .arg(&bat_path)
+                .arg(&env_bat)
+                .current_dir(scratch_dir)
                 .output()
-                .map_err(|e| format!("failed to invoke MSVC cl.exe via cmd: {}", e))?;
+                .map_err(|e| format!("failed to capture MSVC environment: {}", e))?;
+            if !env_out.status.success() {
+                let stderr = String::from_utf8_lossy(&env_out.stderr);
+                return Err(format!(
+                    "MSVC environment setup failed (exit {:?}): {}",
+                    env_out.status.code(),
+                    stderr.trim()
+                ));
+            }
+            let env_text = String::from_utf8_lossy(&env_out.stdout);
+            let mut vc_env: Vec<(String, String)> = Vec::new();
+            for line in env_text.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    if !k.is_empty() {
+                        vc_env.push((k.to_string(), v.to_string()));
+                    }
+                }
+            }
+            let cl_program = find_cl_in_env(&vc_env).unwrap_or_else(|| "cl.exe".to_string());
+            let mut cmd = Command::new(&cl_program);
+            cmd.envs(vc_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            cmd.args(&args);
+            let output = cmd
+                .output()
+                .map_err(|e| format!("failed to invoke MSVC cl.exe directly: {}", e))?;
             if output.status.success() {
                 Ok(())
             } else {
@@ -283,6 +348,24 @@ pub fn compile_c11(
             }
         }
     }
+}
+
+fn find_cl_in_env(vc_env: &[(String, String)]) -> Option<String> {
+    let path_val = vc_env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str())?;
+    for entry in path_val.split(';') {
+        let trimmed = entry.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cand = Path::new(trimmed).join("cl.exe");
+        if cand.is_file() {
+            return Some(cand.display().to_string());
+        }
+    }
+    None
 }
 
 pub fn make_scratch_dir(prefix: &str) -> Result<PathBuf, String> {
@@ -315,7 +398,7 @@ pub fn probe_capabilities(cc: &CCompiler) -> SanitizerProbes {
         let bin_name = if cfg!(windows) { "probe.exe" } else { "probe" };
         let bin_file = dir.join(bin_name);
         let ok = fs::write(&c_file, probe_src).is_ok()
-            && compile_c11(cc, &c_file, &[], &bin_file, &dir, mode).is_ok()
+            && compile_c11(cc, &c_file, &[], &bin_file, &dir, mode, &LinkOptions::default()).is_ok()
             && Command::new(&bin_file)
                 .output()
                 .map(|o| o.status.success())

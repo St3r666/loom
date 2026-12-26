@@ -10,16 +10,17 @@ fn main() {
     inputs.push(("crates/loomc/Cargo.toml".to_string(), manifest_dir.join("Cargo.toml")));
     inputs.push(("crates/loomc/build.rs".to_string(), manifest_dir.join("build.rs")));
 
-    let mut rs_files: Vec<PathBuf> = fs::read_dir(&src_dir)
-        .expect("read src dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
-        .collect();
-    rs_files.sort();
-
-    for p in rs_files {
-        let name = p.file_name().and_then(|s| s.to_str()).expect("utf8 filename");
-        inputs.push((format!("crates/loomc/src/{}", name), p));
+    let mut src_files: Vec<PathBuf> = Vec::new();
+    collect_sources(&src_dir, &mut src_files);
+    for p in src_files {
+        let rel = p
+            .strip_prefix(&manifest_dir)
+            .expect("source under manifest dir")
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        inputs.push((format!("crates/loomc/{}", rel), p));
     }
     inputs.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -56,6 +57,32 @@ fn main() {
     let git_rev = detect_git_rev(repo_root.unwrap_or(&manifest_dir));
     println!("cargo:rustc-env=LOOM_SRC_FINGERPRINT={}", digest);
     println!("cargo:rustc-env=LOOM_GIT_REV={}", git_rev);
+}
+
+fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_sources(&path, out);
+        } else if path.is_file() {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if name.ends_with(".rs")
+                || name.ends_with(".c")
+                || name.ends_with(".h")
+                || name.ends_with(".inc")
+            {
+                out.push(path);
+            }
+        }
+    }
 }
 
 fn normalize_lf(bytes: &[u8]) -> Vec<u8> {

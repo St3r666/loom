@@ -927,7 +927,7 @@ impl<'a> Merger<'a> {
             }
             Expr::Try { value, .. } => self.rewrite_expr(value, typarams),
             Expr::Block { body, .. } => self.rewrite_stmts(body, typarams),
-            Expr::IntLit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::UnitLit => {}
+            Expr::IntLit(_) | Expr::FloatLit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::UnitLit => {}
             Expr::Ident(name, span) => {
                 let sp = *span;
                 if name.starts_with("@mod:") {

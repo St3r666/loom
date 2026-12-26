@@ -75,6 +75,11 @@ struct Usage {
     trap_oom: bool,
     uses_box: bool,
     uses_string: bool,
+    uses_m5: bool,
+    uses_json: bool,
+    uses_fs_time: bool,
+    bytes_move: bool,
+    f64_div: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,7 +154,23 @@ struct UserFn {
 }
 
 fn is_scalar(ty: &Type) -> bool {
-    matches!(ty, Type::Int | Type::Bool)
+    matches!(ty, Type::Int | Type::Bool | Type::F64 | Type::RawPtr)
+}
+
+fn is_json_struct(name: &str) -> bool {
+    name == "JsonValue" || name == "JsonEntry"
+}
+
+fn is_json_vec_elem(ty: &Type) -> bool {
+    matches!(ty, Type::Struct(s) if is_json_struct(s))
+}
+
+fn field_c_name(struct_name: &str, field: &str) -> String {
+    if struct_name == "JsonEntry" {
+        field.to_string()
+    } else {
+        format!("f_{}", field)
+    }
 }
 
 fn elem_mangle(elem: &Type) -> String {
@@ -158,6 +179,10 @@ fn elem_mangle(elem: &Type) -> String {
         Type::Bool => "bool".to_string(),
         Type::BoxInt => "boxint".to_string(),
         Type::String => "string".to_string(),
+        Type::F64 => "f64".to_string(),
+        Type::RawPtr => "rawptr".to_string(),
+        Type::Bytes => "bytes".to_string(),
+        Type::Struct(s) if is_json_struct(s) => s.clone(),
         Type::Struct(s) => format!("s_{}", s),
         _ => "bad".to_string(),
     }
@@ -174,6 +199,9 @@ fn type_tag(ty: &Type) -> String {
         Type::Unit => "unit".to_string(),
         Type::BoxInt => "boxint".to_string(),
         Type::String => "string".to_string(),
+        Type::F64 => "f64".to_string(),
+        Type::RawPtr => "rawptr".to_string(),
+        Type::Bytes => "bytes".to_string(),
         Type::Vec(elem) => format!("vec_{}", type_tag(elem)),
         Type::Struct(s) => format!("s_{}", s),
         Type::Borrow(_, _) => "borrow".to_string(),
@@ -194,8 +222,19 @@ fn type_cloneable(ty: &Type, info: &CheckInfo) -> bool {
 
 fn type_cloneable_rec(ty: &Type, info: &CheckInfo, visiting: &mut BTreeSet<String>) -> bool {
     match ty {
-        Type::Int | Type::Bool | Type::BoxInt | Type::String | Type::Unit => true,
-        Type::Struct(n) => match info.structs.get(n) {
+        Type::Int
+        | Type::Bool
+        | Type::BoxInt
+        | Type::String
+        | Type::Unit
+        | Type::F64
+        | Type::RawPtr
+        | Type::Bytes => true,
+        Type::Struct(n) => {
+            if is_json_struct(n) {
+                return true;
+            }
+            match info.structs.get(n) {
             Some(d) => match &d.builtin {
                 Some(Builtin::Id(_)) => true,
                 Some(_) => false,
@@ -217,7 +256,8 @@ fn type_cloneable_rec(ty: &Type, info: &CheckInfo, visiting: &mut BTreeSet<Strin
                 }
             },
             None => false,
-        },
+        }
+        }
         _ => false,
     }
 }
@@ -229,6 +269,9 @@ pub(crate) fn c_type(ty: &Type) -> String {
         Type::Unit => "void".to_string(),
         Type::BoxInt => "loom_box_int".to_string(),
         Type::String => "loom_string".to_string(),
+        Type::F64 => "double".to_string(),
+        Type::RawPtr => "void *".to_string(),
+        Type::Bytes => "loom_bytes".to_string(),
         Type::Vec(elem) => vec_type_name(elem),
         Type::Struct(s) => format!("loom_s_{}", s),
         Type::Borrow(_, _) => "void".to_string(),
@@ -239,9 +282,14 @@ pub(crate) fn drop_name_pure(info: &CheckInfo, ty: &Type) -> Option<String> {
     match ty {
         Type::BoxInt => Some("loom_box_int_drop".to_string()),
         Type::String => Some("loom_string_drop".to_string()),
+        Type::Bytes => Some("loom_bytes_drop".to_string()),
         Type::Vec(elem) => Some(format!("loom_vec_{}_drop", elem_mangle(elem))),
         Type::Struct(s) => {
-            if info.is_copy(ty) {
+            if s == "JsonValue" {
+                Some("loom_json_value_drop".to_string())
+            } else if s == "JsonEntry" {
+                Some("loom_json_entry_drop".to_string())
+            } else if info.is_copy(ty) {
                 None
             } else {
                 Some(format!("loom_s_{}_drop", s))
@@ -301,6 +349,25 @@ fn int_literal_c(v: i64) -> String {
         "(-9223372036854775807LL - 1LL)".to_string()
     } else {
         format!("{}LL", v)
+    }
+}
+
+fn float_literal_c(v: f64) -> String {
+    if v.is_nan() {
+        return "strtod(\"nan\", NULL)".to_string();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 {
+            "strtod(\"+inf\", NULL)".to_string()
+        } else {
+            "strtod(\"-inf\", NULL)".to_string()
+        };
+    }
+    let s = format!("{:?}", v);
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{}.0", s)
     }
 }
 
@@ -398,6 +465,16 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     }
     for (f, kind) in program.natives.values() {
         collect_func_types(f, &mut usage);
+        if let crate::ast::Native::M5(key) = kind {
+            if key == "raw_is_null" {
+            } else if key.starts_with("json_") {
+                usage.uses_json = true;
+            } else if key.starts_with("fs_") || key.starts_with("time_") {
+                usage.uses_fs_time = true;
+            } else {
+                usage.uses_m5 = true;
+            }
+        }
         if let crate::ast::Native::New = kind {
             Emitter::new(info, &mut usage).require_drop(&program.channels[&f.ret.to_string()]);
         }
@@ -486,10 +563,23 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
         user_fns.push(UserFn { header, body, module: md.func.module });
     }
 
+    let m5_any = usage.uses_m5 || usage.uses_json || usage.uses_fs_time;
+    if m5_any {
+        usage.uses_string = true;
+        usage.str_ops.new_ = true;
+        usage.trace = true;
+        usage.trap_oom = true;
+        usage.vec_types.insert(Type::Vec(Box::new(Type::String)));
+    }
+    let early_vec_string = m5_any;
+
     let mut out = String::new();
     let mut refs: Vec<String> = Vec::new();
     let multi_module = program.modules.len() > 1;
-    out.push_str("/* Generated by loomc 1.0.0-m4 (deterministic C11) */\n");
+    if m5_any {
+        out.push_str("#ifndef _WIN32\n#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n#endif\n\n");
+    }
+    out.push_str("/* Generated by loomc 1.1.0-m5 (deterministic C11) */\n");
     if multi_module {
         out.push_str(&format!(
             "/* module-hash-width: {} */\n",
@@ -501,6 +591,8 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdlib.h>\n");
     out.push_str("#include <string.h>\n\n");
+    // Trap paths call exit(102); under /O2 MSVC flags the unreachable tail of main.
+    out.push_str("#ifdef _MSC_VER\n#pragma warning(disable: 4702)\n#endif\n\n");
     out.push_str("static int loom_argc = 0;\nstatic char **loom_argv = NULL;\n\n");
     const LIBC: &[&str] = &[
         "abs", "labs", "llabs", "atoi", "atol", "atoll", "strlen", "strcmp", "strncmp",
@@ -515,6 +607,8 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
         let ret = match e.ret {
             Type::Int => "int64_t",
             Type::Bool => "bool",
+            Type::F64 => "double",
+            Type::RawPtr => "void *",
             Type::Unit => "void",
             _ => "void",
         };
@@ -525,6 +619,8 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                 Type::Int => "int64_t",
                 Type::Bool => "bool",
                 Type::String => "const char *",
+                Type::F64 => "double",
+                Type::RawPtr => "void *",
                 _ => "int64_t",
             })
             .collect();
@@ -543,13 +639,18 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
         out.push_str(crate::concurrency::RUNTIME);
     }
     // Forward struct typedefs.
+    let mut any_forward = false;
     for name in &info.struct_order {
+        if is_json_struct(name) {
+            continue;
+        }
         out.push_str(&format!(
             "typedef struct loom_s_{n} loom_s_{n};\n",
             n = name
         ));
+        any_forward = true;
     }
-    if !info.struct_order.is_empty() {
+    if any_forward {
         out.push('\n');
     }
 
@@ -558,6 +659,9 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     }
     if usage.uses_string {
         out.push_str("typedef struct {\n    char *ptr;\n    int64_t len;\n    uint64_t id;\n} loom_string;\n\n");
+    }
+    if early_vec_string {
+        out.push_str("typedef struct {\n    loom_string *data;\n    int64_t len;\n    int64_t cap;\n    uint64_t id;\n} loom_vec_string;\n\n");
     }
 
     // Traps and checked arithmetic.
@@ -851,6 +955,42 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
         push_ref(&mut refs, "loom_println_string");
     }
 
+    if usage.uses_m5 || usage.uses_json {
+        out.push_str(crate::stdlib_m5_spec::RYU_D2S_C);
+        out.push('\n');
+        for n in crate::stdlib_m5_spec::RYU_RUNTIME_FUNCTIONS {
+            push_ref(&mut refs, n);
+        }
+    }
+    if usage.uses_m5 {
+        out.push_str(crate::stdlib_m5_spec::STDLIB_M5_C);
+        out.push('\n');
+        for n in crate::stdlib_m5_spec::M5_RUNTIME_FUNCTIONS {
+            push_ref(&mut refs, n);
+        }
+    }
+    if usage.uses_json {
+        out.push_str(crate::data_m5_spec::JSON_RT_C);
+        out.push('\n');
+        for n in crate::data_m5_spec::JSON_RUNTIME_FUNCTIONS {
+            push_ref(&mut refs, n);
+        }
+    }
+    if usage.uses_fs_time {
+        out.push_str(crate::data_m5_spec::FS_TIME_RT_C);
+        out.push('\n');
+        for n in crate::data_m5_spec::FS_TIME_RUNTIME_FUNCTIONS {
+            push_ref(&mut refs, n);
+        }
+    }
+    if usage.bytes_move {
+        out.push_str("static loom_bytes loom_bytes_move(loom_bytes *b) {\n    loom_bytes moved = *b;\n    memset(b, 0, sizeof(*b));\n    return moved;\n}\n\n");
+        push_ref(&mut refs, "loom_bytes_move");
+    }
+    if usage.f64_div {
+        out.push_str("#ifdef _MSC_VER\n#pragma warning(push)\n#pragma warning(disable: 4723)\n#endif\nstatic double loom_f64_div(double a, double b) {\n    return a / b;\n}\n#ifdef _MSC_VER\n#pragma warning(pop)\n#endif\n\n");
+        push_ref(&mut refs, "loom_f64_div");
+    }
     if has_maps {
         out.push_str(crate::stdlib::MAP_RUNTIME);
         out.push('\n');
@@ -865,6 +1005,12 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     let mut any_vec = false;
     for ty in &vec_type_list {
         if let Type::Vec(elem) = ty {
+            if is_json_vec_elem(elem) {
+                continue;
+            }
+            if early_vec_string && **elem == Type::String {
+                continue;
+            }
             let ct = c_type(elem);
             let vn = vec_type_name(elem);
             out.push_str(&format!(
@@ -878,6 +1024,9 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
 
     // Struct definitions in topological order.
     for name in &info.struct_order {
+        if is_json_struct(name) {
+            continue;
+        }
         if let Some(def) = info.structs.get(name) {
             out.push_str(&format!("struct loom_s_{} {{\n", name));
             if let Some(builtin) = &def.builtin {
@@ -923,6 +1072,9 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
 
     // Prototypes for Vec helpers and struct drop/move.
     for (elem, ops) in &usage.vec_ops {
+        if is_json_vec_elem(elem) {
+            continue;
+        }
         let ct = c_type(elem);
         let vn = vec_type_name(elem);
         if ops.new_ {
@@ -983,6 +1135,9 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
 
     // Vec helper definitions.
     for (elem, ops) in &usage.vec_ops {
+        if is_json_vec_elem(elem) {
+            continue;
+        }
         let ct = c_type(elem);
         let vn = vec_type_name(elem);
         let copy = info.is_copy(elem);
@@ -1083,6 +1238,9 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
 
     // Struct drop/move definitions.
     for name in &usage.struct_drop {
+        if is_json_struct(name) {
+            continue;
+        }
         let def = match info.structs.get(name) {
             Some(d) => d,
             None => continue,
@@ -1197,6 +1355,18 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                                     "        {} = loom_string_clone(&{});\n",
                                     dst_f, src_f
                                 )),
+                                Type::Bytes => out.push_str(&format!(
+                                    "        {} = loom_bytes_clone(&{});\n",
+                                    dst_f, src_f
+                                )),
+                                Type::Struct(child) if child == "JsonValue" => out.push_str(&format!(
+                                    "        {} = loom_json_value_clone(&{});\n",
+                                    dst_f, src_f
+                                )),
+                                Type::Struct(child) if child == "JsonEntry" => out.push_str(&format!(
+                                    "        {} = loom_json_entry_clone(&{});\n",
+                                    dst_f, src_f
+                                )),
                                 Type::Struct(child) => out.push_str(&format!(
                                     "        loom_clone_s_{c}(&{s}, &{d});\n",
                                     c = child,
@@ -1222,6 +1392,18 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                         )),
                         Type::String => out.push_str(&format!(
                             "    dst->f_{f} = loom_string_clone(&src->f_{f});\n",
+                            f = fname
+                        )),
+                        Type::Bytes => out.push_str(&format!(
+                            "    dst->f_{f} = loom_bytes_clone(&src->f_{f});\n",
+                            f = fname
+                        )),
+                        Type::Struct(child) if child == "JsonValue" => out.push_str(&format!(
+                            "    dst->f_{f} = loom_json_value_clone(&src->f_{f});\n",
+                            f = fname
+                        )),
+                        Type::Struct(child) if child == "JsonEntry" => out.push_str(&format!(
+                            "    dst->f_{f} = loom_json_entry_clone(&src->f_{f});\n",
                             f = fname
                         )),
                         Type::Struct(child) => out.push_str(&format!(
@@ -1282,6 +1464,21 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                 Type::String => {
                     out.push_str(&format!(
                         "void loom_clone_ptr_{tag}(const void *src, void *dst) {{\n    const loom_string *s = (const loom_string *)src;\n    loom_string *d = (loom_string *)dst;\n    *d = loom_string_clone(s);\n}}\n"
+                    ));
+                }
+                Type::Bytes => {
+                    out.push_str(&format!(
+                        "void loom_clone_ptr_{tag}(const void *src, void *dst) {{\n    const loom_bytes *s = (const loom_bytes *)src;\n    loom_bytes *d = (loom_bytes *)dst;\n    *d = loom_bytes_clone(s);\n}}\n"
+                    ));
+                }
+                Type::Struct(n) if n == "JsonValue" => {
+                    out.push_str(&format!(
+                        "void loom_clone_ptr_{tag}(const void *src, void *dst) {{\n    const LoomJsonValue *s = (const LoomJsonValue *)src;\n    LoomJsonValue *d = (LoomJsonValue *)dst;\n    *d = loom_json_value_clone(s);\n}}\n"
+                    ));
+                }
+                Type::Struct(n) if n == "JsonEntry" => {
+                    out.push_str(&format!(
+                        "void loom_clone_ptr_{tag}(const void *src, void *dst) {{\n    const LoomJsonEntry *s = (const LoomJsonEntry *)src;\n    LoomJsonEntry *d = (LoomJsonEntry *)dst;\n    *d = loom_json_entry_clone(s);\n}}\n"
                     ));
                 }
                 Type::Struct(n) => {
@@ -1522,6 +1719,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn require_vec_op(&mut self, elem: &Type, op: VecOp) {
+        if is_json_vec_elem(elem) {
+            self.usage.uses_json = true;
+            return;
+        }
         self.usage
             .vec_types
             .insert(Type::Vec(Box::new(elem.clone())));
@@ -1569,7 +1770,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn require_drop(&mut self, ty: &Type) -> Option<String> {
         match ty {
-            Type::Int | Type::Bool | Type::Unit | Type::Borrow(_, _) => None,
+            Type::Int | Type::Bool | Type::Unit | Type::Borrow(_, _) | Type::F64 | Type::RawPtr => None,
+            Type::Bytes => {
+                self.usage.uses_m5 = true;
+                Some("loom_bytes_drop".to_string())
+            }
             Type::BoxInt => {
                 self.usage.uses_box = true;
                 self.usage.box_ops.drop = true;
@@ -1588,6 +1793,14 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 Some(format!("loom_vec_{}_drop", elem_mangle(&elem)))
             }
             Type::Struct(s) => {
+                if s == "JsonValue" {
+                    self.usage.uses_json = true;
+                    return Some("loom_json_value_drop".to_string());
+                }
+                if s == "JsonEntry" {
+                    self.usage.uses_json = true;
+                    return Some("loom_json_entry_drop".to_string());
+                }
                 if self.is_copy(ty) {
                     return None;
                 }
@@ -1609,7 +1822,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn require_move(&mut self, ty: &Type) -> Option<String> {
         match ty {
-            Type::Int | Type::Bool | Type::Unit | Type::Borrow(_, _) => None,
+            Type::Int | Type::Bool | Type::Unit | Type::Borrow(_, _) | Type::F64 | Type::RawPtr => None,
+            Type::Bytes => {
+                self.usage.uses_m5 = true;
+                self.usage.bytes_move = true;
+                Some("loom_bytes_move".to_string())
+            }
             Type::BoxInt => {
                 self.usage.uses_box = true;
                 self.usage.box_ops.move_ = true;
@@ -1626,6 +1844,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 Some(format!("loom_vec_{}_move", elem_mangle(&elem)))
             }
             Type::Struct(s) => {
+                if s == "JsonValue" || s == "JsonEntry" {
+                    self.usage.uses_json = true;
+                    self.usage.struct_move.insert(s.clone());
+                    return Some(format!("loom_s_{}_move", s));
+                }
                 if self.is_copy(ty) {
                     return None;
                 }
@@ -1637,7 +1860,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn require_clone(&mut self, ty: &Type) {
         match ty {
-            Type::Int | Type::Bool | Type::Unit | Type::Borrow(_, _) => {}
+            Type::Int | Type::Bool | Type::Unit | Type::Borrow(_, _) | Type::F64 | Type::RawPtr => {}
+            Type::Bytes => {
+                self.usage.uses_m5 = true;
+            }
             Type::BoxInt => {
                 self.usage.uses_box = true;
                 self.usage.box_ops.new_ = true;
@@ -1648,6 +1874,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Type::String => self.require_string_clone(),
             Type::Vec(_) => {}
             Type::Struct(s) => {
+                if is_json_struct(s) {
+                    self.usage.uses_json = true;
+                    return;
+                }
                 let builtin = self.info.structs.get(s).and_then(|d| d.builtin.clone());
                 if matches!(builtin, Some(Builtin::Id(_))) {
                     return;
@@ -1903,11 +2133,17 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     } else {
                         self.lower_place(base)
                     };
-                    let elem = match self.expr_type(base) {
-                        Some(Type::Vec(e)) => *e,
-                        _ => {
-                            self.flush_temps();
-                            return;
+                    let base_ty = self.expr_type(base);
+                    let is_bytes = matches!(base_ty, Some(Type::Bytes));
+                    let elem = if is_bytes {
+                        Type::Int
+                    } else {
+                        match base_ty {
+                            Some(Type::Vec(e)) => *e,
+                            _ => {
+                                self.flush_temps();
+                                return;
+                            }
                         }
                     };
                     let (idx_code, _) = self.lower_expr(index, Want::Share);
@@ -1915,6 +2151,18 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     self.push_line(&format!("int64_t {} = {};", idx_tmp, idx_code));
                     self.push_line(&format!("(void){};", idx_tmp));
                     let (val_code, _) = self.lower_expr(value, Want::Own);
+                    if is_bytes {
+                        let val_tmp = self.next_tmp();
+                        self.push_line(&format!("int64_t {} = {};", val_tmp, val_code));
+                        self.push_line(&format!("(void){};", val_tmp));
+                        self.usage.uses_m5 = true;
+                        self.push_line(&format!(
+                            "loom_bytes_set(&({}), {}, {});",
+                            base_lval, idx_tmp, val_tmp
+                        ));
+                        self.flush_temps();
+                        return;
+                    }
                     let val_expr = if self.is_copy(&elem) {
                         val_code
                     } else {
@@ -2031,8 +2279,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     Some(x) => x,
                     None => return,
                 };
+                let is_bytes = matches!(iter_ty, Type::Bytes);
                 let elem = match iter_ty {
                     Type::Vec(e) => *e,
+                    Type::Bytes => Type::Int,
                     _ => return,
                 };
                 let idx = self.next_tmp();
@@ -2045,7 +2295,22 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let body_idx = self.scopes.len() - 1;
                 let x_name = self.next_local(var);
                 let ect = c_type(&elem);
-                if self.is_copy(&elem) {
+                if is_bytes {
+                    self.usage.uses_m5 = true;
+                    self.push_line(&format!(
+                        "{} {} = (int64_t)(({}).data[{}]);",
+                        ect, x_name, iter_lval, idx
+                    ));
+                    self.push_line(&format!("(void){};", x_name));
+                    self.scopes.last_mut().expect("scope").vars.insert(
+                        var.clone(),
+                        Var {
+                            c_name: x_name,
+                            ty: Type::Int,
+                            storage: Storage::Local,
+                        },
+                    );
+                } else if self.is_copy(&elem) {
                     self.push_line(&format!(
                         "{} {} = ({}).data[{}];",
                         ect, x_name, iter_lval, idx
@@ -2190,7 +2455,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let mut ty = var.ty.clone();
         for f in &p.fields {
             let ft = self.field_type(&ty, f)?;
-            code = format!("(({}).f_{})", code, f);
+            let cfield = match &ty {
+                Type::Struct(s) => field_c_name(s, f),
+                _ => format!("f_{}", f),
+            };
+            code = format!("(({}).{})", code, cfield);
             ty = ft;
         }
         Some((code, ty, var.storage))
@@ -2211,12 +2480,17 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Expr::Match { .. } | Expr::Try { .. } => unreachable!("unlowered M2 expression"),
             Expr::Block { ty, .. } => Some(ty.clone()),
             Expr::IntLit(_) => Some(Type::Int),
+            Expr::FloatLit(_) => Some(Type::F64),
             Expr::BoolLit(_) => Some(Type::Bool),
             Expr::UnitLit => Some(Type::Unit),
             Expr::StringLit(_) => Some(Type::String),
             Expr::Ident(name, _) => self.lookup_var(name).map(|v| v.ty),
-            Expr::Unary { op, .. } => match op {
-                UnaryOp::Neg => Some(Type::Int),
+            Expr::Unary { op, expr: inner, .. } => match op {
+                UnaryOp::Neg => Some(if self.expr_type(inner) == Some(Type::F64) {
+                    Type::F64
+                } else {
+                    Type::Int
+                }),
                 UnaryOp::Not => Some(Type::Bool),
             },
             Expr::Binary {
@@ -2228,11 +2502,19 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     BinOp::Add => {
                         if lt == Type::String && rt == Type::String {
                             Some(Type::String)
+                        } else if lt == Type::F64 && rt == Type::F64 {
+                            Some(Type::F64)
                         } else {
                             Some(Type::Int)
                         }
                     }
-                    BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => Some(Type::Int),
+                    BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        if lt == Type::F64 && rt == Type::F64 && *op != BinOp::Mod {
+                            Some(Type::F64)
+                        } else {
+                            Some(Type::Int)
+                        }
+                    }
                     _ => Some(Type::Bool),
                 }
             }
@@ -2268,6 +2550,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Expr::StructLit { name, .. } => Some(Type::Struct(name.clone())),
             Expr::Index { base, .. } => match self.expr_type(base)? {
                 Type::Vec(e) => Some(*e),
+                Type::Bytes => Some(Type::Int),
                 _ => None,
             },
             Expr::VecNew { elem, .. } => Some(Type::Vec(Box::new(elem.clone()))),
@@ -2374,6 +2657,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.finish_owned(ty, code, want)
             }
             Expr::IntLit(v) => (int_literal_c(*v), Type::Int),
+            Expr::FloatLit(v) => {
+                self.usage.uses_m5 = true;
+                (float_literal_c(*v), Type::F64)
+            }
             Expr::BoolLit(b) => (if *b { "true" } else { "false" }.to_string(), Type::Bool),
             Expr::StringLit(s) => {
                 self.require_string_new();
@@ -2393,7 +2680,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
                         Some(t) => t,
                         None => return ("0".to_string(), Type::Int),
                     };
-                    let code = format!("(({}).f_{})", base_code, field);
+                    let cfield = match &base_ty {
+                        Type::Struct(s) => field_c_name(s, field),
+                        _ => format!("f_{}", field),
+                    };
+                    let code = format!("(({}).{})", base_code, cfield);
                     if want == Want::Own && !self.is_copy(&fty) {
                         if let Some(mf) = self.require_move(&fty) {
                             return (format!("{}(&({}))", mf, code), fty);
@@ -2405,6 +2696,14 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
             Expr::Index { base, index, .. } => {
                 let (base_code, base_ty) = self.lower_expr(base, Want::Share);
+                if base_ty == Type::Bytes {
+                    let (idx_code, _) = self.lower_expr(index, Want::Share);
+                    self.usage.uses_m5 = true;
+                    return (
+                        format!("((int64_t)loom_bytes_get(&({}), {}))", base_code, idx_code),
+                        Type::Int,
+                    );
+                }
                 let elem = match base_ty {
                     Type::Vec(e) => *e,
                     _ => return ("0".to_string(), Type::Int),
@@ -2426,8 +2725,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.finish_owned(&ty, raw, want)
             }
             Expr::Unary { op, expr: inner, .. } => {
+                let inner_ty = self.expr_type(inner);
                 let (code, _) = self.lower_expr(inner, Want::Share);
                 match op {
+                    UnaryOp::Neg if inner_ty == Some(Type::F64) => {
+                        (format!("(-({}))", code), Type::F64)
+                    }
                     UnaryOp::Neg => (format!("loom_checked_neg({})", code), Type::Int),
                     UnaryOp::Not => (format!("(!({}))", code), Type::Bool),
                 }
@@ -2468,6 +2771,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
                             lcode, rcode
                         );
                         self.finish_owned(&Type::String, raw, want)
+                    } else if lt == Some(Type::F64) {
+                        let (lcode, _) = self.lower_expr(left, Want::Share);
+                        let (rcode, _) = self.lower_expr(right, Want::Share);
+                        (format!("(({}) + ({}))", lcode, rcode), Type::F64)
                     } else {
                         let (lcode, _) = self.lower_expr(left, Want::Share);
                         let (rcode, _) = self.lower_expr(right, Want::Share);
@@ -2475,15 +2782,26 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     }
                 }
                 BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    let is_f64 = self.expr_type(left) == Some(Type::F64);
                     let (lcode, _) = self.lower_expr(left, Want::Share);
                     let (rcode, _) = self.lower_expr(right, Want::Share);
-                    let cname = match op {
-                        BinOp::Sub => "loom_checked_sub",
-                        BinOp::Mul => "loom_checked_mul",
-                        BinOp::Div => "loom_checked_div",
-                        _ => "loom_checked_mod",
-                    };
-                    (format!("{}({}, {})", cname, lcode, rcode), Type::Int)
+                    if is_f64 && *op != BinOp::Mod {
+                        if *op == BinOp::Div {
+                            self.usage.f64_div = true;
+                            (format!("loom_f64_div({}, {})", lcode, rcode), Type::F64)
+                        } else {
+                            let cop = if *op == BinOp::Sub { "-" } else { "*" };
+                            (format!("(({}) {} ({}))", lcode, cop, rcode), Type::F64)
+                        }
+                    } else {
+                        let cname = match op {
+                            BinOp::Sub => "loom_checked_sub",
+                            BinOp::Mul => "loom_checked_mul",
+                            BinOp::Div => "loom_checked_div",
+                            _ => "loom_checked_mod",
+                        };
+                        (format!("{}({}, {})", cname, lcode, rcode), Type::Int)
+                    }
                 }
                 BinOp::Eq | BinOp::Ne => {
                     let lt = self.expr_type(left);
@@ -2796,7 +3114,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 }
                 for (fname, fexpr, _) in fields {
                     let (vcode, _) = self.lower_expr(fexpr, Want::Own);
-                    self.push_line(&format!("(({}).f_{}) = {};", tmp, fname, vcode));
+                    let cfield = field_c_name(name, fname);
+                    self.push_line(&format!("(({}).{}) = {};", tmp, cfield, vcode));
                 }
                 if owned && want == Want::Own {
                     self.scopes.last_mut().expect("scope").temps.remove(mark);
@@ -2842,6 +3161,9 @@ fn contains_string(ty: &Type) -> bool {
 
 fn collect_types_program(program: &Program, usage: &mut Usage) {
     for sd in &program.structs {
+        if is_json_struct(&sd.name) {
+            continue;
+        }
         for f in &sd.fields {
             collect_type(&f.ty, usage);
         }
@@ -2872,8 +3194,15 @@ fn collect_type(ty: &Type, usage: &mut Usage) {
     match ty {
         Type::BoxInt => usage.uses_box = true,
         Type::String => usage.uses_string = true,
+        Type::F64 => usage.uses_m5 = true,
+        Type::Bytes => usage.uses_m5 = true,
+        Type::Struct(n) if is_json_struct(n) => usage.uses_json = true,
         Type::Vec(inner) => {
-            usage.vec_types.insert(ty.clone());
+            if is_json_vec_elem(inner) {
+                usage.uses_json = true;
+            } else {
+                usage.vec_types.insert(ty.clone());
+            }
             collect_type(inner, usage);
         }
         _ => {}
@@ -2965,7 +3294,10 @@ fn collect_expr_types(expr: &Expr, usage: &mut Usage) {
             }
         }
         Expr::Field { base, .. } => collect_expr_types(base, usage),
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { name, fields, .. } => {
+            if is_json_struct(name) {
+                usage.uses_json = true;
+            }
             for (_, e, _) in fields {
                 collect_expr_types(e, usage);
             }
@@ -2975,8 +3307,15 @@ fn collect_expr_types(expr: &Expr, usage: &mut Usage) {
             collect_expr_types(index, usage);
         }
         Expr::VecNew { elem, .. } => {
-            usage.vec_types.insert(Type::Vec(Box::new(elem.clone())));
+            if is_json_vec_elem(elem) {
+                usage.uses_json = true;
+            } else {
+                usage.vec_types.insert(Type::Vec(Box::new(elem.clone())));
+            }
             collect_type(elem, usage);
+        }
+        Expr::FloatLit(_) => {
+            usage.uses_m5 = true;
         }
         _ => {}
     }

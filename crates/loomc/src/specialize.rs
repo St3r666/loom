@@ -1,6 +1,8 @@
 //! Instantiate templates before MVS. Lower matches and propagation to scoped
 //! lets, branches and returns so all control-flow edges use the same checker.
 use crate::ast::*;
+use crate::data_m5_spec::{DataRet, DataTy, M5_FS_FNS, M5_JSON_FNS, M5_TIME_FNS};
+use crate::stdlib_m5_spec::{M5Ret, M5Ty, M5_BYTES_METHODS, M5_SCALAR_FNS, M5_STRING_METHODS};
 use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
 
 type Env = Map<String, Type>;
@@ -53,10 +55,88 @@ fn prelude(name: &str, params: &[&str], good: &str, bad: &str) -> StructDecl {
     }
 }
 
+fn m5_ty(t: M5Ty) -> Type {
+    match t {
+        M5Ty::Int => Type::Int,
+        M5Ty::Bool => Type::Bool,
+        M5Ty::F64 => Type::F64,
+        M5Ty::String => Type::String,
+        M5Ty::Bytes => Type::Bytes,
+        M5Ty::Unit => Type::Unit,
+        M5Ty::VecString => Type::Vec(Box::new(Type::String)),
+    }
+}
+
+fn data_ty(t: DataTy) -> Type {
+    match t {
+        DataTy::Int => Type::Int,
+        DataTy::Bool => Type::Bool,
+        DataTy::F64 => Type::F64,
+        DataTy::String => Type::String,
+        DataTy::Unit => Type::Unit,
+        DataTy::VecString => Type::Vec(Box::new(Type::String)),
+        DataTy::JsonValue => named("JsonValue"),
+        DataTy::VecJsonValue => Type::Vec(Box::new(named("JsonValue"))),
+    }
+}
+
+fn json_builtin_decls() -> Vec<StructDecl> {
+    let span = Span { line: 1, col: 1 };
+    let variant = |name: &str, payload: Vec<Type>| Variant {
+        name: name.into(),
+        payload,
+        span,
+    };
+    vec![
+        StructDecl {
+            name: "JsonValue".into(),
+            generics: vec![],
+            variants: vec![
+                variant("Null", vec![]),
+                variant("Bool", vec![Type::Bool]),
+                variant("Int", vec![Type::Int]),
+                variant("Float", vec![Type::F64]),
+                variant("Str", vec![Type::String]),
+                variant("Arr", vec![Type::Vec(Box::new(named("JsonValue")))]),
+                variant("Obj", vec![Type::Vec(Box::new(named("JsonEntry")))]),
+            ],
+            fields: vec![],
+            span,
+            builtin: None,
+            is_pub: true,
+            module: usize::MAX,
+            file: String::new(),
+        },
+        StructDecl {
+            name: "JsonEntry".into(),
+            generics: vec![],
+            variants: vec![],
+            fields: vec![
+                FieldDecl {
+                    name: "key".into(),
+                    ty: Type::String,
+                    span,
+                },
+                FieldDecl {
+                    name: "value".into(),
+                    ty: named("JsonValue"),
+                    span,
+                },
+            ],
+            span,
+            builtin: None,
+            is_pub: true,
+            module: usize::MAX,
+            file: String::new(),
+        },
+    ]
+}
+
 pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
     src.structs.push(prelude("Option", &["T"], "Some", "None"));
     src.structs
         .push(prelude("Result", &["T", "E"], "Ok", "Err"));
+    src.structs.extend(json_builtin_decls());
     let out = Program {
         channels: Map::new(),
         natives: Map::new(),
@@ -213,14 +293,39 @@ impl Lower {
             }
             for p in &e.params {
                 if p.mode != ParamMode::In {
-                    return Err(self.err(p.span, "extern parameters are passed by value"));
+                    return Err(Diagnostic::new(
+                        "E0604",
+                        "extern \"C\" parameters cannot use 'sink' or 'inout'",
+                        &self.cur_file,
+                        p.span,
+                    ));
                 }
-                if !matches!(p.ty, Type::Int | Type::Bool | Type::String) {
-                    return Err(self.err(p.span, "unsupported extern parameter type"));
+                if !matches!(
+                    p.ty,
+                    Type::Int | Type::Bool | Type::String | Type::F64 | Type::RawPtr
+                ) {
+                    return Err(Diagnostic::new(
+                        "E0604",
+                        format!("unsupported extern parameter type '{}'", p.ty),
+                        &self.cur_file,
+                        p.span,
+                    ));
                 }
             }
-            if !matches!(e.ret, Type::Int | Type::Bool | Type::Unit) {
-                return Err(self.err(e.span, "unsupported extern return type"));
+            if !matches!(
+                e.ret,
+                Type::Int | Type::Bool | Type::Unit | Type::F64 | Type::RawPtr
+            ) {
+                return Err(Diagnostic::new(
+                    "E0604",
+                    if e.ret == Type::String {
+                        "owned String return is not supported in extern \"C\"".to_string()
+                    } else {
+                        format!("unsupported extern return type '{}'", e.ret)
+                    },
+                    &self.cur_file,
+                    e.span,
+                ));
             }
         }
         for f in self.src.functions.clone() {
@@ -421,7 +526,14 @@ impl Lower {
                     self.check_args(std::slice::from_ref(t), span)?
                 }
                 Type::Struct(n) if self.instances.contains_key(n) => {}
-                Type::Int | Type::Bool | Type::String | Type::BoxInt | Type::Unit => {}
+                Type::Int
+                | Type::Bool
+                | Type::String
+                | Type::BoxInt
+                | Type::Unit
+                | Type::F64
+                | Type::RawPtr
+                | Type::Bytes => {}
                 Type::Borrow(..) => {
                     return Err(Diagnostic::new(
                         "E0203",
@@ -596,7 +708,13 @@ impl Lower {
 
     fn builtin_value(&self, t: &Type, span: Span) -> Checked<()> {
         match t {
-            Type::Int | Type::Bool | Type::BoxInt | Type::String => Ok(()),
+            Type::Int
+            | Type::Bool
+            | Type::BoxInt
+            | Type::String
+            | Type::F64
+            | Type::RawPtr
+            | Type::Bytes => Ok(()),
             Type::Struct(n) => {
                 if let Some((base, _)) = self.instances.get(n) {
                     if !matches!(base.as_str(), "Map" | "Pool" | "Id" | "chan" | "Sender")
@@ -619,8 +737,11 @@ impl Lower {
 
     fn cloneable_rec(&self, t: &Type, visiting: &mut Set<String>) -> bool {
         match t {
-            Type::Int | Type::Bool | Type::BoxInt | Type::String => true,
+            Type::Int | Type::Bool | Type::BoxInt | Type::String | Type::F64 | Type::RawPtr | Type::Bytes => true,
             Type::Struct(n) => {
+                if n == "JsonValue" || n == "JsonEntry" {
+                    return true;
+                }
                 if let Some((b, _)) = self.instances.get(n) {
                     if b == "Id" {
                         return true;
@@ -943,8 +1064,14 @@ impl Lower {
                 } => {
                     let ty = self.expr(cx, iter, None)?;
                     let save = cx.locals.clone();
-                    if let Type::Vec(t) = ty {
-                        cx.locals.insert(var.clone(), *t);
+                    match ty {
+                        Type::Vec(t) => {
+                            cx.locals.insert(var.clone(), *t);
+                        }
+                        Type::Bytes => {
+                            cx.locals.insert(var.clone(), Type::Int);
+                        }
+                        _ => {}
                     }
                     self.stmts(cx, body)?;
                     cx.locals = save;
@@ -1049,6 +1176,7 @@ impl Lower {
         }
         Ok(match e {
             Expr::IntLit(_) => Type::Int,
+            Expr::FloatLit(_) => Type::F64,
             Expr::BoolLit(_) => Type::Bool,
             Expr::StringLit(_) => Type::String,
             Expr::UnitLit => Type::Unit,
@@ -1081,10 +1209,10 @@ impl Lower {
             Expr::Index { base, index, .. } => {
                 let b = self.expr(cx, base, None)?;
                 self.expr(cx, index, None)?;
-                if let Type::Vec(t) = b {
-                    *t
-                } else {
-                    Type::Unit
+                match b {
+                    Type::Vec(t) => *t,
+                    Type::Bytes => Type::Int,
+                    _ => Type::Unit,
                 }
             }
             Expr::Field { base, field, span } => {
@@ -1142,6 +1270,61 @@ impl Lower {
                     }
                 }
                 let b = self.expr(cx, receiver, None)?;
+                let method_table = match &b {
+                    Type::String => Some(M5_STRING_METHODS),
+                    Type::Bytes => Some(M5_BYTES_METHODS),
+                    _ => None,
+                };
+                if let Some(table) = method_table {
+                    if let Some(m) = table.iter().find(|m| m.name == *method) {
+                        let (recv_mode, recv_ty) = if m.name == "push" && m.receiver == "Bytes" {
+                            (ParamMode::InOut, Type::Bytes)
+                        } else {
+                            (ParamMode::In, m5_ty(m.recv_ty))
+                        };
+                        let mut params: Vec<(ParamMode, Type)> = vec![(recv_mode, recv_ty.clone())];
+                        for p in m.params {
+                            params.push((ParamMode::In, m5_ty(p.ty)));
+                        }
+                        if args.len() != m.params.len() {
+                            return Err(self.err(*span, "wrong argument count for method"));
+                        }
+                        for (arg, p) in args.iter_mut().zip(m.params.iter()) {
+                            if arg.mode != ArgMode::In {
+                                return Err(self.err(arg.span, "method arguments are passed by value"));
+                            }
+                            let pty = m5_ty(p.ty);
+                            self.expr(cx, &mut arg.expr, Some(&pty))?;
+                        }
+                        let ret = match m.ret {
+                            M5Ret::Plain(t) => m5_ty(t),
+                            M5Ret::Result(t) => {
+                                self.instantiate("Result", vec![m5_ty(t), Type::String], *span)?
+                            }
+                        };
+                        let recv_arg_mode = if recv_mode == ParamMode::In {
+                            ArgMode::In
+                        } else {
+                            ArgMode::InOut
+                        };
+                        args.insert(
+                            0,
+                            CallArg {
+                                mode: recv_arg_mode,
+                                expr: (**receiver).clone(),
+                                span: *span,
+                            },
+                        );
+                        let key = format!("{}.{}", m.receiver, m.name);
+                        let callee = self.native(Native::M5(key), params, ret.clone(), *span);
+                        *e = Expr::Call {
+                            callee,
+                            args: std::mem::take(args),
+                            span: *span,
+                        };
+                        return Ok(ret);
+                    }
+                }
                 if let Some((base, types)) = self.origin(&b) {
                     if matches!(base.as_str(), "Map" | "Pool") {
                         let recv = (**receiver).clone();
@@ -1441,6 +1624,48 @@ impl Lower {
         subst: &Env,
         span: Span,
     ) -> Checked<Option<(Vec<(ParamMode, Type)>, Type, Native)>> {
+        if name == "raw_is_null" {
+            return Ok(Some((
+                vec![(ParamMode::In, Type::RawPtr)],
+                Type::Bool,
+                Native::M5("raw_is_null".into()),
+            )));
+        }
+        if let Some(spec) = M5_SCALAR_FNS.iter().find(|f| f.loom_name == name).copied() {
+            let params = spec
+                .params
+                .iter()
+                .map(|p| (ParamMode::In, m5_ty(p.ty)))
+                .collect();
+            let ret = match spec.ret {
+                M5Ret::Plain(t) => m5_ty(t),
+                M5Ret::Result(t) => {
+                    self.instantiate("Result", vec![m5_ty(t), Type::String], span)?
+                }
+            };
+            return Ok(Some((params, ret, Native::M5(name.to_string()))));
+        }
+        if let Some(spec) = M5_JSON_FNS
+            .iter()
+            .chain(M5_FS_FNS.iter())
+            .chain(M5_TIME_FNS.iter())
+            .find(|f| f.loom_name == name)
+            .copied()
+        {
+            let params = spec
+                .params
+                .iter()
+                .map(|p| (ParamMode::In, data_ty(p.ty)))
+                .collect();
+            let ret = match spec.ret {
+                DataRet::Plain(t) => data_ty(t),
+                DataRet::Result(t) => {
+                    self.instantiate("Result", vec![data_ty(t), Type::String], span)?
+                }
+                DataRet::Option(t) => self.instantiate("Option", vec![data_ty(t)], span)?,
+            };
+            return Ok(Some((params, ret, Native::M5(name.to_string()))));
+        }
         let r = match name {
             "args_len" => (
                 vec![],

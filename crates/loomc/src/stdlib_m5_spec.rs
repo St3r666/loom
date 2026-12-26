@@ -702,11 +702,14 @@ mod tests {
 
     #[test]
     fn bytes_type_layout_matches_codegen_trace_convention() {
-        assert!(STDLIB_M5_C.contains("uint8_t *data;\n    int64_t len;\n    int64_t cap;\n    uint64_t id;"));
-        assert!(STDLIB_M5_C.contains("b.id = loom_trace_alloc(0);"));
-        assert!(STDLIB_M5_C.contains("loom_trace_alloc(len)"));
-        assert!(STDLIB_M5_C.contains("loom_trace_drop(b->id, b->len)"));
-        assert!(STDLIB_M5_C.contains("loom_string_new("));
-        assert!(STDLIB_M5_C.contains("loom_ryu_d2s(x, buf)"));
+        let m5_src_fn_s = STDLIB_M5_C.replace("\r\n", "\n");
+        let m5_src_fn = m5_src_fn_s.as_str();
+        
+        assert!(m5_src_fn.contains("uint8_t *data;\n    int64_t len;\n    int64_t cap;\n    uint64_t id;"));
+        assert!(m5_src_fn.contains("b.id = loom_trace_alloc(0);"));
+        assert!(m5_src_fn.contains("loom_trace_alloc(len)"));
+        assert!(m5_src_fn.contains("loom_trace_drop(b->id, b->len)"));
+        assert!(m5_src_fn.contains("loom_string_new("));
+        assert!(m5_src_fn.contains("loom_ryu_d2s(x, buf)"));
     }
 }

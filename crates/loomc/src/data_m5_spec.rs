@@ -634,20 +634,21 @@ mod tests {
             assert_eq!(s.len(), list.len(), "duplicate entry in runtime list");
         }
         // Windows-only helpers sit inside #ifdef _WIN32, POSIX ones in #else.
-        let win_start = FS_TIME_RT_C
+        let fs_src = FS_TIME_RT_C.replace("\r\n", "\n");
+        let win_start = fs_src
             .find("#ifdef _WIN32\n\nstatic bool loom_fs_win_is_sep")
             .expect("win32 helper block not found");
-        let else_pos = FS_TIME_RT_C[win_start..].find("\n#else\n").unwrap() + win_start;
-        let endif_pos = FS_TIME_RT_C[else_pos..].find("\n#endif\n").unwrap() + else_pos;
+        let else_pos = fs_src[win_start..].find("\n#else\n").unwrap() + win_start;
+        let endif_pos = fs_src[else_pos..].find("\n#endif\n").unwrap() + else_pos;
         for name in FS_TIME_WIN32_FUNCTIONS {
             assert!(
-                FS_TIME_RT_C[win_start..else_pos].contains(&format!("{name}(")),
+                fs_src[win_start..else_pos].contains(&format!("{name}(")),
                 "win helper {name} not inside _WIN32 block"
             );
         }
         for name in FS_TIME_POSIX_FUNCTIONS {
             assert!(
-                FS_TIME_RT_C[else_pos..endif_pos].contains(&format!("{name}(")),
+                fs_src[else_pos..endif_pos].contains(&format!("{name}(")),
                 "posix helper {name} not inside POSIX block"
             );
         }
@@ -823,33 +824,36 @@ mod tests {
 
     #[test]
     fn json_type_layout_matches_codegen_contract() {
-        let fwd_v = JSON_RT_C
+        let json_rt_s = JSON_RT_C.replace("\r\n", "\n");
+        let json_rt = json_rt_s.as_str();
+        
+        let fwd_v = json_rt
             .find("typedef struct LoomJsonValue LoomJsonValue;")
             .unwrap();
-        let fwd_e = JSON_RT_C
+        let fwd_e = json_rt
             .find("typedef struct LoomJsonEntry LoomJsonEntry;")
             .unwrap();
-        let vec_v = JSON_RT_C.find("} LoomVec_JsonValue;").unwrap();
-        let vec_e = JSON_RT_C.find("} LoomVec_JsonEntry;").unwrap();
-        let def_v = JSON_RT_C
+        let vec_v = json_rt.find("} LoomVec_JsonValue;").unwrap();
+        let vec_e = json_rt.find("} LoomVec_JsonEntry;").unwrap();
+        let def_v = json_rt
             .find("\nstruct LoomJsonValue {\n    int64_t f_tag;")
             .unwrap();
-        let def_e = JSON_RT_C
+        let def_e = json_rt
             .find("\nstruct LoomJsonEntry {\n    loom_string key;")
             .unwrap();
         assert!(fwd_v < vec_v && fwd_e < vec_v);
         assert!(vec_v < def_v && vec_e < def_v);
         assert!(def_v < def_e, "LoomJsonValue must be complete before LoomJsonEntry");
-        assert!(JSON_RT_C.contains("LoomJsonValue *data;\n    int64_t len;\n    int64_t cap;\n    uint64_t id;\n} LoomVec_JsonValue;"));
-        assert!(JSON_RT_C.contains("LoomJsonEntry *data;\n    int64_t len;\n    int64_t cap;\n    uint64_t id;\n} LoomVec_JsonEntry;"));
-        assert!(JSON_RT_C.contains("struct LoomJsonEntry {\n    loom_string key;\n    LoomJsonValue value;\n};"));
-        assert!(JSON_RT_C.contains("int64_t f_tag;"));
-        assert!(JSON_RT_C.contains("struct { bool p0; } v2;"));
-        assert!(JSON_RT_C.contains("struct { int64_t p0; } v3;"));
-        assert!(JSON_RT_C.contains("struct { double p0; } v4;"));
-        assert!(JSON_RT_C.contains("struct { loom_string p0; } v5;"));
-        assert!(JSON_RT_C.contains("struct { LoomVec_JsonValue p0; } v6;"));
-        assert!(JSON_RT_C.contains("struct { LoomVec_JsonEntry p0; } v7;"));
+        assert!(json_rt.contains("LoomJsonValue *data;\n    int64_t len;\n    int64_t cap;\n    uint64_t id;\n} LoomVec_JsonValue;"));
+        assert!(json_rt.contains("LoomJsonEntry *data;\n    int64_t len;\n    int64_t cap;\n    uint64_t id;\n} LoomVec_JsonEntry;"));
+        assert!(json_rt.contains("struct LoomJsonEntry {\n    loom_string key;\n    LoomJsonValue value;\n};"));
+        assert!(json_rt.contains("int64_t f_tag;"));
+        assert!(json_rt.contains("struct { bool p0; } v2;"));
+        assert!(json_rt.contains("struct { int64_t p0; } v3;"));
+        assert!(json_rt.contains("struct { double p0; } v4;"));
+        assert!(json_rt.contains("struct { loom_string p0; } v5;"));
+        assert!(json_rt.contains("struct { LoomVec_JsonValue p0; } v6;"));
+        assert!(json_rt.contains("struct { LoomVec_JsonEntry p0; } v7;"));
         assert_eq!(
             JSON_VALUE_TAGS,
             &[
@@ -868,7 +872,7 @@ mod tests {
             "typedef LoomVec_JsonValue loom_vec_JsonValue;",
             "typedef LoomVec_JsonEntry loom_vec_JsonEntry;",
         ] {
-            assert!(JSON_RT_C.contains(alias), "missing alias {alias}");
+            assert!(json_rt.contains(alias), "missing alias {alias}");
         }
         for helper in [
             "loom_vec_JsonValue_new",

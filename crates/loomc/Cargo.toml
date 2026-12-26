@@ -1,6 +1,6 @@
 [package]
 name = "loomc"
-version = "1.0.0-m4"
+version = "1.1.0-m5"
 edition = "2021"
 description = "Loom compiler (MVS + non-escaping borrows to strict C11)"
 

@@ -154,6 +154,31 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
                     i += 1;
                 }
+                if i + 1 < chars.len()
+                    && chars[i] == '.'
+                    && (chars[i + 1].is_ascii_digit() || chars[i + 1] == '_')
+                {
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                        i += 1;
+                    }
+                }
+                if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                    let save = i;
+                    let mut j = i + 1;
+                    if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
+                        j += 1;
+                    }
+                    let digits_start = j;
+                    while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '_') {
+                        j += 1;
+                    }
+                    if j > digits_start {
+                        i = j;
+                    } else {
+                        i = save;
+                    }
+                }
                 let text: String = chars[start..i].iter().collect();
                 toks.push(Tok {
                     kind: Kind::Number,
@@ -281,6 +306,9 @@ fn starts_stmt(t: &Tok) -> bool {
             | "BoxInt"
             | "String"
             | "Vec"
+            | "f64"
+            | "RawPtr"
+            | "Bytes"
             | "default"
     )
 }

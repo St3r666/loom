@@ -31,9 +31,9 @@ FEATURES_DIR = SKILL_DIR / "features"
 REFERENCES_DIR = SKILL_DIR / "references"
 ARTIFACTS_ROOT = REPO_ROOT / "artifacts" / "verify-loom"
 
-MILESTONE_ORDER = {"m0": 0, "m1": 1, "m2": 2, "m3": 3, "m4": 4}
-VALID_MILESTONES = {"m0", "m1", "m2", "m3", "m4", "all"}
-VALID_CASE_MILESTONES = {"m0", "m1", "m2", "m3", "m4"}
+MILESTONE_ORDER = {"m0": 0, "m1": 1, "m2": 2, "m3": 3, "m4": 4, "m5": 5}
+VALID_MILESTONES = {"m0", "m1", "m2", "m3", "m4", "m5", "all"}
+VALID_CASE_MILESTONES = {"m0", "m1", "m2", "m3", "m4", "m5"}
 VALID_STATUSES = {"PASS", "FAIL", "SKIPPED_ENV", "UNMET_PRECONDITION"}
 DEFAULT_TIMEOUT_SEC = 30
 REQUIRED_FEATURE_H2 = [
@@ -94,8 +94,13 @@ def compute_checkout_source_fingerprint() -> str:
 
     src_dir = crate_dir / "src"
     if src_dir.is_dir():
-        for p in sorted(src_dir.glob("*.rs")):
-            inputs.append((f"crates/loomc/src/{p.name}", p))
+        for p in sorted(src_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            name_low = p.name.lower()
+            if name_low.endswith((".rs", ".c", ".h", ".inc")):
+                rel_posix = p.relative_to(REPO_ROOT).as_posix()
+                inputs.append((rel_posix, p))
 
     inputs.sort(key=lambda item: item[0])
     h = hashlib.sha256()
@@ -351,7 +356,7 @@ def run_doctor_probe(loomc_override: str | None) -> dict[str, Any]:
     version_str = ""
     loomc_doc: dict[str, Any] = {
         "ok": False,
-        "milestone": "m4",
+        "milestone": "m5",
         "git_rev": "",
         "source_fingerprint": "",
         "c_compiler": {"found": False, "kind": "none", "path": "", "c11_strict": False},
@@ -846,7 +851,7 @@ def run_feature_cases(
             short_fp = checkout_fp[:16]
             ok = (
                 res["exit_code"] == 0
-                and ver_out.startswith("loomc 1.0.0-m4 (rev ")
+                and ver_out.startswith("loomc 1.1.0-m5 (rev ")
                 and f"fp {short_fp})" in ver_out
             )
             cases.append({
@@ -877,7 +882,7 @@ def run_feature_cases(
                     san = d.get("sanitizers", {})
                     has_keys = all(isinstance(san.get(k), bool) for k in ("address", "undefined", "thread", "rtc"))
                     fp_ok = d.get("source_fingerprint") == checkout_fp and bool(d.get("git_rev"))
-                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys and fp_ok and d.get("milestone") == "m4"
+                    ok = bool(d.get("ok")) and bool(d.get("c_compiler", {}).get("c11_strict")) and has_keys and fp_ok and d.get("milestone") == "m5"
                     reason = "doctor JSON healthy with C11 strict probe and matching fingerprint" if ok else f"doctor mismatch: {d}"
                 except json.JSONDecodeError as exc:
                     reason = f"doctor JSON parse error: {exc}"
@@ -2841,13 +2846,13 @@ def build_parser() -> argparse.ArgumentParser:
         "c11-sanitizers-and-ub",
         "tooling-and-stdlib",
     ])
-    p_feat.add_argument("--milestone", choices=["m0", "m1", "m2", "m3", "m4", "all"], default=None)
+    p_feat.add_argument("--milestone", choices=["m0", "m1", "m2", "m3", "m4", "m5", "all"], default=None)
     p_feat.add_argument("--run-id", default=None)
     p_feat.add_argument("--loomc", default=None)
     p_feat.set_defaults(func=cmd_run_feature)
 
     p_suite = sub.add_parser("run-suite", help="Run all mapped features for a milestone")
-    p_suite.add_argument("--milestone", choices=["m0", "m1", "m2", "m3", "m4", "all"], default=None)
+    p_suite.add_argument("--milestone", choices=["m0", "m1", "m2", "m3", "m4", "m5", "all"], default=None)
     p_suite.add_argument("--run-id", default=None)
     p_suite.add_argument("--loomc", default=None)
     p_suite.set_defaults(func=cmd_run_suite)

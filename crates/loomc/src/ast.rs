@@ -84,6 +84,9 @@ pub enum Type {
     Unit,
     BoxInt,
     String,
+    F64,
+    RawPtr,
+    Bytes,
     Vec(Box<Type>),
     Struct(String),
     Borrow(ParamMode, Box<Type>),
@@ -97,6 +100,9 @@ impl fmt::Display for Type {
             Type::Unit => write!(f, "()"),
             Type::BoxInt => write!(f, "BoxInt"),
             Type::String => write!(f, "String"),
+            Type::F64 => write!(f, "f64"),
+            Type::RawPtr => write!(f, "RawPtr"),
+            Type::Bytes => write!(f, "Bytes"),
             Type::Vec(inner) => write!(f, "Vec[{}]", inner),
             Type::Struct(name) => write!(f, "{}", name),
             Type::Borrow(mode, inner) => write!(f, "{} {}", mode, inner),
@@ -273,6 +279,7 @@ pub enum Native {
     FileRead,
     Assert,
     IntToString,
+    M5(String),
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +400,7 @@ pub enum Expr {
         span: Span,
     },
     IntLit(i64),
+    FloatLit(f64),
     BoolLit(bool),
     StringLit(String),
     UnitLit,
