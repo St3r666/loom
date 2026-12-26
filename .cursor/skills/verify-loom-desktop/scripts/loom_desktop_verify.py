@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as dt
+import errno
 import hashlib
 import importlib.util
 import json
@@ -73,7 +74,27 @@ DROP_SUMMARY_RE = re.compile(
 )
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_SCREENSHOT_DIM = 32
-MAX_SCREENSHOT_DIM = 16384
+MAX_SCREENSHOT_DIM = 8192
+MAX_SCREENSHOT_PIXELS = 4096 * 2160
+MAX_PNG_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+MAX_PNG_FILE_BYTES = 32 * 1024 * 1024
+PNG_STREAM_CHUNK_BYTES = 65536
+EXPECTED_SELF_CHECK_IDS = frozenset(
+    {
+        "meta-catch-schema-incomplete",
+        "meta-catch-artifact-path-escape",
+        "meta-catch-pass-exit-contradiction",
+        "meta-catch-native-ui-evidence",
+        "meta-catch-lingering-pid",
+        "meta-catch-pass-with-unready-doctor",
+        "meta-catch-unhashable-enum-no-traceback",
+        "meta-catch-drop-balance",
+        "meta-catch-pass-crash-and-token-leak",
+        "meta-catch-catalog-and-run-id",
+        "meta-catch-cleanup-fail-closed-pid",
+        "meta-catch-cleanup-evidence-loss",
+    }
+)
 WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 WEBVIEW2_REG_PATHS = [
     (
@@ -145,8 +166,10 @@ DROP_BALANCE_ALLOWED_KEYS = frozenset({"allocs", "drops", "live"})
 PROCESS_CLEANUP_ALLOWED_KEYS = frozenset({"spawned_pids", "lingering_pids_after_teardown", "teardown"})
 UI_ARTIFACTS_ALLOWED_KEYS = frozenset({"dom_snapshot", "screenshot_png"})
 TOKEN_LEAK_RE = re.compile(
-    r"(?:LOOM_RPC_TOKEN\s*[=:]|X-Loom-Token\s*[:=]|--rpc-token\b|--token\b|"
-    r'"token"\s*:\s*"[0-9a-fA-F]{16,}"|window\.__LOOM_TOKEN\s*=\s*[\'"][0-9a-fA-F]{16,}[\'"])',
+    r"(?:LOOM_RPC_TOKEN\s*[=:]|X-Loom-Token(?:\s*%3a|\s*[:=])|--rpc-token\b|--token\b|"
+    r"[?&]token=[0-9a-f]{16,}|\bbearer\s+[0-9a-f]{16,}|"
+    r'(?:"token"|\btoken)\s*[=:]\s*[\'"]?[0-9a-f]{16,}|'
+    r"window\.__LOOM_TOKEN\s*=\s*['\"][0-9a-f]{16,}['\"])",
     re.IGNORECASE,
 )
 
@@ -1331,6 +1354,8 @@ def _expected_png_decompressed_size(
 
 
 def validate_png_bytes(data: bytes) -> str | None:
+    if len(data) > MAX_PNG_FILE_BYTES:
+        return f"not a valid PNG (file size {len(data)} exceeds {MAX_PNG_FILE_BYTES} bytes)"
     if len(data) < 33 or not data.startswith(PNG_SIGNATURE):
         return "not a valid PNG (missing 8-byte PNG signature)"
     offset = 8
@@ -1359,6 +1384,11 @@ def validate_png_bytes(data: bytes) -> str | None:
                     f"not a valid PNG (IHDR dimensions {width}x{height} outside "
                     f"[{MIN_SCREENSHOT_DIM}..{MAX_SCREENSHOT_DIM}])"
                 )
+            if width * height > MAX_SCREENSHOT_PIXELS:
+                return (
+                    f"not a valid PNG (IHDR pixel count {width * height} exceeds cap "
+                    f"{MAX_SCREENSHOT_PIXELS})"
+                )
             if color_type not in _PNG_COLOR_DEPTHS or bit_depth not in _PNG_COLOR_DEPTHS[color_type]:
                 return f"not a valid PNG (invalid IHDR color_type={color_type} bit_depth={bit_depth})"
             if comp != 0 or flt != 0 or interlace not in (0, 1):
@@ -1383,19 +1413,60 @@ def validate_png_bytes(data: bytes) -> str | None:
     if offset != len(data):
         return "not a valid PNG (trailing bytes after IEND)"
     expected_bytes = _expected_png_decompressed_size(width, height, bit_depth, color_type, interlace)
+    if expected_bytes > MAX_PNG_DECOMPRESSED_BYTES:
+        return (
+            f"not a valid PNG (declared decompressed size {expected_bytes} exceeds cap "
+            f"{MAX_PNG_DECOMPRESSED_BYTES})"
+        )
+    # Stream-decompress in bounded chunks so a crafted zlib bomb never allocates > PNG_STREAM_CHUNK_BYTES.
+    total_out = 0
     try:
         decomp = zlib.decompressobj()
-        raw = decomp.decompress(b"".join(idat_parts), expected_bytes + 1)
-        if not decomp.eof or decomp.unconsumed_tail:
-            return "not a valid PNG (IDAT stream incomplete or exceeds expected scanline size)"
+        for part in idat_parts:
+            pending = part
+            while pending:
+                out_chunk = decomp.decompress(pending, PNG_STREAM_CHUNK_BYTES)
+                total_out += len(out_chunk)
+                if total_out > expected_bytes or total_out > MAX_PNG_DECOMPRESSED_BYTES:
+                    return (
+                        f"not a valid PNG (IDAT decompressed output exceeds expected "
+                        f"{expected_bytes} bytes)"
+                    )
+                pending = decomp.unconsumed_tail
+        while not decomp.eof:
+            tail = decomp.flush(PNG_STREAM_CHUNK_BYTES)
+            if not tail:
+                break
+            total_out += len(tail)
+            if total_out > expected_bytes or total_out > MAX_PNG_DECOMPRESSED_BYTES:
+                return (
+                    f"not a valid PNG (IDAT decompressed output exceeds expected "
+                    f"{expected_bytes} bytes)"
+                )
+        if not decomp.eof or decomp.unused_data:
+            return "not a valid PNG (IDAT stream incomplete or has trailing compressed bytes)"
     except zlib.error as exc:
         return f"not a valid PNG (IDAT zlib decompression failed: {exc})"
-    if len(raw) != expected_bytes:
+    if total_out != expected_bytes:
         return (
-            f"not a valid PNG (decompressed IDAT length {len(raw)} != expected "
+            f"not a valid PNG (decompressed IDAT length {total_out} != expected "
             f"{expected_bytes} for {width}x{height})"
         )
     return None
+
+
+def _scan_json_strings_for_tokens(obj: Any, path: str, add: Callable[[str], None]) -> None:
+    if isinstance(obj, str):
+        if TOKEN_LEAK_RE.search(obj):
+            add(f"{path} exposes RPC token")
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            _scan_json_strings_for_tokens(item, f"{path}[{i}]", add)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and TOKEN_LEAK_RE.search(k):
+                add(f"{path} key exposes RPC token")
+            _scan_json_strings_for_tokens(v, f"{path}.{k}", add)
 
 
 def _extract_codes_from_transcript(stdout_text: str, stderr_text: str) -> set[str]:
@@ -1438,6 +1509,7 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
     extra_manifest = sorted(set(manifest.keys()) - MANIFEST_ALLOWED_KEYS)
     if extra_manifest:
         add(f"manifest contains unexpected properties: {extra_manifest}")
+    _scan_json_strings_for_tokens(manifest, "manifest", add)
 
     for k in ("run_id", "timestamp_utc", "git_commit", "loomc_version"):
         if not is_non_empty_str(manifest.get(k)):
@@ -1458,8 +1530,8 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
     if run_kind == "feature":
         if not is_str_in(target_feature, tuple(EXPECTED_FEATURES)):
             add(f"manifest.target_feature must be a valid feature for run_kind='feature', got {target_feature!r}")
-    elif "target_feature" in manifest and target_feature is not None:
-        add(f"manifest.target_feature is only valid for run_kind='feature', got {target_feature!r}")
+    elif "target_feature" in manifest:
+        add(f"manifest.target_feature must be omitted unless run_kind='feature', got {target_feature!r}")
 
     if manifest.get("schema_version") != "verify-loom-desktop/v1":
         add(f"manifest.schema_version must equal 'verify-loom-desktop/v1', got {manifest.get('schema_version')!r}")
@@ -1766,6 +1838,13 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                             add(f"{file_label} exposes RPC token")
                     else:
                         try:
+                            file_sz = upath.stat().st_size
+                            if file_sz > MAX_PNG_FILE_BYTES:
+                                add(
+                                    f"{file_label} exceeds maximum PNG file size "
+                                    f"({file_sz} > {MAX_PNG_FILE_BYTES} bytes)"
+                                )
+                                continue
                             png_bytes = upath.read_bytes()
                         except OSError as exc:
                             add(f"{file_label} unreadable: {exc}")
@@ -1893,13 +1972,15 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                             )
                         else:
                             snap_pids.append(item["pid"])
+                    if len(snap_pids) != len(set(snap_pids)):
+                        add(f"case {label} pids_snapshot.json contains duplicate PID entries")
                     if pc_spawned is not None and sorted(set(pc_spawned)) != sorted(set(snap_pids)):
                         add(
                             f"case {label} process_cleanup.spawned_pids ({pc_spawned}) != "
                             f"pids_snapshot.json PIDs ({sorted(set(snap_pids))})"
                         )
 
-    # Suite / feature catalog completeness
+    # Suite / feature / self-check catalog completeness
     if run_kind == "suite":
         expected_ids = {c["id"] for c in FEATURE_CASES}
         missing_ids = sorted(expected_ids - seen_ids)
@@ -1913,6 +1994,13 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
             add(f"feature manifest ({target_feature}) missing required catalog cases: {missing_ids}")
         if extra_ids:
             add(f"feature manifest ({target_feature}) contains out-of-scope cases: {extra_ids}")
+    elif run_kind == "self-check":
+        missing_sc = sorted(EXPECTED_SELF_CHECK_IDS - seen_ids)
+        extra_sc = sorted(seen_ids - EXPECTED_SELF_CHECK_IDS)
+        if missing_sc:
+            add(f"self-check manifest missing canonical negative-control probes: {missing_sc}")
+        if extra_sc:
+            add(f"self-check manifest contains unknown probe IDs: {extra_sc}")
 
     for k, v in counted.items():
         if summary.get(k) != v:
@@ -1935,6 +2023,8 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                 f"doctor.git.commit ({doc_git.get('commit') if isinstance(doc_git, dict) else None!r}) "
                 f"!= manifest.git_commit ({manifest.get('git_commit')!r})"
             )
+        elif not isinstance(doc_git.get("dirty"), bool):
+            add(f"doctor.git.dirty must be boolean, got {doc_git.get('dirty')!r}")
         if doc_obj.get("loomc_version") != manifest.get("loomc_version"):
             add(
                 f"doctor.loomc_version ({doc_obj.get('loomc_version')!r}) "
@@ -1975,6 +2065,15 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                     "doctor fingerprints (checkout_source_fingerprint, binary_source_fingerprint, "
                     "loomc_doctor.source_fingerprint) must be identical 64-hex SHA-256 digests"
                 )
+            ver_str = str(doc_obj.get("loomc_version", ""))
+            inner_ver = cc_doc.get("version")
+            if is_non_empty_str(inner_ver) and inner_ver not in ver_str:
+                add(f"doctor.loomc_doctor.version ({inner_ver!r}) inconsistent with doctor.loomc_version ({ver_str!r})")
+            inner_rev = cc_doc.get("git_rev")
+            if is_non_empty_str(inner_rev) and f"rev {inner_rev}" not in ver_str:
+                add(f"doctor.loomc_doctor.git_rev ({inner_rev!r}) inconsistent with doctor.loomc_version ({ver_str!r})")
+            if is_non_empty_str(bin_fp) and f"fp {bin_fp[:16]}" not in ver_str:
+                add(f"doctor.binary_source_fingerprint prefix inconsistent with doctor.loomc_version ({ver_str!r})")
         if status_val == "PASS":
             if doc_obj.get("ok") is not True:
                 add(f"PASS manifest requires doctor.ok == true, got {doc_obj.get('ok')!r}")
@@ -1994,6 +2093,8 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
             if not c11_ok:
                 add("PASS manifest requires doctor.loomc_doctor.c_compiler.c11_strict == true")
             if requires_m5_compiler:
+                if isinstance(doc_git, dict) and doc_git.get("dirty") is not False:
+                    add(f"PASS non-meta manifest requires clean checkout (doctor.git.dirty == false), got {doc_git.get('dirty')!r}")
                 if doc_obj.get("m5_compiler_ready") is not True:
                     add(
                         "PASS manifest with non-meta M5 cases requires doctor.m5_compiler_ready == true, "
@@ -2005,6 +2106,9 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                 ver_str = str(doc_obj.get("loomc_version", ""))
                 if re.search(r"-m[0-4]\b", ver_str):
                     add(f"PASS M5 manifest has pre-m5 doctor.loomc_version ({ver_str!r})")
+                inner_ver = str(cc_doc.get("version", ""))
+                if re.search(r"-m[0-4]\b", inner_ver):
+                    add(f"PASS M5 manifest has pre-m5 doctor.loomc_doctor.version ({inner_ver!r})")
         elif status_val == "FAIL":
             if doc_obj.get("ok") is not True:
                 add(f"manifest requires doctor.ok == true, got {doc_obj.get('ok')!r}")
@@ -2312,12 +2416,35 @@ def _terminate_verified_pid(pid: int, expected_create_time: int) -> tuple[bool, 
             return False, False
     if not Path("/proc").is_dir():
         return False, False
-    if not _pid_alive(pid, expected_create_time):
-        return False, True
+    pidfd: int | None = None
     try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return False, True
+        pidfd_open = getattr(os, "pidfd_open", None)
+        pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+        if pidfd_open is not None and pidfd_send_signal is not None:
+            try:
+                pidfd = pidfd_open(pid, 0)
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    return False, True
+                return True, False
+        if not _pid_alive(pid, expected_create_time):
+            return False, True
+        try:
+            if pidfd is not None and pidfd_send_signal is not None:
+                pidfd_send_signal(pidfd, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return False, True
+            # Fail closed on EPERM or unexpected signal errors instead of treating as exited.
+            return True, False
+    finally:
+        if pidfd is not None:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
     waited = 0.0
     while waited < 3.0:
         if not _pid_alive(pid, expected_create_time):
@@ -2779,10 +2906,16 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     m5_ready_doc = copy.deepcopy(doctor_data)
     m5_ready_doc["m5_compiler_ready"] = True
     m5_ready_doc["active_milestone"] = "m5"
+    if isinstance(m5_ready_doc.get("git"), dict):
+        m5_ready_doc["git"]["dirty"] = False
     m5_ready_doc["loomc_version"] = re.sub(r"-m[0-4]\b", "-m5", str(m5_ready_doc.get("loomc_version", "loomc 1.0.0-m5")))
     if isinstance(m5_ready_doc.get("loomc_doctor"), dict):
         m5_ready_doc["loomc_doctor"]["milestone"] = "m5"
         m5_ready_doc["loomc_doctor"]["ok"] = True
+        if "version" in m5_ready_doc["loomc_doctor"]:
+            m5_ready_doc["loomc_doctor"]["version"] = re.sub(
+                r"-m[0-4]\b", "-m5", str(m5_ready_doc["loomc_doctor"]["version"])
+            )
 
     meta_cases: list[dict[str, Any]] = []
 
@@ -2962,6 +3095,22 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     )
     ok_dims, errs_dims = validate_evidence_dir(bad_dims_dir)
 
+    bomb_png_dir = probes_root / "native-png-bomb"
+    def mut_bomb_png(case: dict[str, Any], cdir: Path) -> None:
+        # 6144x6144 RGBA16 declares 288 MiB & 37.7M pixels — must be rejected before inflating.
+        tiny_idat = zlib.compress(b"\x00" * 1024)
+        bomb_png = (
+            PNG_SIGNATURE
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 6144, 6144, 16, 6, 0, 0, 0))
+            + _png_chunk(b"IDAT", tiny_idat)
+            + _png_chunk(b"IEND", b"")
+        )
+        (cdir / "screenshot.png").write_bytes(bomb_png)
+    _write_synthetic_bundle(
+        bomb_png_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=3, case_mutator=mut_bomb_png
+    )
+    ok_bomb, errs_bomb = validate_evidence_dir(bomb_png_dir)
+
     caught_ui = (
         ok_nctrl
         and (not ok_miss)
@@ -2973,18 +3122,20 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         and any("zlib decompression failed" in e for e in errs_zlib)
         and (not ok_dims)
         and any("decompressed IDAT length" in e for e in errs_dims)
+        and (not ok_bomb)
+        and any("exceeds cap" in e for e in errs_bomb)
     )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-native-ui-evidence",
-            "self-check-negative (native WebView2 DOM+PNG structure, zlib, and scanline size)",
-            ["validate_evidence_dir", str(fake_png_dir), str(bad_zlib_dir), str(bad_dims_dir)],
+            "self-check-negative (native WebView2 DOM+PNG structure, zlib, scanline size, and bomb cap)",
+            ["validate_evidence_dir", str(fake_png_dir), str(bad_zlib_dir), str(bad_dims_dir), str(bomb_png_dir)],
             caught_ui,
-            "native control passed; validator rejected missing UI, empty DOM, fake PNG, corrupt IDAT zlib, and dimension mismatch"
+            "native control passed; validator rejected missing UI, empty DOM, fake PNG, corrupt IDAT zlib, dimension mismatch, and 6144x6144 bomb"
             if caught_ui
-            else f"nctrl={ok_nctrl} {errs_nctrl}; miss={errs_miss}; fake={errs_fake}; zlib={errs_zlib}; dims={errs_dims}",
-            "\n".join(errs_miss + errs_fake + errs_zlib + errs_dims) + "\n",
+            else f"nctrl={ok_nctrl} {errs_nctrl}; miss={errs_miss}; fake={errs_fake}; zlib={errs_zlib}; dims={errs_dims}; bomb={errs_bomb}",
+            "\n".join(errs_miss + errs_fake + errs_zlib + errs_dims + errs_bomb) + "\n",
         )
     )
 
@@ -3014,6 +3165,15 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     )
     ok_fab, errs_fab = validate_evidence_dir(fab_pid_dir)
 
+    dup_snap_dir = probes_root / "duplicate-snapshot-pids"
+    def mut_dup_snap(case: dict[str, Any], cdir: Path) -> None:
+        dup_snap = [{"pid": 1234, "create_time": 111}, {"pid": 1234, "create_time": 222}]
+        (cdir / "pids_snapshot.json").write_text(json.dumps(dup_snap) + "\n", encoding="utf-8")
+    _write_synthetic_bundle(
+        dup_snap_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=0, case_mutator=mut_dup_snap
+    )
+    ok_dsnap, errs_dsnap = validate_evidence_dir(dup_snap_dir)
+
     caught_leak = (
         ok_nctrl
         and (not ok_leak)
@@ -3023,31 +3183,36 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         and any("missing required process_cleanup" in e for e in errs_mpc)
         and (not ok_fab)
         and any("pids_snapshot.json PIDs" in e for e in errs_fab)
+        and (not ok_dsnap)
+        and any("duplicate PID entries" in e for e in errs_dsnap)
     )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-lingering-pid",
-            "self-check-negative (required process_cleanup, zero-orphan teardown, pids_snapshot.json parity)",
-            ["validate_evidence_dir", str(leak_dir), str(missing_pc_dir), str(fab_pid_dir)],
+            "self-check-negative (required process_cleanup, zero-orphan teardown, unique pids_snapshot.json parity)",
+            ["validate_evidence_dir", str(leak_dir), str(missing_pc_dir), str(fab_pid_dir), str(dup_snap_dir)],
             caught_leak,
-            "validator rejected lingering PIDs, duplicate PIDs, omitted process_cleanup, and fabricated PIDs"
+            "validator rejected lingering PIDs, duplicate PIDs, omitted process_cleanup, fabricated PIDs, and duplicate snapshot PIDs"
             if caught_leak
-            else f"leak={errs_leak}; mpc={errs_mpc}; fab={errs_fab}",
-            "\n".join(errs_leak + errs_mpc + errs_fab) + "\n",
+            else f"leak={errs_leak}; mpc={errs_mpc}; fab={errs_fab}; dsnap={errs_dsnap}",
+            "\n".join(errs_leak + errs_mpc + errs_fab + errs_dsnap) + "\n",
         )
     )
 
-    # Probe 6: PASS manifest with unready doctor OR internally forged/contradictory doctor.json.
+    # Probe 6: PASS manifest with unready doctor OR internally forged/dirty doctor.json.
     unready_dir = probes_root / "pass-unready-doctor"
     _write_synthetic_bundle(unready_dir, doctor_data)
     ok_unready, errs_unready = validate_evidence_dir(unready_dir)
 
     forged_doc = copy.deepcopy(m5_ready_doc)
     forged_doc["loomc_doctor"]["milestone"] = "m4"
+    forged_doc["loomc_doctor"]["version"] = "1.0.0-m4"
+    forged_doc["loomc_doctor"]["git_rev"] = "deadbee"
     forged_doc["loomc_doctor"]["ok"] = False
     forged_doc["loomc_doctor"]["source_fingerprint"] = "deadbeef" * 8
     forged_doc["git"]["commit"] = "aaaaaaa"
+    forged_doc["git"]["dirty"] = True
     forged_dir = probes_root / "pass-forged-doctor"
     def mut_forged_manifest(m: dict[str, Any]) -> None:
         m["git_commit"] = "bbbbbbb"
@@ -3061,6 +3226,9 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         and (not ok_forged)
         and any("doctor.loomc_doctor.ok" in e for e in errs_forged)
         and any("doctor.loomc_doctor.milestone" in e for e in errs_forged)
+        and any("doctor.loomc_doctor.version" in e for e in errs_forged)
+        and any("doctor.loomc_doctor.git_rev" in e for e in errs_forged)
+        and any("doctor.git.dirty == false" in e for e in errs_forged)
         and any("doctor fingerprints" in e for e in errs_forged)
         and any("doctor.git.commit" in e for e in errs_forged)
     )
@@ -3068,10 +3236,10 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         record_meta_case(
             run_dir,
             "meta-catch-pass-with-unready-doctor",
-            "self-check-negative (PASS doctor prerequisite and internal consistency)",
+            "self-check-negative (PASS doctor prerequisite, inner version/git_rev, clean git.dirty)",
             ["validate_evidence_dir", str(unready_dir), str(forged_dir)],
             caught_doc,
-            "validator rejected m4 doctor and internally contradictory forged doctor.json"
+            "validator rejected m4 doctor, dirty checkout, and internally contradictory forged doctor.json"
             if caught_doc
             else f"unready={errs_unready}; forged={errs_forged}",
             "\n".join(errs_unready + errs_forged) + "\n",
@@ -3169,16 +3337,17 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         )
     )
 
-    # Probe 9: PASS crash/panic/token-leak across all channels rejected; honest FAIL crash accepted.
+    # Probe 9: PASS crash/panic/token-leak across all channels & shapes rejected; honest FAIL crash accepted.
     pass_crash_dir = probes_root / "pass-crash-panic"
     def mut_pass_crash(case: dict[str, Any], cdir: Path) -> None:
         case["exit_code"] = 101
+        case["entry_point"] = "probe?token=0123456789abcdef0123456789abcdef"
         case["command"] = ["curl", "-H", "X-Loom-Token: 0123456789abcdef0123456789abcdef"]
-        case["reason"] = "LOOM_RPC_TOKEN=0123456789abcdef0123456789abcdef"
-        (cdir / "cmd.txt").write_text("curl -H X-Loom-Token: 0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+        case["reason"] = "Authorization: Bearer 0123456789abcdef0123456789abcdef"
+        (cdir / "cmd.txt").write_text("curl -H X-Loom-Token%3A 0123456789abcdef0123456789abcdef\n", encoding="utf-8")
         (cdir / "exit_code.txt").write_text("101\n", encoding="utf-8")
         (cdir / "stderr.txt").write_text(
-            "LOOM_RPC_TOKEN=0123456789abcdef0123456789abcdef\nthread 'main' panicked at src/main.rs:1\n",
+            "token=0123456789abcdef0123456789abcdef\nthread 'main' panicked at src/main.rs:1\n",
             encoding="utf-8",
         )
     _write_synthetic_bundle(pass_crash_dir, m5_ready_doc, case_mutator=mut_pass_crash)
@@ -3211,7 +3380,9 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         (not ok_pcrash)
         and any("crash exit code 101" in e for e in errs_pcrash)
         and any("Rust panic output" in e for e in errs_pcrash)
+        and any("entry_point exposes RPC token" in e for e in errs_pcrash)
         and any(".reason exposes RPC token" in e for e in errs_pcrash)
+        and any("cmd.txt exposes RPC token" in e for e in errs_pcrash)
         and any("stderr.txt exposes RPC token" in e for e in errs_pcrash)
         and any(".command exposes RPC token" in e for e in errs_pcrash)
         and ok_hfail
@@ -3220,17 +3391,17 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         record_meta_case(
             run_dir,
             "meta-catch-pass-crash-and-token-leak",
-            "self-check-negative (PASS crash/panic/token rejection across all channels vs honest FAIL)",
+            "self-check-negative (PASS crash/panic/token rejection across all channels and shapes vs honest FAIL)",
             ["validate_evidence_dir", str(pass_crash_dir), str(honest_fail_dir)],
             caught_crash,
-            "validator rejected PASS crash/panic and token leaks across command/reason/cmd/stderr while accepting honest FAIL"
+            "validator rejected PASS crash/panic and token leaks across entry_point/reason/command/cmd/stderr while accepting honest FAIL"
             if caught_crash
             else f"pcrash={errs_pcrash}; hfail ok={ok_hfail} errs={errs_hfail}",
             "\n".join(errs_pcrash + errs_hfail) + "\n",
         )
     )
 
-    # Probe 10: catalog completeness, run_id directory binding, and validate_run_id edge cases.
+    # Probe 10: catalog/self-check completeness, target_feature: null parity, run_id binding.
     cat_dir = probes_root / "catalog-dropped-case"
     def mut_catalog(m: dict[str, Any]) -> None:
         m["run_id"] = "wrong-run-id"
@@ -3238,6 +3409,20 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         m["summary"]["passed"] = 1
     _write_synthetic_bundle(cat_dir, m5_ready_doc, manifest_mutator=mut_catalog)
     ok_cat, errs_cat = validate_evidence_dir(cat_dir)
+
+    forged_sc_dir = probes_root / "forged-self-check"
+    def mut_forged_sc(m: dict[str, Any]) -> None:
+        m["run_kind"] = "self-check"
+        m["target_feature"] = None
+        c = m["cases"][0]
+        c["id"] = "fake-meta-probe"
+        c["feature"] = "verify-harness-meta"
+        c["mode"] = "meta"
+        c["evidence_dir"] = "cases/fake-meta-probe"
+        m["cases"] = [c]
+        m["summary"]["passed"] = 1
+    _write_synthetic_bundle(forged_sc_dir, doctor_data, manifest_mutator=mut_forged_sc)
+    ok_fsc, errs_fsc = validate_evidence_dir(forged_sc_dir)
 
     bad_rids_rejected = True
     for bad_rid in (".", "..", "CON", "con.txt", "NUL", "../evil", "-bad", "bad."):
@@ -3252,18 +3437,22 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         and (not ok_cat)
         and any("does not match run directory name" in e for e in errs_cat)
         and any("missing required catalog cases" in e for e in errs_cat)
+        and (not ok_fsc)
+        and any("target_feature must be omitted" in e for e in errs_fsc)
+        and any("missing canonical negative-control probes" in e for e in errs_fsc)
+        and any("unknown probe IDs" in e for e in errs_fsc)
     )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-catalog-and-run-id",
-            "self-check-negative (catalog completeness, run_id dir match, reserved run-id rejection)",
-            ["validate_evidence_dir", str(cat_dir)],
+            "self-check-negative (catalog/self-check completeness, target_feature parity, run_id validation)",
+            ["validate_evidence_dir", str(cat_dir), str(forged_sc_dir)],
             caught_cat,
-            "validator rejected dropped catalog cases, run_id/dir mismatch, and reserved/dot run-ids"
+            "validator rejected dropped catalog cases, forged self-check probes, target_feature=null, run_id mismatch, and reserved run-ids"
             if caught_cat
-            else f"bad_rids_rejected={bad_rids_rejected}; cat={errs_cat}",
-            "\n".join(errs_cat) + "\n",
+            else f"bad_rids_rejected={bad_rids_rejected}; cat={errs_cat}; fsc={errs_fsc}",
+            "\n".join(errs_cat + errs_fsc) + "\n",
         )
     )
 

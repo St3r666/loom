@@ -37,7 +37,7 @@ Existing M0 to M4 trap lines remain unchanged: `loom: integer overflow`, `loom: 
 | `LOOM_WEBVIEW_USER_DATA_DIR is required` | Native transport started without an isolated absolute user data directory |
 | `LOOM_RPC_TOKEN or LOOM_WEBVIEW_USER_DATA_DIR is required` | Headless transport started without `LOOM_RPC_TOKEN` and without a user data directory for `rpc_token` |
 | `invalid LOOM_RPC_TOKEN` | `LOOM_RPC_TOKEN` environment value is not 32 lowercase hex characters |
-| `forbidden WEBVIEW2_* environment override` | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`, `WEBVIEW2_USER_DATA_FOLDER`, `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER`, or `WEBVIEW2_RELEASE_CHANNEL_PREFERENCE` is set |
+| `forbidden WEBVIEW2_* environment override` | Any `WEBVIEW2_*` environment variable is set (including `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`, `WEBVIEW2_USER_DATA_FOLDER`, `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER`, `WEBVIEW2_CHANNEL_SEARCH_KIND`, `WEBVIEW2_RELEASE_CHANNELS`, `WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER`, and deprecated `WEBVIEW2_RELEASE_CHANNEL_PREFERENCE`) |
 | `WebView2Loader.dll not found next to executable` | Missing vendored x64 loader beside the built executable |
 | `Microsoft Edge WebView2 Runtime not installed` | Runtime registry or version probe failed |
 | `invalid window size` | `DesktopConfig.width` or `height` outside `1..8192` |
