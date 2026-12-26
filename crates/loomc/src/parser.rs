@@ -267,6 +267,7 @@ impl<'a> Parser<'a> {
             functions,
             structs,
             methods,
+            desktop_use: None,
         }
     }
 

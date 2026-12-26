@@ -620,6 +620,9 @@ fn emit_m5_data(spec: &DataFnSpec, ret: &str, out: &mut String) {
 }
 
 fn emit_m5_wrapper(key: &str, ret: &str, out: &mut String) {
+    if crate::desktop::emit_desktop_wrapper(key, ret, out) {
+        return;
+    }
     if key == "raw_is_null" {
         out.push_str("    return loom_p_a0 == NULL;\n");
         return;

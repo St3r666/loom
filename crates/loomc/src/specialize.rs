@@ -137,6 +137,7 @@ pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
     src.structs
         .push(prelude("Result", &["T", "E"], "Ok", "Err"));
     src.structs.extend(json_builtin_decls());
+    src.structs.extend(crate::desktop::desktop_struct_decls());
     let out = Program {
         channels: Map::new(),
         natives: Map::new(),
@@ -150,6 +151,7 @@ pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
         methods: vec![],
         applications: Map::new(),
         externs: src.externs.clone(),
+        desktop_use: None,
     };
     let mut l = Lower {
         cur_file: file.to_string(),
@@ -163,6 +165,11 @@ pub fn lower(mut src: Program, file: &str) -> Result<Program, Vec<Diagnostic>> {
         depth: 0,
     };
     l.run().map_err(|e| vec![e])?;
+    if l.out.desktop_use.is_none() {
+        l.out
+            .structs
+            .retain(|d| !crate::desktop::is_desktop_type(&d.name));
+    }
     Ok(l.out)
 }
 
@@ -213,6 +220,15 @@ fn test(name: &str, tag: usize, span: Span) -> Expr {
 impl Lower {
     fn err(&self, span: Span, msg: &str) -> Diagnostic {
         Diagnostic::new("E0101", msg, &self.cur_file, span)
+    }
+    fn note_desktop(&mut self, builtin: &str, span: Span) {
+        if self.out.desktop_use.is_none() {
+            self.out.desktop_use = Some(DesktopUse {
+                builtin: builtin.to_string(),
+                file: self.cur_file.clone(),
+                span,
+            });
+        }
     }
     fn fresh(&mut self) -> String {
         self.serial += 1;
@@ -419,6 +435,9 @@ impl Lower {
                     return Ok(t.clone());
                 }
                 let (base, args) = self.application(n);
+                if crate::desktop::is_desktop_type(&base) {
+                    self.note_desktop(&base, span);
+                }
                 if !matches!(base.as_str(), "chan" | "Sender" | "Map" | "Pool" | "Id")
                     && self.decl(&base).is_none()
                     && args.is_empty()
@@ -759,7 +778,8 @@ impl Lower {
                     .iter()
                     .find(|d| d.name == *n)
                     .is_some_and(|d| {
-                        !self.out.channels.contains_key(n)
+                        d.builtin.is_none()
+                            && !self.out.channels.contains_key(n)
                             && !self.src.interfaces.contains(n)
                             && d.fields.iter().all(|f| self.cloneable_rec(&f.ty, visiting))
                             && d.variants
@@ -1339,6 +1359,71 @@ impl Lower {
                         };
                         return Ok(ret);
                     }
+                    if base == "DesktopApp" {
+                        let mut params = vec![(ParamMode::InOut, named("DesktopApp"))];
+                        let ret = match method.as_str() {
+                            "next_request" => {
+                                if !args.is_empty() {
+                                    return Err(Diagnostic::new(
+                                        "E0101",
+                                        "'next_request' expects 0 argument(s)",
+                                        &self.cur_file,
+                                        *span,
+                                    ));
+                                }
+                                self.instantiate("Option", vec![named("RpcRequest")], *span)?
+                            }
+                            "reply" => {
+                                if args.len() != 1 {
+                                    return Err(Diagnostic::new(
+                                        "E0101",
+                                        "'reply' expects 1 argument(s)",
+                                        &self.cur_file,
+                                        *span,
+                                    ));
+                                }
+                                self.expr(cx, &mut args[0].expr, Some(&named("RpcResponse")))?;
+                                params.push((ParamMode::Sink, named("RpcResponse")));
+                                Type::Unit
+                            }
+                            "close" => {
+                                if !args.is_empty() {
+                                    return Err(Diagnostic::new(
+                                        "E0101",
+                                        "'close' expects 0 argument(s)",
+                                        &self.cur_file,
+                                        *span,
+                                    ));
+                                }
+                                Type::Unit
+                            }
+                            _ => {
+                                return Err(Diagnostic::new(
+                                    "E0102",
+                                    format!("unknown DesktopApp method '{}'", method),
+                                    &self.cur_file,
+                                    *span,
+                                ))
+                            }
+                        };
+                        self.note_desktop(&format!("DesktopApp.{}", method), *span);
+                        args.insert(
+                            0,
+                            CallArg {
+                                mode: ArgMode::InOut,
+                                expr: (**receiver).clone(),
+                                span: *span,
+                            },
+                        );
+                        let key = format!("DesktopApp.{}", method);
+                        let callee = self.native(Native::M5(key), params, ret.clone(), *span);
+                        *e = Expr::Call {
+                            callee,
+                            args: std::mem::take(args),
+                            span: *span,
+                        };
+                        return Ok(ret);
+                    }
                 }
                 if let Some(elem) = self.out.channels.get(&b.to_string()).cloned() {
                     let sender = self.origin(&b).unwrap().0 == "Sender";
@@ -1447,8 +1532,8 @@ impl Lower {
                             *span,
                         ));
                     }
-                    for (arg, (_, pty)) in args.iter_mut().zip(params.iter()) {
-                        if arg.mode != ArgMode::In {
+                    for (arg, (pm, pty)) in args.iter_mut().zip(params.iter()) {
+                        if *pm == ParamMode::In && arg.mode != ArgMode::In {
                             return Err(self.err(arg.span, "builtin arguments are passed by value"));
                         }
                         self.expr(cx, &mut arg.expr, Some(pty))?;
@@ -1512,9 +1597,20 @@ impl Lower {
             }
             Expr::StructLit { name, fields, span } => {
                 let (n, types) = self.application(name);
+                if crate::desktop::is_desktop_type(&n) {
+                    self.note_desktop(&n, *span);
+                }
                 let Some(d) = self.decl(&n).cloned() else {
                     return Err(Diagnostic::new("E0102", "unknown struct", &self.cur_file, *span));
                 };
+                if matches!(d.builtin, Some(Builtin::DesktopApp)) {
+                    return Err(Diagnostic::new(
+                        "E0102",
+                        "DesktopApp is opaque and cannot be constructed directly",
+                        &self.cur_file,
+                        *span,
+                    ));
+                }
                 self.value_type(&named(&n), *span)?;
                 if !d.variants.is_empty() {
                     return Err(self.err(*span, "construct enum with a variant"));
@@ -1629,6 +1725,15 @@ impl Lower {
                 vec![(ParamMode::In, Type::RawPtr)],
                 Type::Bool,
                 Native::M5("raw_is_null".into()),
+            )));
+        }
+        if name == "desktop_start" {
+            self.note_desktop("desktop_start", span);
+            let ret = self.instantiate("Result", vec![named("DesktopApp"), Type::String], span)?;
+            return Ok(Some((
+                vec![(ParamMode::Sink, named("DesktopConfig"))],
+                ret,
+                Native::M5("desktop_start".into()),
             )));
         }
         if let Some(spec) = M5_SCALAR_FNS.iter().find(|f| f.loom_name == name).copied() {

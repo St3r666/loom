@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::desktop::DesktopRuntimes;
 use crate::ffi::{LinkOptions, Subsystem};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -177,6 +178,141 @@ fn find_msvc_vcvars64() -> Option<PathBuf> {
     None
 }
 
+pub fn find_runtime_dir() -> Result<PathBuf, String> {
+    let is_runtime = |p: &Path| {
+        p.join("loom_webview_common.c").is_file() && p.join("loom_webview_common.h").is_file()
+    };
+    if let Ok(raw) = env::var("LOOM_RUNTIME_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if is_runtime(&p) {
+                return Ok(p);
+            }
+            return Err(format!(
+                "LOOM_RUNTIME_DIR '{}' does not contain loom_webview_common.c/.h",
+                trimmed
+            ));
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        while let Some(dir) = cur {
+            let cand = dir.join("runtime");
+            if is_runtime(&cand) {
+                return Ok(cand);
+            }
+            cur = dir.parent().map(|p| p.to_path_buf());
+        }
+    }
+    let rel = PathBuf::from("runtime");
+    if is_runtime(&rel) {
+        return Ok(rel);
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("runtime");
+    if is_runtime(&manifest) {
+        return Ok(manifest);
+    }
+    Err(
+        "could not locate Loom runtime directory (set LOOM_RUNTIME_DIR or run from the repository)"
+            .to_string(),
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopCfg {
+    pub include_dir: PathBuf,
+    pub c_sources: Vec<PathBuf>,
+    pub defines: Vec<String>,
+    pub libs: Vec<String>,
+    pub loader_dll: Option<PathBuf>,
+}
+
+pub fn desktop_build_cfg(runtimes: &DesktopRuntimes) -> Result<Option<DesktopCfg>, String> {
+    if !runtimes.any() {
+        return Ok(None);
+    }
+    if runtimes.webview2 && !cfg!(windows) {
+        return Err("--runtime webview2 is only supported on Windows hosts".to_string());
+    }
+    let dir = find_runtime_dir()?;
+    let mut c_sources = vec![dir.join("loom_webview_common.c")];
+    let mut defines: Vec<String> = Vec::new();
+    let mut libs: Vec<String> = Vec::new();
+    if runtimes.webview2 {
+        c_sources.push(dir.join("loom_webview_win32.c"));
+        defines.push("LOOM_HAS_WEBVIEW2=1".to_string());
+        libs.extend(
+            ["user32", "ole32", "shell32", "advapi32"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    }
+    if runtimes.headless_rpc {
+        c_sources.push(dir.join("loom_webview_headless.c"));
+        defines.push("LOOM_HAS_HEADLESS_RPC=1".to_string());
+        if cfg!(windows) {
+            libs.push("ws2_32".to_string());
+        }
+    }
+    if cfg!(windows) && runtimes.any() {
+        libs.push("bcrypt".to_string());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    libs.retain(|l| seen.insert(l.clone()));
+    for s in &c_sources {
+        if !s.is_file() {
+            return Err(format!(
+                "Loom desktop runtime source not found: {}",
+                s.display()
+            ));
+        }
+    }
+    let loader_dll = if runtimes.webview2 && cfg!(windows) {
+        let dll = dir
+            .join("third_party")
+            .join("webview2")
+            .join("WebView2Loader.dll");
+        if !dll.is_file() {
+            return Err(format!(
+                "WebView2Loader.dll not found in runtime directory: {}",
+                dll.display()
+            ));
+        }
+        Some(dll)
+    } else {
+        None
+    };
+    Ok(Some(DesktopCfg {
+        include_dir: dir,
+        c_sources,
+        defines,
+        libs,
+        loader_dll,
+    }))
+}
+
+fn copy_loader_dll(desktop: Option<&DesktopCfg>, out_bin: &Path) -> Result<(), String> {
+    let Some(dll) = desktop.and_then(|d| d.loader_dll.as_ref()) else {
+        return Ok(());
+    };
+    let Some(parent) = out_bin.parent() else {
+        return Ok(());
+    };
+    let dst = parent.join("WebView2Loader.dll");
+    fs::copy(dll, &dst).map_err(|e| {
+        format!(
+            "failed to copy WebView2Loader.dll to '{}': {}",
+            dst.display(),
+            e
+        )
+    })?;
+    Ok(())
+}
+
 pub fn compile_c11(
     cc: &CCompiler,
     c_path: &Path,
@@ -185,6 +321,7 @@ pub fn compile_c11(
     scratch_dir: &Path,
     sanitize: SanitizeMode,
     link: &LinkOptions,
+    desktop: Option<&DesktopCfg>,
 ) -> Result<(), String> {
     match cc {
         CCompiler::GnuLike {
@@ -216,6 +353,12 @@ pub fn compile_c11(
             if cfg!(unix) {
                 cmd.arg("-pthread");
             }
+            if let Some(d) = desktop {
+                for def in &d.defines {
+                    cmd.arg(format!("-D{}", def));
+                }
+                cmd.arg(format!("-I{}", d.include_dir.display()));
+            }
             for dir in &link.include_dirs {
                 cmd.arg(format!("-I{}", dir));
             }
@@ -223,17 +366,28 @@ pub fn compile_c11(
             for extra in extra_c {
                 cmd.arg(extra);
             }
+            if let Some(d) = desktop {
+                for extra in &d.c_sources {
+                    cmd.arg(extra);
+                }
+            }
             for dir in &link.lib_dirs {
                 cmd.arg(format!("-L{}", dir));
             }
             for lib in &link.link_libs {
                 cmd.arg(LinkOptions::gnu_lib_arg(lib));
             }
+            if let Some(d) = desktop {
+                for lib in &d.libs {
+                    cmd.arg(LinkOptions::gnu_lib_arg(lib));
+                }
+            }
             cmd.arg("-o").arg(out_bin);
             let output = cmd
                 .output()
                 .map_err(|e| format!("failed to invoke C compiler '{}': {}", program, e))?;
             if output.status.success() {
+                copy_loader_dll(desktop, out_bin)?;
                 Ok(())
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -277,12 +431,23 @@ pub fn compile_c11(
             }
             args.push(format!("/Fe:{}", out_bin.display()));
             args.push(format!("/Fo:{}\\", obj_dir.display()));
+            if let Some(d) = desktop {
+                for def in &d.defines {
+                    args.push(format!("/D{}", def));
+                }
+                args.push(format!("/I{}", d.include_dir.display()));
+            }
             for dir in &link.include_dirs {
                 args.push(format!("/I{}", dir));
             }
             args.push(c_path.display().to_string());
             for extra in extra_c {
                 args.push(extra.display().to_string());
+            }
+            if let Some(d) = desktop {
+                for extra in &d.c_sources {
+                    args.push(extra.display().to_string());
+                }
             }
             args.push("/link".to_string());
             for dir in &link.lib_dirs {
@@ -297,6 +462,11 @@ pub fn compile_c11(
             }
             for lib in &link.link_libs {
                 args.push(LinkOptions::msvc_lib_arg(lib));
+            }
+            if let Some(d) = desktop {
+                for lib in &d.libs {
+                    args.push(LinkOptions::msvc_lib_arg(lib));
+                }
             }
 
             // Fixed env-capture script: no user-controlled linker values touch cmd.exe.
@@ -335,6 +505,7 @@ pub fn compile_c11(
                 .output()
                 .map_err(|e| format!("failed to invoke MSVC cl.exe directly: {}", e))?;
             if output.status.success() {
+                copy_loader_dll(desktop, out_bin)?;
                 Ok(())
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -398,7 +569,17 @@ pub fn probe_capabilities(cc: &CCompiler) -> SanitizerProbes {
         let bin_name = if cfg!(windows) { "probe.exe" } else { "probe" };
         let bin_file = dir.join(bin_name);
         let ok = fs::write(&c_file, probe_src).is_ok()
-            && compile_c11(cc, &c_file, &[], &bin_file, &dir, mode, &LinkOptions::default()).is_ok()
+            && compile_c11(
+                cc,
+                &c_file,
+                &[],
+                &bin_file,
+                &dir,
+                mode,
+                &LinkOptions::default(),
+                None,
+            )
+            .is_ok()
             && Command::new(&bin_file)
                 .output()
                 .map(|o| o.status.success())

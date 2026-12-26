@@ -40,6 +40,7 @@ struct StrOps {
     drop: bool,
     move_: bool,
     println: bool,
+    eprintln: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -78,6 +79,7 @@ struct Usage {
     uses_m5: bool,
     uses_json: bool,
     uses_fs_time: bool,
+    uses_desktop: bool,
     bytes_move: bool,
     f64_div: bool,
 }
@@ -450,6 +452,7 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     let arith = collect_arith_usage(program);
     let mut usage = Usage::default();
     collect_types_program(program, &mut usage);
+    usage.uses_desktop = program.desktop_use.is_some();
     let mut work: Vec<_> = program
         .natives
         .iter()
@@ -466,7 +469,15 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     for (f, kind) in program.natives.values() {
         collect_func_types(f, &mut usage);
         if let crate::ast::Native::M5(key) = kind {
-            if key == "raw_is_null" {
+            if crate::desktop::is_desktop_key(key) {
+                usage.uses_desktop = true;
+                usage.uses_json = true;
+                usage.uses_string = true;
+                usage.str_ops.new_ = true;
+                usage.str_ops.drop = true;
+                usage.trace = true;
+                usage.trap_oom = true;
+            } else if key == "raw_is_null" {
             } else if key.starts_with("json_") {
                 usage.uses_json = true;
             } else if key.starts_with("fs_") || key.starts_with("time_") {
@@ -590,7 +601,11 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdlib.h>\n");
-    out.push_str("#include <string.h>\n\n");
+    out.push_str("#include <string.h>\n");
+    if usage.uses_desktop {
+        out.push_str("#include \"loom_webview_common.h\"\n");
+    }
+    out.push_str("\n");
     // Trap paths call exit(102); under /O2 MSVC flags the unreachable tail of main.
     out.push_str("#ifdef _MSC_VER\n#pragma warning(disable: 4702)\n#endif\n\n");
     out.push_str("static int loom_argc = 0;\nstatic char **loom_argv = NULL;\n\n");
@@ -954,6 +969,15 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
         out.push_str("}\n\n");
         push_ref(&mut refs, "loom_println_string");
     }
+    if usage.str_ops.eprintln {
+        out.push_str("static void loom_eprintln_string(const loom_string *s) {\n");
+        out.push_str("    if (s->len > 0 && s->ptr != NULL) {\n");
+        out.push_str("        fwrite(s->ptr, 1, (size_t)s->len, stderr);\n");
+        out.push_str("    }\n");
+        out.push_str("    fputc('\\n', stderr);\n");
+        out.push_str("}\n\n");
+        push_ref(&mut refs, "loom_eprintln_string");
+    }
 
     if usage.uses_m5 || usage.uses_json {
         out.push_str(crate::stdlib_m5_spec::RYU_D2S_C);
@@ -1039,6 +1063,9 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                     }
                     Builtin::Id(_) => {
                         out.push_str("    int64_t f_index;\n    uint64_t f_gen;\n");
+                    }
+                    Builtin::DesktopApp => {
+                        out.push_str("    LoomDesktopApp *f_handle;\n    uint64_t id;\n");
                     }
                 }
             } else if def.channel {
@@ -1269,6 +1296,14 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                     out.push_str("    }\n    v->id = 0;\n");
                 }
                 Builtin::Id(_) => {}
+                Builtin::DesktopApp => {
+                    out.push_str("    if (v->f_handle != NULL) {\n");
+                    out.push_str("        loom_desktop_drop(v->f_handle);\n");
+                    out.push_str("        v->f_handle = NULL;\n");
+                    out.push_str("        loom_trace_drop(v->id, 1);\n");
+                    out.push_str("        v->id = 0;\n");
+                    out.push_str("    }\n");
+                }
             }
         } else if def.channel {
             if name.starts_with("LoomGen6_Sender_") {
@@ -1444,6 +1479,7 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                     }
                 }
                 Builtin::Id(_) => {}
+                Builtin::DesktopApp => {}
             }
         }
         for (tag, ty) in &drop_adapters {
@@ -1543,6 +1579,7 @@ pub fn emit_c11(program: &Program, info: &CheckInfo) -> String {
                     ));
                 }
                 Builtin::Id(_) => {}
+                Builtin::DesktopApp => {}
             }
         }
         out.push('\n');
@@ -1879,7 +1916,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     return;
                 }
                 let builtin = self.info.structs.get(s).and_then(|d| d.builtin.clone());
-                if matches!(builtin, Some(Builtin::Id(_))) {
+                if matches!(builtin, Some(Builtin::Id(_)) | Some(Builtin::DesktopApp)) {
                     return;
                 }
                 if self.usage.struct_clone.insert(s.clone()) {
@@ -2914,6 +2951,16 @@ impl<'a, 'b> Emitter<'a, 'b> {
                         self.usage.uses_string = true;
                         self.usage.str_ops.println = true;
                         (format!("loom_println_string({})", p), Type::Unit)
+                    }
+                    "eprintln" => {
+                        let p = if args.is_empty() {
+                            "NULL".to_string()
+                        } else {
+                            self.lower_call_arg(&args[0], ParamMode::In, &Type::String)
+                        };
+                        self.usage.uses_string = true;
+                        self.usage.str_ops.eprintln = true;
+                        (format!("loom_eprintln_string({})", p), Type::Unit)
                     }
                     _ => {
                         if let Some(ext) = self.info.externs.get(callee) {

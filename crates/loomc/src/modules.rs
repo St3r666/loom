@@ -1345,6 +1345,7 @@ pub fn merge(loaded: &Loaded) -> Result<Program, Vec<Diagnostic>> {
         functions,
         structs,
         methods,
+        desktop_use: None,
     })
 }
 

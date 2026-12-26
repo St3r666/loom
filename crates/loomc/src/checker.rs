@@ -278,6 +278,13 @@ pub fn check(program: &Program, file: &str) -> Result<CheckInfo, Vec<Diagnostic>
             ret: Type::Unit,
         },
     );
+    sigs.insert(
+        "eprintln".to_string(),
+        FnSig {
+            params: vec![(ParamMode::In, Type::String)],
+            ret: Type::Unit,
+        },
+    );
 
     for (name, (f, _)) in &program.natives {
         sigs.insert(

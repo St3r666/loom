@@ -78,12 +78,6 @@ Startup failures from `desktop_start` (invalid asset root, missing WebView2 runt
 `LOOM_WEBVIEW_*` environment overrides, headless bind failure, ...) are printed to
 stderr and exit `1`.
 
-Implementation note: Loom has no stderr builtin yet, so stderr diagnostics are
-emitted through the C library `perror`, which appends the platform error suffix
-(for example `devtools port out of range: No error` on Windows). The required
-message text is always on stderr. Swap to a future `eprintln` builtin at M5-D
-integration if one is added.
-
 ## RPC methods
 
 Both transports carry the same JSON envelope:

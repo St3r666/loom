@@ -7,11 +7,6 @@ import "notes"
 import "search"
 import "export"
 
-// No stderr builtin exists yet; libc perror writes the message to stderr.
-extern "C" {
-    fn perror(message: String);
-}
-
 struct Options {
     headless_rpc: bool,
     data_dir: String,
@@ -21,7 +16,7 @@ struct Options {
 }
 
 fn report_error(message: String) {
-    perror(message)
+    eprintln(message)
 }
 
 fn directory_of(path: String) -> String {

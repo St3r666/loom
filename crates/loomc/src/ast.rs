@@ -170,6 +170,14 @@ pub enum Builtin {
     Map(Type, Type),
     Pool(Type),
     Id(Type),
+    DesktopApp,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopUse {
+    pub builtin: String,
+    pub file: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +241,7 @@ pub struct Program {
     pub functions: Vec<Func>,
     pub structs: Vec<StructDecl>,
     pub methods: Vec<MethodDecl>,
+    pub desktop_use: Option<DesktopUse>,
 }
 
 #[derive(Debug, Clone)]

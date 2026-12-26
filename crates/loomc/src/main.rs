@@ -2,6 +2,7 @@ mod specialize;
 mod ast;
 #[allow(dead_code)]
 mod data_m5_spec;
+mod desktop;
 mod ffi;
 #[allow(dead_code)]
 mod stdlib_m5_spec;
@@ -77,13 +78,34 @@ fn print_usage() {
          Commands:\n\
            --version                                        Print compiler version\n\
            doctor [--json] [--cc <path>]                    Inspect compiler and C11 toolchain\n\
-           check [--format text|json] <file.lm>             Parse, typecheck, and verify MVS safety\n\
-           emit-c [--format text|json] <file.lm> [-o out.c] Emit deterministic C11\n\
-           build [options] --link-c <file.c> <file.lm> -o <out_bin>  Compile .lm to a native executable\n\
-           run [options] --link-c <file.c> <file.lm> [-- <args...>]  Compile and run in a disposable temp dir\n\
+           check [--format text|json] [--runtime <name>] <file.lm>  Parse, typecheck, and verify MVS safety\n\
+           emit-c [--format text|json] [--runtime <name>] <file.lm> [-o out.c] Emit deterministic C11\n\
+           build [options] [--runtime <name>] <file.lm> -o <out_bin>  Compile .lm to a native executable\n\
+           run [options] [--runtime <name>] <file.lm> [-- <args...>]  Compile and run in a disposable temp dir\n\
            fmt [--check] <path...>                          Format .lm source files in place or check\n\
            test [--format text|json] <path...>              Run test blocks in .lm files"
     );
+}
+
+fn parse_runtime_flag(
+    args: &[String],
+    i: usize,
+    runtimes: &mut desktop::DesktopRuntimes,
+) -> Result<usize, ExitCode> {
+    if i + 1 >= args.len() {
+        eprintln!("error: --runtime requires 'webview2' or 'headless-rpc'");
+        return Err(ExitCode::from(2));
+    }
+    match desktop::DesktopRuntime::parse(&args[i + 1]) {
+        Ok(r) => {
+            runtimes.add(r);
+            Ok(i + 2)
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            Err(ExitCode::from(2))
+        }
+    }
 }
 
 fn cmd_doctor(args: &[String]) -> ExitCode {
@@ -261,6 +283,7 @@ fn resolve_input_path(
 fn compile_source_ctx(
     file_path: &Path,
     ctx: &CompileContext,
+    runtimes: &desktop::DesktopRuntimes,
 ) -> Result<(String, Vec<Diagnostic>), (ExitCode, String)> {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let resolved = if ctx.resolve_directory {
@@ -274,6 +297,9 @@ fn compile_source_ctx(
         cwd.join(file_path)
     };
     let display_name = modules::display_rel(&resolved, &cwd);
+    if let Some(d) = desktop::unsupported_target_diag(runtimes, &display_name) {
+        return Ok((String::new(), vec![d]));
+    }
     let project_root = match &ctx.project_root {
         Some(p) => p.clone(),
         None => match fs::canonicalize(&resolved) {
@@ -313,6 +339,9 @@ fn compile_source_ctx(
         Ok(p) => p,
         Err(diags) => return Ok((String::new(), diags)),
     };
+    if let Some(d) = desktop::missing_runtime_diag(&program, runtimes) {
+        return Ok((String::new(), vec![d]));
+    }
     let info = match checker::check(&program, &root_file) {
         Ok(s) => s,
         Err(diags) => return Ok((String::new(), diags)),
@@ -321,12 +350,15 @@ fn compile_source_ctx(
     Ok((c_code, Vec::new()))
 }
 
-fn compile_source(file_path: &Path) -> Result<(String, Vec<Diagnostic>), (ExitCode, String)> {
+fn compile_source(
+    file_path: &Path,
+    runtimes: &desktop::DesktopRuntimes,
+) -> Result<(String, Vec<Diagnostic>), (ExitCode, String)> {
     let ctx = CompileContext {
         resolve_directory: true,
         ..CompileContext::default()
     };
-    compile_source_ctx(file_path, &ctx)
+    compile_source_ctx(file_path, &ctx, runtimes)
 }
 
 fn emit_diagnostics(diags: &[Diagnostic], format: OutputFormat) {
@@ -353,9 +385,14 @@ fn parse_format_flag(val: &str) -> Result<OutputFormat, String> {
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut format = OutputFormat::Text;
     let mut file: Option<PathBuf> = None;
+    let mut runtimes = desktop::DesktopRuntimes::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--runtime" => match parse_runtime_flag(args, i, &mut runtimes) {
+                Ok(next) => i = next,
+                Err(code) => return code,
+            },
             "--format" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --format requires 'text' or 'json'");
@@ -389,7 +426,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    match compile_source(&file_path) {
+    match compile_source(&file_path, &runtimes) {
         Err((code, msg)) => {
             eprintln!("{}", msg);
             code
@@ -412,9 +449,14 @@ fn cmd_emit_c(args: &[String]) -> ExitCode {
     let mut format = OutputFormat::Text;
     let mut file: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut runtimes = desktop::DesktopRuntimes::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--runtime" => match parse_runtime_flag(args, i, &mut runtimes) {
+                Ok(next) => i = next,
+                Err(code) => return code,
+            },
             "--format" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --format requires 'text' or 'json'");
@@ -456,7 +498,7 @@ fn cmd_emit_c(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    match compile_source(&file_path) {
+    match compile_source(&file_path, &runtimes) {
         Err((code, msg)) => {
             eprintln!("{}", msg);
             code
@@ -498,10 +540,15 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut lib_dirs: Vec<String> = Vec::new();
     let mut include_dirs: Vec<String> = Vec::new();
     let mut subsystem = Subsystem::Console;
+    let mut runtimes = desktop::DesktopRuntimes::default();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--runtime" => match parse_runtime_flag(args, i, &mut runtimes) {
+                Ok(next) => i = next,
+                Err(code) => return code,
+            },
             "--format" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --format requires 'text' or 'json'");
@@ -630,7 +677,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
 
-    let c_code = match compile_source(&file_path) {
+    let c_code = match compile_source(&file_path, &runtimes) {
         Err((code, msg)) => {
             eprintln!("{}", msg);
             return code;
@@ -656,6 +703,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
         emit_diagnostics(&[d], format);
         return ExitCode::from(1);
     }
+    let desktop_cfg = match toolchain::desktop_build_cfg(&runtimes) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(2);
+        }
+    };
 
     if let Some(parent) = out_bin_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -682,7 +736,16 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let out_bin_abs = absolute_path(&out_bin_path);
     let extra_c: Vec<PathBuf> = link_c.iter().map(|p| absolute_path(p)).collect();
-    let res = compile_c11(&cc, &c_path, &extra_c, &out_bin_abs, &scratch, sanitize, &link_opts);
+    let res = compile_c11(
+        &cc,
+        &c_path,
+        &extra_c,
+        &out_bin_abs,
+        &scratch,
+        sanitize,
+        &link_opts,
+        desktop_cfg.as_ref(),
+    );
     let _ = fs::remove_dir_all(&scratch);
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -706,6 +769,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut prog_args: Vec<String> = Vec::new();
     let mut hidden_project_root: Option<PathBuf> = None;
     let mut hidden_base_dir: Option<PathBuf> = None;
+    let mut runtimes = desktop::DesktopRuntimes::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -714,6 +778,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 prog_args.extend_from_slice(&args[i + 1..]);
                 break;
             }
+            "--runtime" => match parse_runtime_flag(args, i, &mut runtimes) {
+                Ok(next) => i = next,
+                Err(code) => return code,
+            },
             "--format" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --format requires 'text' or 'json'");
@@ -853,7 +921,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         relative_base: hidden_base_dir,
         resolve_directory: !hidden_mode,
     };
-    let c_code = match compile_source_ctx(&file_path, &ctx) {
+    let c_code = match compile_source_ctx(&file_path, &ctx, &runtimes) {
         Err((code, msg)) => {
             eprintln!("{}", msg);
             return code;
@@ -879,6 +947,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
         emit_diagnostics(&[d], format);
         return ExitCode::from(1);
     }
+    let desktop_cfg = match toolchain::desktop_build_cfg(&runtimes) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(2);
+        }
+    };
 
     let scratch = match make_scratch_dir("run") {
         Ok(d) => d,
@@ -898,7 +973,16 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     let extra_c: Vec<PathBuf> = link_c.iter().map(|p| absolute_path(p)).collect();
-    if let Err(e) = compile_c11(&cc, &c_path, &extra_c, &bin_path, &scratch, sanitize, &link_opts) {
+    if let Err(e) = compile_c11(
+        &cc,
+        &c_path,
+        &extra_c,
+        &bin_path,
+        &scratch,
+        sanitize,
+        &link_opts,
+        desktop_cfg.as_ref(),
+    ) {
         let _ = fs::remove_dir_all(&scratch);
         eprintln!("error: {}", e);
         return ExitCode::from(2);
@@ -1658,5 +1742,130 @@ fn main() {
                 "{bad}: {errors:?}"
             );
         }
+    }
+
+    const M5_DESKTOP_VALID: &str = r#"
+fn main() {
+    let cfg = DesktopConfig {
+        title: "T",
+        asset_root: "assets",
+        entry: "index.html",
+        width: 800,
+        height: 600,
+        devtools_port: 0,
+        headless_rpc: true,
+        rpc_timeout_ms: 100,
+    }
+    match desktop_start(move cfg) {
+        Ok(app) => {
+            var handle = app
+            match handle.next_request() {
+                Some(req) => {
+                    let resp = RpcResponse { id: req.id, ok: true, result: req.params, error: "" }
+                    handle.reply(move resp)
+                },
+                None => {},
+            }
+            handle.close()
+        },
+        Err(message) => {
+            eprintln(message)
+        },
+    }
+}
+"#;
+
+    fn compile_desktop_src(
+        src: &str,
+        runtimes: &desktop::DesktopRuntimes,
+    ) -> Result<(String, Vec<Diagnostic>), (ExitCode, String)> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "loom_m5_desktop_test_{}_{}.lm",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(&path, src).unwrap();
+        let ctx = CompileContext {
+            resolve_directory: false,
+            ..CompileContext::default()
+        };
+        let res = compile_source_ctx(&path, &ctx, runtimes);
+        let _ = std::fs::remove_file(&path);
+        res
+    }
+
+    #[test]
+    fn m5_desktop_runtime_flag_cli_parsing() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut rt = desktop::DesktopRuntimes::default();
+        assert!(!rt.any());
+        assert_eq!(
+            parse_runtime_flag(&args(&["--runtime", "webview2"]), 0, &mut rt).ok(),
+            Some(2)
+        );
+        assert!(rt.webview2 && !rt.headless_rpc);
+        assert_eq!(
+            parse_runtime_flag(&args(&["--runtime", "headless-rpc"]), 0, &mut rt).ok(),
+            Some(2)
+        );
+        assert!(rt.webview2 && rt.headless_rpc);
+        let mut bad = desktop::DesktopRuntimes::default();
+        assert!(parse_runtime_flag(&args(&["--runtime", "nope"]), 0, &mut bad).is_err());
+        assert!(parse_runtime_flag(&args(&["--runtime"]), 0, &mut bad).is_err());
+        assert!(!bad.any());
+    }
+
+    #[test]
+    fn m5_desktop_missing_runtime_reports_e0605() {
+        let rt = desktop::DesktopRuntimes::default();
+        let (code, diags) = compile_desktop_src(M5_DESKTOP_VALID, &rt).unwrap();
+        assert!(code.is_empty());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, "E0605");
+        assert!(diags[0].message.contains("requires --runtime webview2 or --runtime headless-rpc"));
+        let mut hl = desktop::DesktopRuntimes::default();
+        hl.add(desktop::DesktopRuntime::HeadlessRpc);
+        let (c, diags) = compile_desktop_src(M5_DESKTOP_VALID, &hl).unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+        for sym in [
+            "#include \"loom_webview_common.h\"",
+            "loom_desktop_start",
+            "loom_trace_alloc(1)",
+            "loom_desktop_next_request",
+            "loom_json_parse",
+            "loom_desktop_free_buf",
+            "loom_desktop_reply",
+            "loom_json_stringify",
+            "loom_desktop_close",
+            "loom_desktop_drop",
+        ] {
+            assert!(c.contains(sym), "missing emitted desktop symbol {sym}");
+        }
+    }
+
+    #[test]
+    fn m5_desktop_handle_non_copy_and_move_checked() {
+        let moved = M5_DESKTOP_VALID.replace(
+            "handle.reply(move resp)",
+            "handle.reply(move resp)\n                    print_int(resp.id)",
+        );
+        let mut hl = desktop::DesktopRuntimes::default();
+        hl.add(desktop::DesktopRuntime::HeadlessRpc);
+        let (code, diags) = compile_desktop_src(&moved, &hl).unwrap();
+        assert!(code.is_empty());
+        assert!(
+            diags.iter().any(|d| d.code == "E0201" && d.message.contains("resp")),
+            "{diags:?}"
+        );
+        // DesktopApp is an owned non-Copy handle: cloning it must be rejected.
+        let cloned = M5_DESKTOP_VALID.replace("var handle = app", "let dup = app\n            var handle = app");
+        let (_, diags) = compile_desktop_src(&cloned, &hl).unwrap();
+        assert!(!diags.is_empty(), "expected move error for DesktopApp");
+        assert!(
+            diags.iter().any(|d| d.code == "E0201" || d.code == "E0101"),
+            "{diags:?}"
+        );
     }
 }
