@@ -30,7 +30,7 @@ Preconditions:
 - The runner sets `LOOM_TRACE_DROPS=1` on every case with `requires_drop_balance: true`.
 
 - **Float formatting and parsing.** Case `m5_f64_parse_format` prints parsed and formatted values including `-0.0`, `1.0`, `inf`, `nan`, and a huge exponent, then asserts equality with native literals. Exit code is `0`, stdout matches the exact expected lines, and the drop summary reports `live=0`.
-- **NaN, infinity, and range traps.** Cases `m5_f64_trap_nan_to_int` and `m5_f64_trap_inf_and_range` run `f64_to_int` on NaN, infinity, `9223372036854775808.0`, and `-9223372036854775809.0`. Each exits `102` with `loom: float out of range` on stderr.
+- **NaN, infinity, and range traps.** Cases `m5_f64_trap_nan_to_int` and `m5_f64_trap_inf_and_range` run `f64_to_int` on NaN, infinity, `9223372036854775808.0` (`+2^63`), and `-9223372036854777856.0` (`-(2^63 + 2048)`). Each exits `102` with `loom: float out of range` on stderr.
 - **Bytes roundtrip.** Case `m5_bytes_roundtrip` pushes bytes, mutates an index, writes with `file_write_bytes`, reads back with `file_read_bytes`, converts valid UTF-8 with `bytes_to_string`, and asserts invalid UTF-8 returns `Err("invalid utf-8")` without consuming the caller's buffer. Exit code is `0`, the file bytes match, and `live=0`.
 - **Bytes bounds traps.** Case `m5_bytes_trap_bounds` indexes past `len` and writes byte `256`. Each run exits `102` with `loom: index out of bounds` or `loom: byte out of range`.
 - **String extensions.** Case `m5_string_extensions` checks `trim`, `contains`, `starts_with`, `ends_with`, `replace`, `split` with trailing separators, and ASCII `slice`. Exit code is `0` with exact stdout and `live=0`.
@@ -44,9 +44,10 @@ Preconditions:
 ## Gotchas
 
 - `f64_to_string` must not use libc `snprintf`. MSVC and glibc differ on exponent zero padding and shortest digits, so a locale or CRT-dependent format breaks the byte-exact stdout oracle.
+- IEEE-754 binary64 spacing (ULP) at `2^63` is `2048.0`, so `-9223372036854775809.0` rounds to `-9223372036854775808.0` (`-2^63`, valid `INT64_MIN`) and does NOT trap. Negative lower-bound trap fixtures must use a value strictly below `-2^63` in binary64, such as `-9223372036854777856.0` (`-(2^63 + 2048)`).
 - `parse_f64` treats overflow as `Err("float out of range")`, not `Ok(inf)`. The trap cases for `f64_to_int` use literal `1.0 / 0.0` or `0.0 / 0.0`, not parse results.
 - `String.len()` is UTF-8 byte length. Slicing on code point indices instead of byte offsets fails the boundary trap case.
-- `JsonValue` objects preserve parse order in memory but `json_stringify` sorts keys by UTF-8 bytes. Asserting parse-order output fails; asserting sorted output on a parse-only roundtrip also fails because the `Obj` vector keeps original order until stringify.
+- `JsonValue` objects preserve first-seen key order in memory (duplicate keys overwrite in place and drop the previous value immediately) while `json_stringify` sorts keys by UTF-8 bytes. Asserting parse-order output on `json_stringify` fails.
 - Duplicate JSON keys keep the last value and drop the previous one. A parser that keeps the first value fails both the value and drop-balance checks.
 - `Bytes` and `JsonValue` drop traces include every intermediate clone and error-path partial allocation. Comparing exact alloc counts is brittle; assert `allocs == drops` and `live == 0` unless a case records its own fixture count.
 - `fs_remove_dir_all` refuses roots, empty paths, and reparse-point targets. Pointing the trap at a temp directory junction must expect `Err`, not recursive deletion.

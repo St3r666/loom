@@ -10,10 +10,10 @@ This skill verifies Loom M5 desktop support: the `loomc` compiler extensions, th
 ## Coverage and honesty contract
 
 - **Verified surface:** `loomc` CLI with modules (`import`, `pub`, `mod.sym`), `f64`, `Bytes`, `String` extensions, `JsonValue`, `fs_*`, `time_*`, `--link-lib`, `--lib-dir`, `--include-dir`, `--subsystem`, extended `extern "C"`, `--runtime webview2|headless-rpc`, desktop builtins (`desktop_start`, `DesktopApp`), the `runtime/loom_webview_*` C11 host, and `examples/desktop_notes/`.
-- **Covered compiler and runtime paths:** `crates/loomc/src/modules.rs`, `lexer.rs`, `ast.rs`, `parser.rs`, `checker.rs`, `codegen.rs`, `stdlib.rs`, `toolchain.rs`, `fmt.rs`, `test_runner.rs`, `main.rs`, `runtime/loom_webview_win32.c`, `runtime/loom_webview_posix.c`, `runtime/loom_webview_common.c`, `runtime/loom_webview_common.h`, `runtime/third_party/webview2/VENDORED.md`, `examples/desktop_notes/`, `docs/M5_DESKTOP_DESIGN.md`, and `docs/SPEC.md`.
-- **Required milestone:** `m5`. `loomc` at `85f8b8ddc8a6cfa9dd410a1b8db1aa62dfcae8ca` reports `loomc 1.0.0-m4` and `"milestone": "m4"`. Every M5 case is precondition-gated until `loomc doctor --json` reports a milestone at or above `m5`.
-- **Precondition-gated milestone:** M5 is not implemented at `85f8b8d`. `loom_desktop_verify.py doctor` exits `0` when the host, `loomc` binary freshness, and skill structure are healthy and reports `"m5_compiler_ready": false` honestly. `run-suite` exits `1` with every case `UNMET_PRECONDITION` and zero `FAIL` until `m5_compiler_ready` becomes `true`.
-- **Sync commit:** `85f8b8d` (`85f8b8ddc8a6cfa9dd410a1b8db1aa62dfcae8ca`). Update this after proving M5 implementation against the covered paths.
+- **Covered compiler and runtime paths:** `crates/loomc/src/modules.rs`, `lexer.rs`, `ast.rs`, `parser.rs`, `checker.rs`, `codegen.rs`, `stdlib.rs`, `stdlib_m5.c.inc`, `ryu_d2s.c.inc`, `json_rt.c.inc`, `fs_time_rt.c.inc`, `toolchain.rs`, `fmt.rs`, `test_runner.rs`, `main.rs`, `build.rs`, `runtime/loom_webview_win32.c`, `runtime/loom_webview2_c_abi.h`, `runtime/loom_webview_headless.c`, `runtime/loom_webview_common.c`, `runtime/loom_webview_common.h`, `runtime/third_party/webview2/VENDORED.md`, `examples/desktop_notes/`, `docs/M5_DESKTOP_DESIGN.md`, and `docs/SPEC.md`.
+- **Required milestone:** `m5`. The compiled `loomc` baseline at `85f8b8ddc8a6cfa9dd410a1b8db1aa62dfcae8ca` (`fp 9c606f28be3ce14a`) reports `loomc 1.0.0-m4` and `"milestone": "m4"`. Every M5 case is precondition-gated until `loomc doctor --json` reports a milestone at or above `m5`.
+- **Precondition-gated milestone:** M5 is not implemented yet. `loom_desktop_verify.py doctor` exits `0` when the host, `loomc` binary freshness, and skill structure are healthy and reports `"m5_compiler_ready": false` honestly. `run-suite` exits `1` with every case `UNMET_PRECONDITION` and zero `FAIL` until `m5_compiler_ready` becomes `true`.
+- **Compiler baseline / Sync commit:** `85f8b8d` (v1.0.0 compiler baseline; design & skill audited on GitHub Issue #2). Advance this to the verified M5 compiler commit SHA after implementing M5.
 
 Every verification case ends in one of four explicit statuses:
 
@@ -53,10 +53,10 @@ python .cursor/skills/verify-loom-desktop/scripts/loom_desktop_verify.py doctor 
 
 `doctor` probes without modifying repository files:
 
-- Git HEAD commit and dirtiness; canonical LF-normalized SHA-256 over `crates/loomc/Cargo.toml`, `crates/loomc/build.rs`, and `crates/loomc/src/*.rs` matched against `source_fingerprint` from `loomc doctor --json`; binary mtime versus sources; `c11_strict`.
+- Git HEAD commit and dirtiness; canonical LF-normalized SHA-256 over `crates/loomc/Cargo.toml`, `crates/loomc/build.rs`, and all `crates/loomc/src/**/*.{rs,c,h,inc}` matched against `source_fingerprint` from `loomc doctor --json`; binary mtime versus all compiler sources and `runtime/` C/H files; `c11_strict`.
 - Active milestone from `loomc doctor --json`; `m5_compiler_ready` is true only when the active milestone is `m5` or higher.
 - WebView2 Runtime from the registry keys `HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`, `HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\{...}`, and `HKCU\...`, plus `msedgewebview2.exe` under `C:\Program Files (x86)\Microsoft\EdgeWebView\Application` and `C:\Program Files\Microsoft\EdgeWebView\Application`.
-- WebView2 SDK files: bounded scan under SDK and NuGet roots (`D:\BuildTools2022`, `D:\Windows Kits`, `C:\Program Files (x86)\Windows Kits`, `C:\Program Files\Microsoft Visual Studio`, `C:\Program Files (x86)\Microsoft Visual Studio`, `%USERPROFILE%\.nuget\packages\microsoft.web.webview2`) for `WebView2.h` and `WebView2Loader.dll` (never treating unrelated application installs as SDK files), plus checks whether the repo vendors them under `runtime/third_party/webview2/`.
+- WebView2 SDK and C11 COM ABI files: bounded scan under SDK and NuGet roots (`D:\BuildTools2022`, `D:\Windows Kits`, `C:\Program Files (x86)\Windows Kits`, `C:\Program Files\Microsoft Visual Studio`, `C:\Program Files (x86)\Microsoft Visual Studio`, `%USERPROFILE%\.nuget\packages\microsoft.web.webview2`) for reference `WebView2.h` and `WebView2Loader.dll` (never treating unrelated application installs as SDK files), plus checks whether the repo ships `runtime/loom_webview2_c_abi.h`, `runtime/third_party/webview2/WebView2Loader.dll`, and `runtime/third_party/webview2/VENDORED.md`.
 - Win32 SDK through `vcvars64.bat`: runs a generated probe batch outside the repo, captures `INCLUDE` and `LIB`, and checks `Windows.h`, `ole2.h`, `User32.Lib`, `Ole32.Lib`, `shell32.lib`, `WS2_32.Lib`, and `AdvAPI32.Lib`.
 - WSL GCC (`wsl gcc --version`), Microsoft Edge version, Python version, and Playwright module/CLI availability.
 - Skill structure: `SKILL.md` frontmatter and feature links, all five feature files with the exact 4-H2 contract, `references/m5-error-codes.md` containing `E0601` through `E0605`, valid `references/desktop-evidence-schema.json`, and `docs/M5_DESKTOP_DESIGN.md`.
@@ -85,7 +85,7 @@ python .cursor/skills/verify-loom-desktop/scripts/loom_desktop_verify.py run-sui
 
 While `loomc` is at `m4`, `run-suite` exits `1` with every case `UNMET_PRECONDITION` and zero `FAIL`. That is the honest result, not a defect.
 
-Run the ten-probe negative-control meta-check, which proves the evidence validator and cleanup guard catch bad bundles without needing an M5 compiler:
+Run the twelve-probe negative-control meta-check, which proves the evidence validator and fail-closed cleanup guard catch forged bundles and unverified PIDs without needing an M5 compiler:
 
 ```powershell
 python .cursor/skills/verify-loom-desktop/scripts/loom_desktop_verify.py self-check-negative --run-id <run-id>-neg
@@ -115,22 +115,22 @@ Every run writes a self-contained proof bundle to `artifacts/verify-loom-desktop
 2. **Negative compile paths.** Each rejected module, visibility, linker, FFI, or desktop misuse case records exit code `1`, the exact `E06xx` code from `--format json`, and positive line and column spans where applicable. A build reject must produce no output binary.
 3. **Runtime traps.** Expected traps record exit code `102` and the exact stderr line from `references/m5-error-codes.md`. Arithmetic and conversion checks happen before C operations so no C11 undefined behavior can occur.
 4. **Determinism.** `loomc emit-c` run twice from two different scratch directories yields identical SHA-256 digests, and imported module symbols carry `loom_mod_<hash12>_` prefixes derived from the project-relative module path.
-5. **Headless RPC proof.** Start the headless executable with a per-run `LOOM_WEBVIEW_USER_DATA_DIR` and `LOOM_RPC_TOKEN` passed in the child environment only. Read `LOOM_RPC_READY port=<port>`, issue the envelope `{"token", "id", "method", "params"}`, assert the `{"id", "ok", "result"|"error"}` response, verify side effects on disk, and never write the token to evidence.
-6. **Native WebView2 proof.** Start the native executable with an isolated `LOOM_WEBVIEW_USER_DATA_DIR`, opt-in `--devtools-port <loopback-port>` bound to `127.0.0.1`, connect through CDP, exercise a user interaction, and save `dom_snapshot.txt` (non-empty text from the live page) and `screenshot.png` (valid PNG with 8-byte signature, valid 13-byte IHDR chunk with positive dimensions, verified chunk CRCs, and IEND chunk). Missing files, empty DOM, or fake/truncated bytes fail validation.
-7. **Security boundary proof.** Record blocked external navigations (`https://example.com/`, `file:///C:/Windows/win.ini`), blocked popups, `403` for path traversal and symlink escape, rejected wrong or missing tokens, and no listening CDP port when `devtools_port` is `0`.
-8. **Drop balance and process hygiene.** Any `PASS` case with `mode` `headless-rpc` or `native-webview2` requires BOTH `drop_balance` (`allocs == drops`, `live == 0` parsed from `LOOM_TRACE_DROPS=1` stderr) AND `process_cleanup` (`len(spawned_pids) >= 1`, unique positive PIDs, and `lingering_pids_after_teardown == []`). Any other `PASS` case with `"requires_drop_balance": true` also requires balanced `drop_balance`.
+5. **Headless RPC proof.** Start the headless executable with `LOOM_RPC_TOKEN` (32 lowercase hex) passed in the child environment only (or `LOOM_WEBVIEW_USER_DATA_DIR` for fail-closed `<user_data_dir>/rpc_token` generation). Read `LOOM_RPC_READY port=<port>`, issue `POST /rpc` with `X-Loom-Token` and `{"token", "id", "method", "params"}`, verify unauthenticated `GET /__loom/bootstrap.js` returns `403`, assert the `{"id", "ok", "result"|"error"}` response, verify side effects on disk, and never write the token to any evidence file.
+6. **Native WebView2 proof.** Start the native executable with an isolated `LOOM_WEBVIEW_USER_DATA_DIR`, opt-in `--devtools-port <loopback-port>` bound to `127.0.0.1`, connect through CDP, exercise a user interaction, and save `dom_snapshot.txt` (non-empty text from the live page) and `screenshot.png` (valid PNG with 8-byte signature, valid 13-byte IHDR chunk with sane dimensions `>= 32x32` and valid color/bit-depth fields, verified chunk CRCs, zlib-decompressible IDAT scanlines matching IHDR dimensions, and IEND chunk). Missing files, empty DOM, corrupt zlib data, or dimension-mismatched bytes fail validation.
+7. **Security boundary proof.** Record blocked external navigations (`https://example.com/`, `file:///C:/Windows/win.ini`), blocked popups, `403` for path traversal and symlink escape, `403` for unauthenticated `GET /__loom/bootstrap.js`, rejected wrong or missing tokens, rejected `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` override, and no listening CDP port when `devtools_port` is `0`.
+8. **Drop balance and process hygiene.** Any `PASS` case with `mode` `headless-rpc` or `native-webview2` requires BOTH `drop_balance` (`allocs == drops`, `live == 0`, cross-checked verbatim against `[loom-trace] summary` in `stderr.txt`) AND `process_cleanup` (`len(spawned_pids) >= 1`, unique positive PIDs matching `cases/<id>/pids_snapshot.json`, and `lingering_pids_after_teardown == []`). Any other `PASS` case with `"requires_drop_balance": true` also requires `drop_balance` verified against `stderr.txt`.
 9. **Crash-free `PASS`.** Exit code `101`, negative exit codes, NTSTATUS `>= 0xC0000000`, or `panicked at` in stderr fails a `PASS` (or `SKIPPED_ENV` / `UNMET_PRECONDITION`) case immediately; an honestly recorded `FAIL` case capturing a real crash remains valid failure evidence.
-10. **Schema, prerequisite, and confinement validation.** After cleanup, validate the bundle strictly:
+10. **Schema, catalog, transcript, prerequisite, and confinement validation.** After cleanup, validate the bundle strictly:
 
 ```powershell
 python .cursor/skills/verify-loom-desktop/scripts/loom_desktop_verify.py check-evidence artifacts/verify-loom-desktop/<run-id>
 ```
 
-`check-evidence` enforces strict schema keys (`additionalProperties: false`), non-boolean integer types, safe enum membership without tracebacks, relative artifact paths confined inside `evidence_dir` and the run directory, `PASS` oracle agreement, `PASS` doctor health (`ok`, `host_support_ok`, `skill_structure.ok`, `fingerprint_match`, and `m5_compiler_ready` for non-meta suites), native UI files and full PNG structure, drop balance, required runtime `process_cleanup` with empty lingering PIDs, and token non-leakage in commands.
+`check-evidence` enforces strict schema keys (`additionalProperties: false`), `run_id` validity and exact match with `run_dir.name`, `run_kind` (`suite` / `feature` / `self-check`) completeness and catalog binding (forbidding dropped cases or unknown IDs), exact `evidence_dir == "cases/<id>"` and distinct non-aliased artifact paths confined inside `cases/<id>/`, concrete integer `exit_code` and `expected_exit_code` on `PASS`, transcript cross-checks for `expected_error_code`/`observed_error_codes` and `drop_balance`, `pids_snapshot.json` parity for runtime `process_cleanup`, internal and cross-manifest `doctor.json` consistency (`ok`, `host_support_ok`, `loomc_doctor.ok`, matching `milestone`/`source_fingerprint`/`loomc_version`/`git.commit`, and `m5_compiler_ready` for non-meta suites), full PNG zlib/scanline decoding, and token non-leakage across `command`, `reason`, `cmd.txt`, `stdout.txt`, `stderr.txt`, and `dom_snapshot.txt`.
 
 ## Cleanup
 
-Cleanup removes only `<scratch>/loom-desktop-verify-<run-id>` including its isolated WebView2 profile and temporary executables.
+Cleanup removes `<scratch>/loom-desktop-verify-<run-id>` (including its isolated WebView2 profile and temporary executables) only after PID verification succeeds.
 
 ```powershell
 python .cursor/skills/verify-loom-desktop/scripts/loom_desktop_verify.py cleanup <run-id>
@@ -139,7 +139,8 @@ python .cursor/skills/verify-loom-desktop/scripts/loom_desktop_verify.py check-e
 
 Rules:
 
-- Before removing the scratch directory, cleanup reads `<scratch>/loom-desktop-verify-<run-id>/pids.json`. For each recorded PID that is still alive, on Windows it opens one handle (`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE`), verifies `GetProcessTimes` matches the recorded creation time, and calls `TerminateProcess` + `WaitForSingleObject` on that exact handle (zero TOCTOU PID-reuse race). It never kills by process name, never calls `taskkill /IM`, and never touches `msedgewebview2.exe` processes it did not spawn.
+- Before removing the scratch directory, cleanup reads `<scratch>/loom-desktop-verify-<run-id>/pids.json`. Every entry MUST be an object `{"pid": <positive int>, "create_time": <positive int>}`. Cleanup **fails closed**: any corrupt JSON, bare integer, or entry missing a valid integer `create_time` is **never** terminated, returns exit `1`, and preserves the scratch directory so `pids.json` is not lost.
+- For each verified entry that is still alive, on Windows cleanup opens one handle (`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE`, with explicit 64-bit ctypes `HANDLE` declarations), verifies `GetProcessTimes` matches `create_time`, and calls `TerminateProcess` + `WaitForSingleObject` on that exact handle (zero TOCTOU PID-reuse race). On Linux it verifies `/proc/<pid>/stat` field 22 (`starttime`) before sending `SIGTERM`. It never kills by process name, never calls `taskkill /IM`, and never touches `msedgewebview2.exe` processes it did not spawn.
 - Cleanup fails with exit `1` when `artifacts/verify-loom-desktop/<run-id>/manifest.json` is missing, so a cleanup that eats evidence is caught.
 - Cleanup never deletes anything under `artifacts/verify-loom-desktop/`. Confirm `check-evidence` still exits `0` after cleanup.
 - Run cleanup after failed runs too so isolated WebView2 profiles do not accumulate.
@@ -150,12 +151,12 @@ Rules:
 
 | Subcommand | Purpose | Exit codes |
 | :--- | :--- | :--- |
-| `doctor [--json] [--loomc <path>]` | Read-only check of git, `loomc` fingerprint freshness, active milestone, WebView2 Runtime, WebView2 SDK files, Win32 SDK via `vcvars64.bat`, WSL GCC, Edge/Playwright, and skill structure. | `0` host and skill healthy, `1` unhealthy or stale binary |
-| `run-feature <name> [--milestone m5\|all] [--run-id <id>] [--loomc <path>]` | Run one mapped feature. Records `UNMET_PRECONDITION` per case when `m5_compiler_ready` is false. | `0` all cases `PASS` or `SKIPPED_ENV`, `1` any `FAIL` or `UNMET_PRECONDITION` |
-| `run-suite [--milestone m5\|all] [--run-id <id>] [--loomc <path>]` | Run doctor plus every mapped M5 feature. | `0` all executed cases `PASS` or `SKIPPED_ENV`, `1` any `FAIL` or `UNMET_PRECONDITION` |
-| `self-check-negative [--run-id <id>] [--loomc <path>]` | Run ten injected-defect probes against `validate_evidence_dir` and `cleanup` (including PID creation-time guard) to prove the verifier fails loudly. Works without an M5 compiler. | `0` all ten probes caught, `1` any miss |
-| `check-evidence <run-dir>` | Validate `manifest.json` and artifacts against the full desktop schema, confinement, oracle, doctor, UI, drop, and PID rules. | `0` valid bundle, `1` invalid, missing, escaping, or contradictory proof |
-| `cleanup <run-id>` | Terminate exact tracked PIDs if alive, remove the run scratch directory, and assert the evidence manifest still exists. | `0` cleaned and evidence intact, `1` cleanup error or missing evidence |
+| `doctor [--json] [--loomc <path>]` | Read-only check of git, `loomc` fingerprint freshness (`.rs`/`.c`/`.h`/`.inc`), active milestone, WebView2 Runtime, C11 COM ABI + vendored loader status, Win32 SDK via `vcvars64.bat`, WSL GCC, Edge/Playwright, and skill structure. | `0` host and skill healthy, `1` unhealthy or stale binary |
+| `run-feature <name> [--milestone m5\|all] [--run-id <id>] [--loomc <path>]` | Run one mapped feature (`run_kind: "feature"`). Records `UNMET_PRECONDITION` per case when `m5_compiler_ready` is false. | `0` all cases `PASS` or `SKIPPED_ENV`, `1` any `FAIL` or `UNMET_PRECONDITION` |
+| `run-suite [--milestone m5\|all] [--run-id <id>] [--loomc <path>]` | Run doctor plus every mapped M5 feature (`run_kind: "suite"`, all 33 catalog cases). | `0` all executed cases `PASS` or `SKIPPED_ENV`, `1` any `FAIL` or `UNMET_PRECONDITION` |
+| `self-check-negative [--run-id <id>] [--loomc <path>]` | Run twelve injected-defect probes against `validate_evidence_dir` and fail-closed `cleanup` to prove the verifier fails loudly. Works without an M5 compiler. | `0` all twelve probes caught, `1` any miss |
+| `check-evidence <run-dir>` | Validate `manifest.json` and artifacts against the full desktop schema, catalog binding, transcript cross-checks, doctor consistency, PNG decode, confinement, and token hygiene rules. | `0` valid bundle, `1` invalid, missing, escaping, or contradictory proof |
+| `cleanup <run-id>` | Verify `create_time` and terminate exact tracked PIDs if alive, remove scratch only on clean PID teardown, and assert the evidence manifest still exists. | `0` cleaned and evidence intact, `1` cleanup error, unverified PID entry, or missing evidence |
 
 ## Maintenance
 

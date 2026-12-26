@@ -8,7 +8,7 @@ This directory is the maintained source for verifying Loom M5 desktop behavior: 
 - `python .cursor/skills/verify-loom-desktop/scripts/loom_desktop_verify.py doctor --json` exits `0` with `"ok": true`, `"stale_binary": false`, `"fingerprint_match": true`, `"skill_structure.ok": true`, and `"host_support_ok": true`.
 - M5 execution requires `"m5_compiler_ready": true` (`loomc doctor --json` reporting `"milestone": "m5"`). While `loomc` reports `m4`, every M5 case records `UNMET_PRECONDITION` and `run-suite` exits `1`.
 - Allocate a unique `--run-id` per run. Scratch lives at `<temp>/loom-desktop-verify-<run-id>` (override with `LOOM_DESKTOP_VERIFY_SCRATCH_ROOT`); evidence lives at `artifacts/verify-loom-desktop/<run-id>/`.
-- Native WebView2 cases need Microsoft Edge WebView2 Runtime, the vendored SDK under `runtime/third_party/webview2/`, and the Windows SDK reached through `vcvars64.bat`. Headless RPC cases need only a C11 compiler and POSIX sockets or Winsock.
+- Native WebView2 cases need Microsoft Edge WebView2 Runtime, `runtime/loom_webview2_c_abi.h`, the vendored x64 `WebView2Loader.dll` under `runtime/third_party/webview2/`, and the Windows SDK reached through `vcvars64.bat`. Headless RPC cases need only a C11 compiler and Winsock2 (Windows) or POSIX sockets + pthreads (Linux/WSL).
 
 ## Driving conventions
 
@@ -24,8 +24,8 @@ This directory is the maintained source for verifying Loom M5 desktop behavior: 
 
 - Every case record includes feature ID, entry point, transport `mode`, exact command, exit code, stdout, stderr, reason, evidence directory, and artifact paths.
 - A `PASS` case must match `expected_exit_code` and include `expected_error_code` in `observed_error_codes` when one is declared.
-- Runtime cases carry `drop_balance` from `LOOM_TRACE_DROPS=1` with `allocs == drops` and `live == 0`.
-- Native WebView2 `PASS` cases carry `ui_artifacts.dom_snapshot` (non-empty text) and `ui_artifacts.screenshot_png` (real PNG signature and IHDR chunk), plus `process_cleanup.lingering_pids_after_teardown == []`.
+- Runtime cases carry `drop_balance` cross-checked against `[loom-trace] summary` in `stderr.txt` with `allocs == drops` and `live == 0`, plus `process_cleanup` backed by `cases/<id>/pids_snapshot.json` with `lingering_pids_after_teardown == []`.
+- Native WebView2 `PASS` cases additionally carry `ui_artifacts.dom_snapshot` (non-empty text) and `ui_artifacts.screenshot_png` (valid PNG with verified CRCs, zlib-decompressible IDAT scanlines, and `>= 32x32` dimensions).
 - Report a missing host capability as `SKIPPED_ENV` with the missing probe from `doctor.json`. Never report `SKIPPED_ENV` as `PASS`.
 - Report an unimplemented milestone case as `UNMET_PRECONDITION` naming the active milestone and missing construct. Never weaken a journey to pass. At `85f8b8d`, `loomc 1.0.0-m4` gates all M5 cases.
 

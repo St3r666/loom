@@ -4,7 +4,7 @@ M5 extends the M4 toolchain with `--link-lib`, `--lib-dir`, `--include-dir`, and
 
 ## Sub-features
 
-- `link-lib` maps `--link-lib <name>` to `<name>.lib` on MSVC and `-l<name>` on GCC/Clang with an allowlist of `[A-Za-z0-9_.+-]+`.
+- `link-lib` maps `--link-lib <name>` to `<name>.lib` on MSVC and `-l<name>` on GCC/Clang with an allowlist of `^[A-Za-z0-9_.+][A-Za-z0-9_.+-]*$` (rejecting leading `-` or `/` and path separators).
 - `lib-and-include-dirs` maps `--lib-dir` and `--include-dir` to `/LIBPATH:` and `/I` on MSVC and `-L` and `-I` on GCC/Clang.
 - `arg-injection-reject` rejects shell metacharacters and leading `-` or `/` in linker options with `E0604` and exit `1`.
 - `ffi-f64-rawptr` allows `f64` and `RawPtr` parameters and returns in `extern "C"`, plus `raw_is_null`.
@@ -30,9 +30,9 @@ Preconditions:
 - **FFI with f64 and RawPtr.** Case `m5_ffi_f64_rawptr` compiles a C helper exporting `double loom_m5_scale(double value, void *handle)` and `void *loom_m5_make(int n)` with `--link-c`, links through the built executable, prints the result and `raw_is_null` checks, and runs it. Exit code is `0` and stdout matches the expected numbers and booleans.
 - **Link library and directories.** Case `m5_link_lib_and_dirs` builds a static archive in scratch, writes an `include` header included by a `--link-c` source, and builds with `--include-dir <inc> --lib-dir <libdir> --link-lib loom_m5_helper`. Build and run exit `0` and the call returns the library value.
 - **Metacharacter rejection.** Case `m5_link_reject_metachar_e0604` runs `loomc build` with `--link-lib "kernel32&calc"`, with a leading-dash value `--link-lib "-lfoo"`, and with `--lib-dir "C:/tmp&rem"`. Each exits `1`, JSON diagnostics contain `E0604`, and no output binary is created.
-- **Subsystem selection.** Case `m5_subsystem_console_and_windows` builds the same program twice with `--subsystem console` and `--subsystem windows`. Both builds exit `0`; the console executable runs and prints stdout. On Windows the runner parses the PE optional header of the windows executable and asserts `Subsystem == 2` (WINDOWS_GUI) for `--subsystem windows` and `== 3` (WINDOWS_CUI) for console.
-- **Non-Windows rejection.** Case `m5_subsystem_reject_nonwindows_e0604` runs `loomc build --subsystem windows` on Linux or WSL and expects exit `1` with `E0604`. On Windows it records `SKIPPED_ENV` with the host name in the reason.
-- **Feature driver.** Run `python .cursor/skills/verify-loom-desktop/scripts/loom_desktop_verify.py run-feature ffi-linker-and-subsystem --run-id <run-id>`. Four cases record `PASS` on Windows plus one `SKIPPED_ENV`; at `m4` all five record `UNMET_PRECONDITION` and the command exits `1`.
+- **Subsystem selection.** Case `m5_subsystem_console_and_windows` (Windows only; records `SKIPPED_ENV` on Linux/WSL) builds the same program twice with `--subsystem console` and `--subsystem windows`. Both builds exit `0`; the console executable runs and prints stdout, and the runner parses the PE optional header of both binaries asserting `Subsystem == 2` (WINDOWS_GUI) for `--subsystem windows` and `== 3` (WINDOWS_CUI) for `--subsystem console`.
+- **Non-Windows rejection.** Case `m5_subsystem_reject_nonwindows_e0604` (Linux/WSL only; records `SKIPPED_ENV` on Windows) runs `loomc build --subsystem windows` and expects exit `1` with `E0604`.
+- **Feature driver.** Run `python .cursor/skills/verify-loom-desktop/scripts/loom_desktop_verify.py run-feature ffi-linker-and-subsystem --run-id <run-id>`. On either Windows or Linux/WSL, four cases record `PASS` plus one symmetric platform-gated `SKIPPED_ENV`; at `m4` all five record `UNMET_PRECONDITION` and the command exits `1`.
 
 ## Gotchas
 

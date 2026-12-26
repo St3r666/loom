@@ -7,7 +7,7 @@ Reads the git checkout, the compiled loomc binary, real host probes
 Edge/Playwright), and validates desktop proof bundles strictly.
 
 While loomc reports a milestone below m5, every M5 case is recorded as
-UNMET_PRECONDITION. The doctor and the ten-probe negative self-check still
+UNMET_PRECONDITION. The doctor and the twelve-probe negative self-check still
 run against the real host and the real validator.
 """
 
@@ -61,11 +61,19 @@ EXPECTED_FEATURES = [
     "webview2-shell-and-rpc",
     "desktop-e2e-app",
 ]
-SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+WINDOWS_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+VALID_RUN_KINDS = ("suite", "feature", "self-check")
+ERROR_CODE_RE = re.compile(r"^E0\d{3}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 DROP_SUMMARY_RE = re.compile(
     r"^\[loom-trace\] summary allocs=(\d+) drops=(\d+) live=(-?\d+)$", re.MULTILINE
 )
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+MIN_SCREENSHOT_DIM = 32
+MAX_SCREENSHOT_DIM = 16384
 WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 WEBVIEW2_REG_PATHS = [
     (
@@ -75,22 +83,31 @@ WEBVIEW2_REG_PATHS = [
     ("HKLM", r"SOFTWARE\Microsoft\EdgeUpdate\Clients" + "\\" + WEBVIEW2_CLIENT_GUID),
     ("HKCU", r"SOFTWARE\Microsoft\EdgeUpdate\Clients" + "\\" + WEBVIEW2_CLIENT_GUID),
 ]
+
+
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
 
-VALID_PNG_BYTES = (
-    PNG_SIGNATURE
-    + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-    + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
-    + _png_chunk(b"IEND", b"")
-)
+def _make_valid_png(width: int = 32, height: int = 32) -> bytes:
+    raw_rows = b"".join(b"\x00" + (b"\x20\x40\x60" * width) for _ in range(height))
+    return (
+        PNG_SIGNATURE
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + _png_chunk(b"IDAT", zlib.compress(raw_rows))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+VALID_PNG_BYTES = _make_valid_png(32, 32)
 
 MANIFEST_ALLOWED_KEYS = frozenset(
     {
         "schema_version",
         "run_id",
+        "run_kind",
+        "target_feature",
         "timestamp_utc",
         "git_commit",
         "loomc_version",
@@ -127,7 +144,11 @@ CASE_ALLOWED_KEYS = frozenset(
 DROP_BALANCE_ALLOWED_KEYS = frozenset({"allocs", "drops", "live"})
 PROCESS_CLEANUP_ALLOWED_KEYS = frozenset({"spawned_pids", "lingering_pids_after_teardown", "teardown"})
 UI_ARTIFACTS_ALLOWED_KEYS = frozenset({"dom_snapshot", "screenshot_png"})
-TOKEN_LEAK_RE = re.compile(r"(?:LOOM_RPC_TOKEN=|--rpc-token\b)", re.IGNORECASE)
+TOKEN_LEAK_RE = re.compile(
+    r"(?:LOOM_RPC_TOKEN\s*[=:]|X-Loom-Token\s*[:=]|--rpc-token\b|--token\b|"
+    r'"token"\s*:\s*"[0-9a-fA-F]{16,}"|window\.__LOOM_TOKEN\s*=\s*[\'"][0-9a-fA-F]{16,}[\'"])',
+    re.IGNORECASE,
+)
 
 FEATURE_CASES: list[dict[str, Any]] = [
     # modules-and-imports
@@ -362,6 +383,7 @@ FEATURE_CASES: list[dict[str, Any]] = [
         "expected_exit_code": 0,
         "expected_error_code": None,
         "gate_note": "M5.3 --subsystem console|windows PE subsystem selection",
+        "requires_env": "windows",
         "planned_cmd": ["loomc", "build", "--subsystem", "windows", "<scratch>/m5_subsystem_console_and_windows/main.lm", "-o", "<scratch>/m5_subsystem_console_and_windows/gui.exe"],
     },
     {
@@ -517,8 +539,17 @@ def default_run_id() -> str:
 
 
 def validate_run_id(run_id: str) -> str:
-    if not run_id or not SAFE_RUN_ID_RE.match(run_id) or ".." in run_id:
-        raise ValueError(f"invalid run-id '{run_id}': allowed characters are [A-Za-z0-9._-] without '..'")
+    if (
+        not isinstance(run_id, str)
+        or not run_id
+        or not SAFE_RUN_ID_RE.match(run_id)
+        or ".." in run_id
+        or run_id.split(".", 1)[0].lower() in WINDOWS_RESERVED_NAMES
+    ):
+        raise ValueError(
+            f"invalid run-id '{run_id}': must match [A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9], "
+            "contain no '..', and not be a Windows reserved device name"
+        )
     return run_id
 
 
@@ -584,7 +615,7 @@ def resolve_loomc(override: str | None) -> Path:
     return REPO_ROOT / "target" / "debug" / f"loomc{exe_suffix()}"
 
 
-def compute_checkout_source_fingerprint() -> str:
+def _compiler_source_inputs() -> list[tuple[str, Path]]:
     crate_dir = REPO_ROOT / "crates" / "loomc"
     inputs: list[tuple[str, Path]] = []
     for rel, path in [
@@ -595,11 +626,20 @@ def compute_checkout_source_fingerprint() -> str:
             inputs.append((rel, path))
     src_dir = crate_dir / "src"
     if src_dir.is_dir():
-        for p in sorted(src_dir.glob("*.rs")):
-            inputs.append((f"crates/loomc/src/{p.name}", p))
+        for p in sorted(src_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            name_low = p.name.lower()
+            if name_low.endswith((".rs", ".c", ".h", ".inc")):
+                rel_posix = p.relative_to(REPO_ROOT).as_posix()
+                inputs.append((rel_posix, p))
     inputs.sort(key=lambda item: item[0])
+    return inputs
+
+
+def compute_checkout_source_fingerprint() -> str:
     h = hashlib.sha256()
-    for rel, path in inputs:
+    for rel, path in _compiler_source_inputs():
         raw = path.read_bytes().replace(b"\r\n", b"\n")
         h.update(b"FILE ")
         h.update(rel.encode("utf-8"))
@@ -640,11 +680,12 @@ def check_mtime_stale(loomc_path: Path) -> bool:
     if not loomc_path.is_file():
         return True
     bin_mtime = loomc_path.stat().st_mtime
-    crate_dir = REPO_ROOT / "crates" / "loomc"
-    watch_paths = list((crate_dir / "src").glob("*.rs"))
-    for extra in (crate_dir / "Cargo.toml", crate_dir / "build.rs"):
-        if extra.is_file():
-            watch_paths.append(extra)
+    watch_paths = [p for _, p in _compiler_source_inputs()]
+    runtime_dir = REPO_ROOT / "runtime"
+    if runtime_dir.is_dir():
+        for p in runtime_dir.rglob("*"):
+            if p.is_file() and p.name.lower().endswith((".c", ".h", ".inc")):
+                watch_paths.append(p)
     for src in watch_paths:
         if src.stat().st_mtime > bin_mtime:
             return True
@@ -849,7 +890,8 @@ def _probe_webview2_sdk() -> dict[str, Any]:
     ]
     header_hits, loader_hits, entries_scanned = _scan_webview2_files(roots, max_depth=6)
     vendored_dir = REPO_ROOT / "runtime" / "third_party" / "webview2"
-    vendored_header = (vendored_dir / "WebView2.h").is_file()
+    c_abi_header = (REPO_ROOT / "runtime" / "loom_webview2_c_abi.h").is_file()
+    vendored_ref = (vendored_dir / "WebView2.idl").is_file() or (vendored_dir / "WebView2.h").is_file()
     vendored_loader = (vendored_dir / "WebView2Loader.dll").is_file()
     vendored_manifest = (vendored_dir / "VENDORED.md").is_file()
     return {
@@ -860,16 +902,19 @@ def _probe_webview2_sdk() -> dict[str, Any]:
         "loader_found": bool(loader_hits),
         "loader_paths": loader_hits,
         "vendored_dir": str(vendored_dir),
-        "vendored_header": vendored_header,
+        "c_abi_header": c_abi_header,
+        "vendored_abi_ref": vendored_ref,
         "vendored_loader": vendored_loader,
         "vendored_manifest": vendored_manifest,
-        "sdk_ready_in_repo": vendored_header and vendored_loader,
+        "sdk_ready_in_repo": c_abi_header and vendored_loader and vendored_manifest,
         "note": (
-            "No WebView2 SDK header or loader found under SDK/NuGet roots; M5.4 vendors WebView2.h "
-            "and x64 WebView2Loader.dll under runtime/third_party/webview2/. Third-party app copies "
+            "No WebView2 SDK files found under SDK/NuGet roots; M5.4 compiles against strict-C11 "
+            "COM vtables in runtime/loom_webview2_c_abi.h and vendors x64 WebView2Loader.dll plus "
+            "ABI reference + VENDORED.md under runtime/third_party/webview2/. Third-party app copies "
             "under Program Files are intentionally ignored."
             if not header_hits
-            else "Host-provided WebView2 SDK header found; M5.4 still prefers the vendored SDK."
+            else "Host-provided WebView2 SDK header found as reference; M5.4 compiles via strict-C11 "
+            "runtime/loom_webview2_c_abi.h and prefers the vendored x64 WebView2Loader.dll."
         ),
     }
 
@@ -1248,13 +1293,51 @@ def _rel_inside(child: Path, parent: Path, label: str) -> str | None:
     return None
 
 
+_PNG_COLOR_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_PNG_COLOR_DEPTHS = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+_ADAM7_PASSES = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+
+
+def _expected_png_decompressed_size(
+    width: int, height: int, bit_depth: int, color_type: int, interlace: int
+) -> int:
+    bpp = _PNG_COLOR_CHANNELS[color_type] * bit_depth
+    if interlace == 0:
+        row_bytes = (width * bpp + 7) // 8
+        return height * (1 + row_bytes)
+    total = 0
+    for x0, y0, dx, dy in _ADAM7_PASSES:
+        if width <= x0 or height <= y0:
+            continue
+        pw = (width - x0 + dx - 1) // dx
+        ph = (height - y0 + dy - 1) // dy
+        if pw > 0 and ph > 0:
+            total += ph * (1 + (pw * bpp + 7) // 8)
+    return total
+
+
 def validate_png_bytes(data: bytes) -> str | None:
     if len(data) < 33 or not data.startswith(PNG_SIGNATURE):
         return "not a valid PNG (missing 8-byte PNG signature)"
     offset = 8
     saw_ihdr = False
-    saw_idat = False
     saw_iend = False
+    idat_parts: list[bytes] = []
+    width = height = bit_depth = color_type = interlace = 0
     chunk_index = 0
     while offset + 12 <= len(data):
         length = struct.unpack(">I", data[offset : offset + 4])[0]
@@ -1270,12 +1353,19 @@ def validate_png_bytes(data: bytes) -> str | None:
         if chunk_index == 0:
             if ctype != b"IHDR" or length != 13:
                 return "not a valid PNG (first chunk must be 13-byte IHDR)"
-            width, height = struct.unpack(">II", payload[:8])
-            if width <= 0 or height <= 0:
-                return f"not a valid PNG (invalid IHDR dimensions {width}x{height})"
+            width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", payload)
+            if width < MIN_SCREENSHOT_DIM or height < MIN_SCREENSHOT_DIM or width > MAX_SCREENSHOT_DIM or height > MAX_SCREENSHOT_DIM:
+                return (
+                    f"not a valid PNG (IHDR dimensions {width}x{height} outside "
+                    f"[{MIN_SCREENSHOT_DIM}..{MAX_SCREENSHOT_DIM}])"
+                )
+            if color_type not in _PNG_COLOR_DEPTHS or bit_depth not in _PNG_COLOR_DEPTHS[color_type]:
+                return f"not a valid PNG (invalid IHDR color_type={color_type} bit_depth={bit_depth})"
+            if comp != 0 or flt != 0 or interlace not in (0, 1):
+                return "not a valid PNG (invalid IHDR compression/filter/interlace)"
             saw_ihdr = True
         elif ctype == b"IDAT":
-            saw_idat = True
+            idat_parts.append(payload)
         elif ctype == b"IEND":
             if length != 0:
                 return "not a valid PNG (IEND chunk must have zero length)"
@@ -1286,13 +1376,46 @@ def validate_png_bytes(data: bytes) -> str | None:
         chunk_index += 1
     if not saw_ihdr:
         return "not a valid PNG (missing IHDR chunk)"
-    if not saw_idat:
+    if not idat_parts:
         return "not a valid PNG (missing IDAT image data chunk)"
     if not saw_iend:
         return "not a valid PNG (missing IEND terminator chunk)"
     if offset != len(data):
         return "not a valid PNG (trailing bytes after IEND)"
+    expected_bytes = _expected_png_decompressed_size(width, height, bit_depth, color_type, interlace)
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(b"".join(idat_parts), expected_bytes + 1)
+        if not decomp.eof or decomp.unconsumed_tail:
+            return "not a valid PNG (IDAT stream incomplete or exceeds expected scanline size)"
+    except zlib.error as exc:
+        return f"not a valid PNG (IDAT zlib decompression failed: {exc})"
+    if len(raw) != expected_bytes:
+        return (
+            f"not a valid PNG (decompressed IDAT length {len(raw)} != expected "
+            f"{expected_bytes} for {width}x{height})"
+        )
     return None
+
+
+def _extract_codes_from_transcript(stdout_text: str, stderr_text: str) -> set[str]:
+    found: set[str] = set()
+    stripped = stdout_text.strip()
+    if stripped:
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict) and isinstance(parsed.get("diagnostics"), list):
+                for d in parsed["diagnostics"]:
+                    if isinstance(d, dict) and isinstance(d.get("code"), str):
+                        found.add(d["code"])
+        except json.JSONDecodeError:
+            pass
+    for text in (stdout_text, stderr_text):
+        for m in re.findall(r"error\[(E0\d{3})\]", text):
+            found.add(m)
+        for m in re.findall(r'"code"\s*:\s*"(E0\d{3})"', text):
+            found.add(m)
+    return found
 
 
 def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
@@ -1319,6 +1442,25 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
     for k in ("run_id", "timestamp_utc", "git_commit", "loomc_version"):
         if not is_non_empty_str(manifest.get(k)):
             add(f"manifest.{k} must be a non-empty string")
+    rid_val = manifest.get("run_id")
+    if is_non_empty_str(rid_val):
+        try:
+            validate_run_id(rid_val)
+        except ValueError as exc:
+            add(f"manifest.run_id invalid: {exc}")
+        if rid_val != run_dir_resolved.name:
+            add(f"manifest.run_id ({rid_val!r}) does not match run directory name ({run_dir_resolved.name!r})")
+
+    run_kind = manifest.get("run_kind")
+    if not is_str_in(run_kind, VALID_RUN_KINDS):
+        add(f"manifest.run_kind must be one of {VALID_RUN_KINDS}, got {run_kind!r}")
+    target_feature = manifest.get("target_feature")
+    if run_kind == "feature":
+        if not is_str_in(target_feature, tuple(EXPECTED_FEATURES)):
+            add(f"manifest.target_feature must be a valid feature for run_kind='feature', got {target_feature!r}")
+    elif "target_feature" in manifest and target_feature is not None:
+        add(f"manifest.target_feature is only valid for run_kind='feature', got {target_feature!r}")
+
     if manifest.get("schema_version") != "verify-loom-desktop/v1":
         add(f"manifest.schema_version must equal 'verify-loom-desktop/v1', got {manifest.get('schema_version')!r}")
     if not is_str_in(manifest.get("milestone"), VALID_MANIFEST_MILESTONES):
@@ -1364,7 +1506,7 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
 
     counted = {"passed": 0, "failed": 0, "skipped_env": 0, "unmet_precondition": 0}
     seen_ids: set[str] = set()
-    requires_m5_compiler = False
+    requires_m5_compiler = run_kind in ("suite", "feature")
 
     for idx, c in enumerate(cases):
         if not isinstance(c, dict):
@@ -1385,6 +1527,8 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
         for req_str in ("feature", "entry_point", "reason"):
             if not is_non_empty_str(c.get(req_str)):
                 add(f"case {label} missing required non-empty string '{req_str}'")
+        if is_non_empty_str(c.get("reason")) and TOKEN_LEAK_RE.search(c["reason"]):
+            add(f"case {label}.reason exposes RPC token")
 
         mode = c.get("mode")
         if not is_str_in(mode, VALID_MODES):
@@ -1407,6 +1551,34 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
             }[st]
             counted[key] += 1
 
+        # Catalog binding checks for non-self-check runs
+        if run_kind == "self-check":
+            if mode != "meta":
+                add(f"self-check case {label} must have mode 'meta', got {mode!r}")
+            if c.get("feature") != "verify-harness-meta":
+                add(f"self-check case {label} must have feature 'verify-harness-meta', got {c.get('feature')!r}")
+        elif run_kind in ("suite", "feature") and is_non_empty_str(cid):
+            cat = CASE_BY_ID.get(cid)
+            if cat is None:
+                add(f"case {label} is not a registered catalog case ID")
+            else:
+                if c.get("feature") != cat["feature"]:
+                    add(f"case {label}.feature ({c.get('feature')!r}) != catalog feature ({cat['feature']!r})")
+                if mode != cat["mode"]:
+                    add(f"case {label}.mode ({mode!r}) != catalog mode ({cat['mode']!r})")
+                if c.get("expected_exit_code") != cat["expected_exit_code"]:
+                    add(
+                        f"case {label}.expected_exit_code ({c.get('expected_exit_code')!r}) != "
+                        f"catalog ({cat['expected_exit_code']!r})"
+                    )
+                if c.get("expected_error_code") != cat["expected_error_code"]:
+                    add(
+                        f"case {label}.expected_error_code ({c.get('expected_error_code')!r}) != "
+                        f"catalog ({cat['expected_error_code']!r})"
+                    )
+                if cat.get("requires_drop_balance") and c.get("requires_drop_balance") is not True:
+                    add(f"case {label} must set requires_drop_balance=true per catalog")
+
         cmd_val = c.get("command")
         if not isinstance(cmd_val, list) or len(cmd_val) == 0 or not all(is_non_empty_str(x) for x in cmd_val):
             add(f"case {label}.command must be a non-empty array of strings")
@@ -1425,6 +1597,7 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
 
         if "expected_exit_code" not in c:
             add(f"case {label} missing required 'expected_exit_code'")
+            eec: Any = None
         else:
             eec = c["expected_exit_code"]
             if eec is not None and not is_plain_int(eec):
@@ -1434,22 +1607,22 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
 
         if "expected_error_code" not in c:
             add(f"case {label} missing required 'expected_error_code'")
-        elif c["expected_error_code"] is not None and not isinstance(c["expected_error_code"], str):
-            add(f"case {label}.expected_error_code must be string or null")
+        elif c["expected_error_code"] is not None:
+            if not isinstance(c["expected_error_code"], str) or not ERROR_CODE_RE.match(c["expected_error_code"]):
+                add(f"case {label}.expected_error_code must be null or E0xxx, got {c['expected_error_code']!r}")
 
         obs_codes = c.get("observed_error_codes")
-        if not isinstance(obs_codes, list) or not all(isinstance(x, str) for x in obs_codes):
-            add(f"case {label}.observed_error_codes must be an array of strings")
+        if not isinstance(obs_codes, list) or not all(isinstance(x, str) and ERROR_CODE_RE.match(x) for x in obs_codes):
+            add(f"case {label}.observed_error_codes must be an array of E0xxx strings")
             obs_codes = []
 
         if st == "PASS":
             if not is_plain_int(ec):
                 add(f"PASS case {label} must record a concrete integer exit_code, got {ec!r}")
-            exp_ec = c.get("expected_exit_code")
-            if is_plain_int(exp_ec) and (not is_plain_int(ec) or ec != exp_ec):
-                add(
-                    f"PASS case {label} exit_code ({ec}) contradicts expected_exit_code ({exp_ec})"
-                )
+            if not is_plain_int(eec):
+                add(f"PASS case {label} must record a concrete integer expected_exit_code, got {eec!r}")
+            elif is_plain_int(ec) and ec != eec:
+                add(f"PASS case {label} exit_code ({ec}) contradicts expected_exit_code ({eec})")
             exp_err = c.get("expected_error_code")
             if is_non_empty_str(exp_err) and exp_err not in obs_codes:
                 add(
@@ -1461,6 +1634,7 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
             add(f"case {label}.requires_drop_balance must be boolean")
 
         db = c.get("drop_balance")
+        db_valid_dict = False
         if "drop_balance" in c:
             if not isinstance(db, dict):
                 add(f"case {label}.drop_balance must be an object")
@@ -1474,6 +1648,7 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                         add(f"case {label}.drop_balance.{f} must be an integer")
                         fields_ok = False
                 if fields_ok:
+                    db_valid_dict = True
                     if db["allocs"] < 0 or db["drops"] < 0:
                         add(f"case {label}.drop_balance allocs/drops must be non-negative")
                     if db["live"] != db["allocs"] - db["drops"]:
@@ -1496,6 +1671,7 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
         if st == "PASS" and mode in ("headless-rpc", "native-webview2") and "process_cleanup" not in c:
             add(f"PASS {mode} case {label} missing required process_cleanup")
 
+        pc_spawned: list[int] | None = None
         if "process_cleanup" in c:
             pc = c["process_cleanup"]
             if not isinstance(pc, dict):
@@ -1514,6 +1690,7 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                         add(f"case {label}.process_cleanup.spawned_pids contains duplicate PIDs")
                     if st == "PASS" and mode in ("headless-rpc", "native-webview2") and len(sp) == 0:
                         add(f"PASS {mode} case {label} process_cleanup.spawned_pids must be non-empty")
+                    pc_spawned = list(sp)
                 if not isinstance(lp, list) or not all(is_plain_int(x) and x >= 1 for x in lp):
                     add(
                         f"case {label}.process_cleanup.lingering_pids_after_teardown must be an array of positive integers"
@@ -1526,14 +1703,24 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                 if not is_non_empty_str(td):
                     add(f"case {label}.process_cleanup.teardown must be a non-empty string")
 
+        ev_dir_raw = c.get("evidence_dir")
         ev_dir_path, ev_err = resolve_confined_path(
-            run_dir_resolved, c.get("evidence_dir"), f"case {label}.evidence_dir"
+            run_dir_resolved, ev_dir_raw, f"case {label}.evidence_dir"
         )
         if ev_err:
             add(ev_err)
-        elif ev_dir_path is None or not ev_dir_path.is_dir():
-            add(f"case {label} evidence_dir does not exist: {c.get('evidence_dir')!r}")
             ev_dir_path = None
+        else:
+            if is_non_empty_str(cid) and ev_dir_raw != f"cases/{cid}":
+                add(f"case {label}.evidence_dir ({ev_dir_raw!r}) must equal 'cases/{cid}'")
+            if ev_dir_path is None or not ev_dir_path.is_dir():
+                add(f"case {label} evidence_dir does not exist: {ev_dir_raw!r}")
+                ev_dir_path = None
+            elif ev_dir_path == run_dir_resolved:
+                add(f"case {label}.evidence_dir cannot be the run root")
+
+        seen_ui_paths: dict[Path, str] = {}
+        seen_artifact_paths: dict[Path, str] = {}
 
         # ui_artifacts (required for PASS native-webview2)
         if st == "PASS" and mode == "native-webview2" and "ui_artifacts" not in c:
@@ -1560,6 +1747,10 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                         inside_err = _rel_inside(upath, ev_dir_path, file_label)
                         if inside_err:
                             add(inside_err)
+                    if upath in seen_ui_paths:
+                        add(f"{file_label} aliases {seen_ui_paths[upath]}")
+                    else:
+                        seen_ui_paths[upath] = file_label
                     if not upath.is_file():
                         add(f"{file_label} missing artifact file {rel!r}")
                         continue
@@ -1571,6 +1762,8 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                             continue
                         if not dom_text.strip():
                             add(f"{file_label} is empty; native DOM snapshot must contain page markup")
+                        if TOKEN_LEAK_RE.search(dom_text):
+                            add(f"{file_label} exposes RPC token")
                     else:
                         try:
                             png_bytes = upath.read_bytes()
@@ -1585,9 +1778,16 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
         if not isinstance(artifacts, dict):
             add(f"case {label}.artifacts must be an object")
             continue
-        for req_f in ("cmd.txt", "stdout.txt", "stderr.txt", "exit_code.txt"):
+        req_art_keys = ["cmd.txt", "stdout.txt", "stderr.txt", "exit_code.txt"]
+        if st == "PASS" and mode in ("headless-rpc", "native-webview2"):
+            req_art_keys.append("pids_snapshot.json")
+        for req_f in req_art_keys:
             if req_f not in artifacts:
                 add(f"case {label} missing required artifact key '{req_f}'")
+
+        stdout_text = ""
+        stderr_text = ""
+        pids_snap_path: Path | None = None
         for aname, rel in artifacts.items():
             if not is_non_empty_str(aname) or "/" in aname or "\\" in aname or ".." in aname or "\x00" in aname:
                 add(f"case {label}.artifacts has invalid artifact key {aname!r}")
@@ -1601,6 +1801,12 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                 inside_err = _rel_inside(ap, ev_dir_path, f"case {label}.artifacts[{aname!r}]")
                 if inside_err:
                     add(inside_err)
+            if ap in seen_artifact_paths:
+                add(f"case {label}.artifacts[{aname!r}] aliases {seen_artifact_paths[ap]}")
+            else:
+                seen_artifact_paths[ap] = f"artifacts[{aname!r}]"
+            if aname in ("cmd.txt", "stdout.txt", "stderr.txt", "exit_code.txt", "pids_snapshot.json") and ap in seen_ui_paths:
+                add(f"case {label}.artifacts[{aname!r}] aliases {seen_ui_paths[ap]}")
             if not ap.is_file():
                 add(f"case {label} missing artifact file {rel!r}")
                 continue
@@ -1611,12 +1817,21 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                     cmd_text = ""
                 if TOKEN_LEAK_RE.search(cmd_text):
                     add(f"case {label} cmd.txt exposes RPC token")
+            elif aname == "stdout.txt":
+                try:
+                    stdout_text = ap.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    stdout_text = ""
+                if TOKEN_LEAK_RE.search(stdout_text):
+                    add(f"case {label} stdout.txt exposes RPC token")
             elif aname == "stderr.txt":
                 try:
-                    err_text = ap.read_text(encoding="utf-8", errors="replace").lower()
+                    stderr_text = ap.read_text(encoding="utf-8", errors="replace")
                 except OSError:
-                    err_text = ""
-                if "panicked at" in err_text and st != "FAIL":
+                    stderr_text = ""
+                if TOKEN_LEAK_RE.search(stderr_text):
+                    add(f"case {label} stderr.txt exposes RPC token")
+                if "panicked at" in stderr_text.lower() and st != "FAIL":
                     add(f"case {label} with status {st!r} stderr contains Rust panic output")
             elif aname == "exit_code.txt" and "exit_code" in c:
                 try:
@@ -1626,6 +1841,78 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                 expected_str = str(c.get("exit_code"))
                 if raw_ec != expected_str:
                     add(f"case {label} exit_code.txt ({raw_ec}) != manifest exit_code ({expected_str})")
+            elif aname == "pids_snapshot.json":
+                pids_snap_path = ap
+
+        # Cross-check drop_balance verbatim against stderr.txt trace summary
+        if mode != "meta" and (db_valid_dict or (st == "PASS" and (mode in ("headless-rpc", "native-webview2") or rdb is True))):
+            parsed_db = parse_drop_balance(stderr_text)
+            if parsed_db is None:
+                add(f"case {label} stderr.txt missing [loom-trace] summary required to back drop_balance")
+            elif db_valid_dict and parsed_db != db:
+                add(
+                    f"case {label} drop_balance ({db}) contradicts stderr.txt [loom-trace] summary ({parsed_db})"
+                )
+
+        # Cross-check expected_error_code / observed_error_codes against stdout/stderr transcripts
+        if st == "PASS" and mode != "meta":
+            transcript_codes = _extract_codes_from_transcript(stdout_text, stderr_text)
+            exp_err = c.get("expected_error_code")
+            if is_non_empty_str(exp_err) and exp_err not in transcript_codes:
+                add(
+                    f"PASS case {label} expected_error_code ({exp_err!r}) not found in stdout.txt/stderr.txt transcripts"
+                )
+            for oc in obs_codes:
+                if oc not in transcript_codes:
+                    add(
+                        f"PASS case {label} observed_error_codes entry {oc!r} not backed by stdout.txt/stderr.txt"
+                    )
+
+        # Cross-check process_cleanup.spawned_pids against pids_snapshot.json
+        if st == "PASS" and mode in ("headless-rpc", "native-webview2") and pids_snap_path is not None:
+            try:
+                snap_raw = json.loads(pids_snap_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+                add(f"case {label} corrupt pids_snapshot.json: {exc}")
+                snap_raw = None
+            if snap_raw is not None:
+                if not isinstance(snap_raw, list) or len(snap_raw) == 0:
+                    add(f"case {label} pids_snapshot.json must be a non-empty array")
+                else:
+                    snap_pids: list[int] = []
+                    for sidx, item in enumerate(snap_raw):
+                        if (
+                            not isinstance(item, dict)
+                            or not is_plain_int(item.get("pid"))
+                            or item["pid"] < 1
+                            or not is_plain_int(item.get("create_time"))
+                            or item["create_time"] <= 0
+                        ):
+                            add(
+                                f"case {label} pids_snapshot.json[{sidx}] must have positive integer pid and create_time"
+                            )
+                        else:
+                            snap_pids.append(item["pid"])
+                    if pc_spawned is not None and sorted(set(pc_spawned)) != sorted(set(snap_pids)):
+                        add(
+                            f"case {label} process_cleanup.spawned_pids ({pc_spawned}) != "
+                            f"pids_snapshot.json PIDs ({sorted(set(snap_pids))})"
+                        )
+
+    # Suite / feature catalog completeness
+    if run_kind == "suite":
+        expected_ids = {c["id"] for c in FEATURE_CASES}
+        missing_ids = sorted(expected_ids - seen_ids)
+        if missing_ids:
+            add(f"suite manifest missing required catalog cases: {missing_ids}")
+    elif run_kind == "feature" and is_str_in(target_feature, tuple(EXPECTED_FEATURES)):
+        expected_ids = {c["id"] for c in FEATURE_BY_NAME[target_feature]}
+        missing_ids = sorted(expected_ids - seen_ids)
+        extra_ids = sorted(seen_ids - expected_ids)
+        if missing_ids:
+            add(f"feature manifest ({target_feature}) missing required catalog cases: {missing_ids}")
+        if extra_ids:
+            add(f"feature manifest ({target_feature}) contains out-of-scope cases: {extra_ids}")
 
     for k, v in counted.items():
         if summary.get(k) != v:
@@ -1639,9 +1926,55 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
     if manifest.get("status") != expected_status:
         add(f"manifest.status ({manifest.get('status')!r}) inconsistent with case counts (expected {expected_status!r})")
 
-    # Doctor prerequisite checks
+    # Doctor internal & cross-manifest prerequisite checks
     if doc_obj is not None:
         status_val = manifest.get("status")
+        doc_git = doc_obj.get("git")
+        if not isinstance(doc_git, dict) or doc_git.get("commit") != manifest.get("git_commit"):
+            add(
+                f"doctor.git.commit ({doc_git.get('commit') if isinstance(doc_git, dict) else None!r}) "
+                f"!= manifest.git_commit ({manifest.get('git_commit')!r})"
+            )
+        if doc_obj.get("loomc_version") != manifest.get("loomc_version"):
+            add(
+                f"doctor.loomc_version ({doc_obj.get('loomc_version')!r}) "
+                f"!= manifest.loomc_version ({manifest.get('loomc_version')!r})"
+            )
+        cc_doc = doc_obj.get("loomc_doctor")
+        if not isinstance(cc_doc, dict):
+            add("doctor.loomc_doctor must be an object")
+            cc_doc = {}
+        else:
+            if cc_doc.get("ok") is not True:
+                add(f"doctor.loomc_doctor.ok must be true, got {cc_doc.get('ok')!r}")
+            active_ms = doc_obj.get("active_milestone")
+            if cc_doc.get("milestone") != active_ms:
+                add(
+                    f"doctor.loomc_doctor.milestone ({cc_doc.get('milestone')!r}) "
+                    f"!= doctor.active_milestone ({active_ms!r})"
+                )
+            expected_ready = (
+                is_non_empty_str(active_ms)
+                and MILESTONE_ORDER.get(active_ms, -1) >= MILESTONE_ORDER[REQUIRED_MILESTONE]
+            )
+            if doc_obj.get("m5_compiler_ready") is not expected_ready:
+                add(
+                    f"doctor.m5_compiler_ready ({doc_obj.get('m5_compiler_ready')!r}) "
+                    f"contradicts active_milestone ({active_ms!r})"
+                )
+            chk_fp = doc_obj.get("checkout_source_fingerprint")
+            bin_fp = doc_obj.get("binary_source_fingerprint")
+            sub_fp = cc_doc.get("source_fingerprint")
+            if (
+                not is_non_empty_str(chk_fp)
+                or not SHA256_HEX_RE.match(chk_fp)
+                or chk_fp != bin_fp
+                or sub_fp != bin_fp
+            ):
+                add(
+                    "doctor fingerprints (checkout_source_fingerprint, binary_source_fingerprint, "
+                    "loomc_doctor.source_fingerprint) must be identical 64-hex SHA-256 digests"
+                )
         if status_val == "PASS":
             if doc_obj.get("ok") is not True:
                 add(f"PASS manifest requires doctor.ok == true, got {doc_obj.get('ok')!r}")
@@ -1654,14 +1987,8 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
             ss_doc = doc_obj.get("skill_structure")
             if not isinstance(ss_doc, dict) or ss_doc.get("ok") is not True:
                 add("PASS manifest requires doctor.skill_structure.ok == true")
-            chk_fp = doc_obj.get("checkout_source_fingerprint")
-            bin_fp = doc_obj.get("binary_source_fingerprint")
-            if not is_non_empty_str(chk_fp) or not is_non_empty_str(bin_fp) or chk_fp != bin_fp:
-                add("PASS manifest requires matching non-empty checkout_source_fingerprint and binary_source_fingerprint")
-            cc_doc = doc_obj.get("loomc_doctor")
             c11_ok = (
-                isinstance(cc_doc, dict)
-                and isinstance(cc_doc.get("c_compiler"), dict)
+                isinstance(cc_doc.get("c_compiler"), dict)
                 and cc_doc["c_compiler"].get("c11_strict") is True
             )
             if not c11_ok:
@@ -1675,6 +2002,9 @@ def validate_evidence_dir(run_dir: Path) -> tuple[bool, list[str]]:
                 active = doc_obj.get("active_milestone")
                 if not is_str_in(active, ("m5",)) or MILESTONE_ORDER.get(active, -1) < MILESTONE_ORDER["m5"]:
                     add(f"PASS manifest requires doctor.active_milestone >= m5, got {active!r}")
+                ver_str = str(doc_obj.get("loomc_version", ""))
+                if re.search(r"-m[0-4]\b", ver_str):
+                    add(f"PASS M5 manifest has pre-m5 doctor.loomc_version ({ver_str!r})")
         elif status_val == "FAIL":
             if doc_obj.get("ok") is not True:
                 add(f"manifest requires doctor.ok == true, got {doc_obj.get('ok')!r}")
@@ -1723,6 +2053,9 @@ def build_manifest(
     doctor_data: dict[str, Any],
     milestone: str,
     cases: list[dict[str, Any]],
+    *,
+    run_kind: str,
+    target_feature: str | None = None,
 ) -> dict[str, Any]:
     counts = {"passed": 0, "failed": 0, "skipped_env": 0, "unmet_precondition": 0}
     key_map = {
@@ -1740,9 +2073,10 @@ def build_manifest(
         if counts["failed"] == 0 and counts["unmet_precondition"] == 0 and counts["passed"] > 0
         else "FAIL"
     )
-    return {
+    out: dict[str, Any] = {
         "schema_version": "verify-loom-desktop/v1",
         "run_id": run_id,
+        "run_kind": run_kind,
         "timestamp_utc": utc_now(),
         "git_commit": doctor_data["git"]["commit"],
         "loomc_version": doctor_data["loomc_version"] or "unavailable",
@@ -1752,6 +2086,9 @@ def build_manifest(
         "summary": counts,
         "cases": cases,
     }
+    if run_kind == "feature" and target_feature is not None:
+        out["target_feature"] = target_feature
+    return out
 
 
 def prepare_run(
@@ -1827,14 +2164,67 @@ def parse_drop_balance(stderr: str) -> dict[str, int] | None:
     return {"allocs": int(allocs), "drops": int(drops), "live": int(live)}
 
 
-def _pid_alive(pid: int, expected_create_time: int | None = None) -> bool:
+_WIN32_K32_CACHE: Any = None
+
+
+def _win32_kernel32() -> Any:
+    global _WIN32_K32_CACHE
+    if _WIN32_K32_CACHE is not None:
+        return _WIN32_K32_CACHE
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    _WIN32_K32_CACHE = k32
+    return k32
+
+
+def _posix_proc_start_time(pid: int) -> int | None:
+    stat_path = Path(f"/proc/{pid}/stat")
+    if not stat_path.is_file():
+        return None
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        # proc(5): field 3 is index 0; field 22 (starttime) is index 19.
+        if len(fields) <= 19:
+            return None
+        return int(fields[19])
+    except (OSError, ValueError):
+        return None
+
+
+def _pid_alive(pid: int, expected_create_time: int) -> bool:
+    if not is_plain_int(pid) or pid <= 0 or not is_plain_int(expected_create_time) or expected_create_time <= 0:
+        return False
     if os.name == "nt":
         try:
             import ctypes
             from ctypes import wintypes
 
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            k32 = ctypes.windll.kernel32
+            k32 = _win32_kernel32()
             handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
                 return False
@@ -1844,27 +2234,27 @@ def _pid_alive(pid: int, expected_create_time: int | None = None) -> bool:
                     return False
                 if code.value != 259:
                     return False
-                if expected_create_time is not None:
-                    creation = wintypes.FILETIME()
-                    exit_t = wintypes.FILETIME()
-                    kernel_t = wintypes.FILETIME()
-                    user_t = wintypes.FILETIME()
-                    if not k32.GetProcessTimes(
-                        handle,
-                        ctypes.byref(creation),
-                        ctypes.byref(exit_t),
-                        ctypes.byref(kernel_t),
-                        ctypes.byref(user_t),
-                    ):
-                        return False
-                    ct = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
-                    if ct != expected_create_time:
-                        return False
-                return True
+                creation = wintypes.FILETIME()
+                exit_t = wintypes.FILETIME()
+                kernel_t = wintypes.FILETIME()
+                user_t = wintypes.FILETIME()
+                if not k32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_t),
+                    ctypes.byref(kernel_t),
+                    ctypes.byref(user_t),
+                ):
+                    return False
+                ct = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                return ct == expected_create_time
             finally:
                 k32.CloseHandle(handle)
         except Exception:
             return False
+    actual_ct = _posix_proc_start_time(pid)
+    if actual_ct is None or actual_ct != expected_create_time:
+        return False
     try:
         os.kill(pid, 0)
         return True
@@ -1872,13 +2262,14 @@ def _pid_alive(pid: int, expected_create_time: int | None = None) -> bool:
         return False
 
 
-def _terminate_verified_pid(pid: int, expected_create_time: int | None = None) -> tuple[bool, bool]:
+def _terminate_verified_pid(pid: int, expected_create_time: int) -> tuple[bool, bool]:
     """Terminate one exact PID after verifying its creation time on the same handle.
 
+    Fail-closed: refuses to signal if expected_create_time is missing or non-positive.
     Returns (was_running_match, terminated_cleanly). Never kills by image name.
     """
-    if pid <= 0:
-        return False, True
+    if not is_plain_int(pid) or pid <= 0 or not is_plain_int(expected_create_time) or expected_create_time <= 0:
+        return False, False
     if os.name == "nt":
         try:
             import ctypes
@@ -1888,7 +2279,7 @@ def _terminate_verified_pid(pid: int, expected_create_time: int | None = None) -
             PROCESS_TERMINATE = 0x0001
             SYNCHRONIZE = 0x00100000
             WAIT_OBJECT_0 = 0x00000000
-            k32 = ctypes.windll.kernel32
+            k32 = _win32_kernel32()
             access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE
             handle = k32.OpenProcess(access, False, int(pid))
             if not handle:
@@ -1897,22 +2288,21 @@ def _terminate_verified_pid(pid: int, expected_create_time: int | None = None) -
                 code = wintypes.DWORD()
                 if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
                     return False, True
-                if expected_create_time is not None:
-                    creation = wintypes.FILETIME()
-                    exit_t = wintypes.FILETIME()
-                    kernel_t = wintypes.FILETIME()
-                    user_t = wintypes.FILETIME()
-                    if not k32.GetProcessTimes(
-                        handle,
-                        ctypes.byref(creation),
-                        ctypes.byref(exit_t),
-                        ctypes.byref(kernel_t),
-                        ctypes.byref(user_t),
-                    ):
-                        return False, True
-                    ct = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
-                    if ct != expected_create_time:
-                        return False, True
+                creation = wintypes.FILETIME()
+                exit_t = wintypes.FILETIME()
+                kernel_t = wintypes.FILETIME()
+                user_t = wintypes.FILETIME()
+                if not k32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_t),
+                    ctypes.byref(kernel_t),
+                    ctypes.byref(user_t),
+                ):
+                    return False, True
+                ct = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                if ct != expected_create_time:
+                    return False, True
                 k32.TerminateProcess(handle, 1)
                 wait_rc = k32.WaitForSingleObject(handle, 3000)
                 return True, wait_rc == WAIT_OBJECT_0
@@ -1920,6 +2310,8 @@ def _terminate_verified_pid(pid: int, expected_create_time: int | None = None) -
                 k32.CloseHandle(handle)
         except Exception:
             return False, False
+    if not Path("/proc").is_dir():
+        return False, False
     if not _pid_alive(pid, expected_create_time):
         return False, True
     try:
@@ -1944,26 +2336,44 @@ def _stop_tracked_pids(scratch_dir: Path, messages: list[str]) -> int:
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
         messages.append(f"cleanup [FAIL]: corrupt pids.json: {exc}")
         return 1
-    entries: list[dict[str, Any]] = []
-    if isinstance(raw, list):
-        for item in raw:
-            if isinstance(item, int) and not isinstance(item, bool):
-                entries.append({"pid": item, "create_time": None})
-            elif isinstance(item, dict) and is_plain_int(item.get("pid")):
-                entries.append({"pid": item["pid"], "create_time": item.get("create_time")})
+    if not isinstance(raw, list):
+        messages.append("cleanup [FAIL]: pids.json must be a JSON array of {pid, create_time} objects")
+        return 1
+    had_error = False
+    entries: list[dict[str, int]] = []
+    for idx, item in enumerate(raw):
+        if (
+            not isinstance(item, dict)
+            or not is_plain_int(item.get("pid"))
+            or item["pid"] < 1
+            or not is_plain_int(item.get("create_time"))
+            or item["create_time"] <= 0
+        ):
+            messages.append(
+                f"cleanup [FAIL]: refusing to terminate unverified pids.json[{idx}] entry "
+                f"(requires positive integer pid and create_time): {item!r}"
+            )
+            had_error = True
+            continue
+        entries.append({"pid": int(item["pid"]), "create_time": int(item["create_time"])})
     survivors: list[int] = []
     for entry in entries:
-        pid = int(entry["pid"])
-        ctime = entry.get("create_time")
+        pid = entry["pid"]
+        ctime = entry["create_time"]
         matched, stopped = _terminate_verified_pid(pid, ctime)
         if not matched:
+            if not stopped:
+                had_error = True
+                messages.append(
+                    f"cleanup [FAIL]: could not verify start time for tracked PID {pid}; refusing to signal"
+                )
             continue
         if not stopped or _pid_alive(pid, ctime):
             survivors.append(pid)
             messages.append(f"cleanup [FAIL]: tracked PID {pid} still alive after verified-handle termination")
         else:
             messages.append(f"cleanup: terminated tracked PID {pid}")
-    return 1 if survivors else 0
+    return 1 if (had_error or survivors) else 0
 
 
 def cleanup_run(
@@ -1981,13 +2391,19 @@ def cleanup_run(
     sdir = scratch_dir_for(run_id, sroot)
     code = 0
     if sdir.exists():
-        code |= _stop_tracked_pids(sdir, messages)
-        try:
-            shutil.rmtree(sdir)
-            messages.append(f"cleanup: removed scratch dir {sdir}")
-        except OSError as exc:
-            messages.append(f"cleanup [FAIL]: could not remove scratch dir {sdir}: {exc}")
-            code = 1
+        stop_rc = _stop_tracked_pids(sdir, messages)
+        code |= stop_rc
+        if stop_rc != 0:
+            messages.append(
+                f"cleanup [FAIL]: preserving scratch dir {sdir} (pids.json kept for inspection/retry)"
+            )
+        else:
+            try:
+                shutil.rmtree(sdir)
+                messages.append(f"cleanup: removed scratch dir {sdir}")
+            except OSError as exc:
+                messages.append(f"cleanup [FAIL]: could not remove scratch dir {sdir}: {exc}")
+                code = 1
     else:
         messages.append(f"cleanup: scratch dir already absent ({sdir})")
     ev_manifest = aroot / run_id / "manifest.json"
@@ -2070,6 +2486,12 @@ def run_m5_case(defn: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         return _gated_case(defn, doctor_data, run_dir)
 
     requires_env = defn.get("requires_env")
+    if requires_env == "windows" and os.name != "nt":
+        return _skipped_case(
+            defn,
+            "host is non-Windows; Windows PE --subsystem selection requires Windows",
+            run_dir,
+        )
     if requires_env == "non-windows" and os.name == "nt":
         return _skipped_case(
             defn,
@@ -2079,7 +2501,7 @@ def run_m5_case(defn: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if requires_env == "native-webview2" and not native_ui_host_ready(doctor_data):
         return _skipped_case(
             defn,
-            "native WebView2 host prerequisites missing (Windows, WebView2 Runtime, vendored SDK)",
+            "native WebView2 host prerequisites missing (Windows, WebView2 Runtime, C11 ABI + vendored loader)",
             run_dir,
         )
 
@@ -2188,7 +2610,9 @@ def cmd_run_feature(args: argparse.Namespace) -> int:
         "m5_ready": bool(doctor_data.get("m5_compiler_ready")),
     }
     cases = run_feature_cases(args.feature, ctx)
-    manifest = build_manifest(run_id, doctor_data, milestone, cases)
+    manifest = build_manifest(
+        run_id, doctor_data, milestone, cases, run_kind="feature", target_feature=args.feature
+    )
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print_summary(manifest, run_dir)
     return 0 if manifest["status"] == "PASS" else 1
@@ -2211,14 +2635,14 @@ def cmd_run_suite(args: argparse.Namespace) -> int:
     cases: list[dict[str, Any]] = []
     for feat in EXPECTED_FEATURES:
         cases.extend(run_feature_cases(feat, ctx))
-    manifest = build_manifest(run_id, doctor_data, milestone, cases)
+    manifest = build_manifest(run_id, doctor_data, milestone, cases, run_kind="suite")
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print_summary(manifest, run_dir)
     return 0 if manifest["status"] == "PASS" else 1
 
 
 # ---------------------------------------------------------------------------
-# Negative self-check
+# Negative self-check (12 probes against real validator & fail-closed cleanup)
 # ---------------------------------------------------------------------------
 
 
@@ -2226,70 +2650,118 @@ def _write_synthetic_bundle(
     target_dir: Path,
     doctor_payload: dict[str, Any],
     *,
-    mode: str = "compiler",
+    target_feature: str = "modules-and-imports",
+    case_index: int = 0,
     case_mutator: Callable[[dict[str, Any], Path], None] | None = None,
     manifest_mutator: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
-    cid = "synthetic-case"
-    cdir = target_dir / "cases" / cid
-    cdir.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
     (target_dir / "doctor.json").write_text(json.dumps(doctor_payload, indent=2) + "\n", encoding="utf-8")
-    (cdir / "cmd.txt").write_text("loomc check synthetic.lm\n", encoding="utf-8")
-    (cdir / "stdout.txt").write_text("ok\n", encoding="utf-8")
-    (cdir / "stderr.txt").write_text("", encoding="utf-8")
-    (cdir / "exit_code.txt").write_text("0\n", encoding="utf-8")
-    case: dict[str, Any] = {
-        "id": cid,
-        "feature": "modules-and-imports",
-        "entry_point": "synthetic control",
-        "mode": mode,
-        "milestone": "m5",
-        "status": "PASS",
-        "command": ["loomc", "check", "synthetic.lm"],
-        "exit_code": 0,
-        "expected_exit_code": 0,
-        "expected_error_code": None,
-        "observed_error_codes": [],
-        "reason": "synthetic control",
-        "evidence_dir": f"cases/{cid}",
-        "artifacts": {
+    cases_out: list[dict[str, Any]] = []
+    feature_defs = FEATURE_BY_NAME[target_feature]
+    for idx, defn in enumerate(feature_defs):
+        cid = defn["id"]
+        cdir = target_dir / "cases" / cid
+        cdir.mkdir(parents=True, exist_ok=True)
+        mode = defn["mode"]
+        exp_ec = defn["expected_exit_code"]
+        exp_err = defn["expected_error_code"]
+        cmd = list(defn["planned_cmd"])
+        (cdir / "cmd.txt").write_text(" ".join(cmd) + "\n", encoding="utf-8")
+        if exp_err:
+            diag_json = json.dumps(
+                {
+                    "ok": False,
+                    "diagnostics": [
+                        {
+                            "code": exp_err,
+                            "severity": "error",
+                            "message": f"synthetic {exp_err}",
+                            "file": "main.lm",
+                            "line": 1,
+                            "column": 1,
+                        }
+                    ],
+                }
+            )
+            (cdir / "stdout.txt").write_text(diag_json + "\n", encoding="utf-8")
+            obs_codes = [exp_err]
+        else:
+            (cdir / "stdout.txt").write_text("ok\n", encoding="utf-8")
+            obs_codes = []
+        needs_drop = mode in ("headless-rpc", "native-webview2") or bool(defn.get("requires_drop_balance"))
+        stderr_body = "[loom-trace] summary allocs=2 drops=2 live=0\n" if needs_drop else ""
+        (cdir / "stderr.txt").write_text(stderr_body, encoding="utf-8")
+        (cdir / "exit_code.txt").write_text(f"{exp_ec}\n", encoding="utf-8")
+
+        artifacts: dict[str, str] = {
             "cmd.txt": f"cases/{cid}/cmd.txt",
             "stdout.txt": f"cases/{cid}/stdout.txt",
             "stderr.txt": f"cases/{cid}/stderr.txt",
             "exit_code.txt": f"cases/{cid}/exit_code.txt",
-        },
-        "requires_drop_balance": False,
-        "drop_balance": {"allocs": 2, "drops": 2, "live": 0},
-        "process_cleanup": {
-            "spawned_pids": [1234],
-            "lingering_pids_after_teardown": [],
-            "teardown": "exact-pid termination after close",
-        },
-    }
-    if mode == "native-webview2" or mode == "headless-rpc":
-        case["requires_drop_balance"] = True
-    if mode == "native-webview2":
-        dom_path = cdir / "dom_snapshot.txt"
-        png_path = cdir / "screenshot.png"
-        dom_path.write_text("<html><body data-ready=\"true\">control</body></html>\n", encoding="utf-8")
-        png_path.write_bytes(VALID_PNG_BYTES)
-        case["ui_artifacts"] = {
-            "dom_snapshot": f"cases/{cid}/dom_snapshot.txt",
-            "screenshot_png": f"cases/{cid}/screenshot.png",
         }
-    if case_mutator is not None:
-        case_mutator(case, cdir)
+        case: dict[str, Any] = {
+            "id": cid,
+            "feature": defn["feature"],
+            "entry_point": defn["entry_point"],
+            "mode": mode,
+            "milestone": "m5",
+            "status": "PASS",
+            "command": cmd,
+            "exit_code": exp_ec,
+            "expected_exit_code": exp_ec,
+            "expected_error_code": exp_err,
+            "observed_error_codes": obs_codes,
+            "reason": "synthetic control",
+            "evidence_dir": f"cases/{cid}",
+            "artifacts": artifacts,
+        }
+        if defn.get("requires_drop_balance"):
+            case["requires_drop_balance"] = True
+        if needs_drop:
+            case["drop_balance"] = {"allocs": 2, "drops": 2, "live": 0}
+        if mode in ("headless-rpc", "native-webview2"):
+            snap = [{"pid": 1234, "create_time": 133800000000000000}]
+            (cdir / "pids_snapshot.json").write_text(json.dumps(snap) + "\n", encoding="utf-8")
+            artifacts["pids_snapshot.json"] = f"cases/{cid}/pids_snapshot.json"
+            case["process_cleanup"] = {
+                "spawned_pids": [1234],
+                "lingering_pids_after_teardown": [],
+                "teardown": "verified-handle exact-pid termination after close",
+            }
+        if mode == "native-webview2":
+            (cdir / "dom_snapshot.txt").write_text(
+                '<html><body data-ready="true">control</body></html>\n', encoding="utf-8"
+            )
+            (cdir / "screenshot.png").write_bytes(VALID_PNG_BYTES)
+            case["ui_artifacts"] = {
+                "dom_snapshot": f"cases/{cid}/dom_snapshot.txt",
+                "screenshot_png": f"cases/{cid}/screenshot.png",
+            }
+        if case_mutator is not None and idx == case_index:
+            case_mutator(case, cdir)
+        cases_out.append(case)
+
+    git_commit = doctor_payload.get("git", {}).get("commit", "test")
+    loomc_ver = doctor_payload.get("loomc_version", "loomc 1.0.0-m5 (rev test, fp 0123456789abcdef)")
     manifest: dict[str, Any] = {
         "schema_version": "verify-loom-desktop/v1",
         "run_id": target_dir.name,
+        "run_kind": "feature",
+        "target_feature": target_feature,
         "timestamp_utc": utc_now(),
-        "git_commit": "test",
-        "loomc_version": "loomc 1.0.0-m5 (rev test, fp 0123456789abcdef)",
+        "git_commit": git_commit,
+        "loomc_version": loomc_ver,
         "milestone": "m5",
         "status": "PASS",
         "doctor_artifact": "doctor.json",
-        "summary": {"passed": 1, "failed": 0, "skipped_env": 0, "unmet_precondition": 0},
-        "cases": [case],
+        "summary": {
+            "passed": len(cases_out),
+            "failed": 0,
+            "skipped_env": 0,
+            "unmet_precondition": 0,
+        },
+        "cases": cases_out,
     }
     if manifest_mutator is not None:
         manifest_mutator(manifest)
@@ -2307,18 +2779,25 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     m5_ready_doc = copy.deepcopy(doctor_data)
     m5_ready_doc["m5_compiler_ready"] = True
     m5_ready_doc["active_milestone"] = "m5"
+    m5_ready_doc["loomc_version"] = re.sub(r"-m[0-4]\b", "-m5", str(m5_ready_doc.get("loomc_version", "loomc 1.0.0-m5")))
     if isinstance(m5_ready_doc.get("loomc_doctor"), dict):
         m5_ready_doc["loomc_doctor"]["milestone"] = "m5"
+        m5_ready_doc["loomc_doctor"]["ok"] = True
 
     meta_cases: list[dict[str, Any]] = []
 
-    # Control 0: healthy baseline must pass before mutations are trusted.
-    control_dir = probes_root / "baseline_control"
-    _write_synthetic_bundle(control_dir, m5_ready_doc, mode="compiler")
+    # Control 0: healthy feature baselines (compiler + desktop-e2e-app) must pass before mutations are trusted.
+    control_dir = probes_root / "baseline-control"
+    _write_synthetic_bundle(control_dir, m5_ready_doc, target_feature="modules-and-imports")
     ctrl_ok, ctrl_errs = validate_evidence_dir(control_dir)
 
+    e2e_control_dir = probes_root / "e2e-control"
+    _write_synthetic_bundle(e2e_control_dir, m5_ready_doc, target_feature="desktop-e2e-app")
+    ok_nctrl, errs_nctrl = validate_evidence_dir(e2e_control_dir)
+    # In desktop-e2e-app: idx 0 is m5_notes_crud_persist (headless-rpc), idx 3 is m5_notes_native_dom_png (native-webview2).
+
     # Probe 1: schema-incomplete manifest + unexpected extra properties.
-    inc_dir = probes_root / "schema_incomplete"
+    inc_dir = probes_root / "schema-incomplete"
     def mut_incomplete(m: dict[str, Any]) -> None:
         m["unexpected_top"] = True
         c = m["cases"][0]
@@ -2328,7 +2807,8 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     _write_synthetic_bundle(inc_dir, m5_ready_doc, manifest_mutator=mut_incomplete)
     ok_inc, errs_inc = validate_evidence_dir(inc_dir)
     caught_inc = (
-        (not ok_inc)
+        ctrl_ok
+        and (not ok_inc)
         and len(errs_inc) >= 8
         and any("unexpected properties" in e for e in errs_inc)
     )
@@ -2341,15 +2821,15 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
             caught_inc,
             f"validator rejected missing fields and unexpected properties with {len(errs_inc)} errors"
             if caught_inc
-            else f"validator missed schema defects: ok={ok_inc} errs={errs_inc}",
+            else f"ctrl_ok={ctrl_ok} ctrl_errs={ctrl_errs} ok={ok_inc} errs={errs_inc}",
             "\n".join(errs_inc) + "\n",
         )
     )
 
-    # Probe 2: artifact path escape (absolute path and '..').
+    # Probe 2: artifact path escape, root evidence_dir='.', and transcript file aliasing.
     outside_file = scratch_dir / "outside_secret.txt"
     outside_file.write_text("0\n", encoding="utf-8")
-    esc_dir = probes_root / "path_escape"
+    esc_dir = probes_root / "path-escape"
     def mut_escape(case: dict[str, Any], cdir: Path) -> None:
         case["artifacts"]["cmd.txt"] = str(outside_file.resolve())
         case["artifacts"]["stdout.txt"] = "../outside_secret.txt"
@@ -2357,126 +2837,182 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         case["artifacts"]["exit_code.txt"] = str(outside_file.resolve())
     _write_synthetic_bundle(esc_dir, m5_ready_doc, case_mutator=mut_escape)
     ok_esc, errs_esc = validate_evidence_dir(esc_dir)
-    caught_esc = (not ok_esc) and len(errs_esc) >= 4
+
+    alias_dir = probes_root / "artifact-alias"
+    def mut_alias(case: dict[str, Any], cdir: Path) -> None:
+        case["evidence_dir"] = "."
+        case["artifacts"]["stdout.txt"] = case["artifacts"]["cmd.txt"]
+    _write_synthetic_bundle(alias_dir, m5_ready_doc, case_mutator=mut_alias)
+    ok_alias, errs_alias = validate_evidence_dir(alias_dir)
+
+    caught_esc = (
+        ctrl_ok
+        and (not ok_esc)
+        and len(errs_esc) >= 4
+        and (not ok_alias)
+        and any("must equal 'cases/" in e for e in errs_alias)
+        and any("aliases" in e for e in errs_alias)
+    )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-artifact-path-escape",
-            "self-check-negative (artifact path confinement)",
-            ["validate_evidence_dir", str(esc_dir)],
+            "self-check-negative (artifact path confinement, evidence_dir binding, anti-aliasing)",
+            ["validate_evidence_dir", str(esc_dir), str(alias_dir)],
             caught_esc,
-            f"validator blocked absolute and '..' artifact paths with {len(errs_esc)} errors"
+            "validator blocked absolute/'..' escapes, evidence_dir='.', and transcript file aliasing"
             if caught_esc
-            else f"validator allowed path escape: ok={ok_esc} errs={errs_esc}",
-            "\n".join(errs_esc) + "\n",
+            else f"esc={errs_esc}; alias={errs_alias}",
+            "\n".join(errs_esc + errs_alias) + "\n",
         )
     )
 
-    # Probe 3: PASS oracle contradictions (exit_code mismatch, missing error code, null exit_code).
-    contra_dir = probes_root / "pass_exit_contradiction"
+    # Probe 3: PASS oracle contradictions (exit mismatch, null exit/expected_exit, fabricated error code).
+    contra_dir = probes_root / "pass-exit-contradiction"
     def mut_contra(case: dict[str, Any], cdir: Path) -> None:
         case["exit_code"] = 0
         case["expected_exit_code"] = 102
-        case["expected_error_code"] = "E0601"
-        case["observed_error_codes"] = []
         (cdir / "exit_code.txt").write_text("0\n", encoding="utf-8")
     _write_synthetic_bundle(contra_dir, m5_ready_doc, case_mutator=mut_contra)
     ok_contra, errs_contra = validate_evidence_dir(contra_dir)
 
-    null_ec_dir = probes_root / "pass_null_exit"
+    null_ec_dir = probes_root / "pass-null-exit"
     def mut_null_ec(case: dict[str, Any], cdir: Path) -> None:
-        case["exit_code"] = None
+        case["exit_code"] = 0
         case["expected_exit_code"] = None
-        (cdir / "exit_code.txt").write_text("None\n", encoding="utf-8")
     _write_synthetic_bundle(null_ec_dir, m5_ready_doc, case_mutator=mut_null_ec)
     ok_null_ec, errs_null_ec = validate_evidence_dir(null_ec_dir)
+
+    fake_err_dir = probes_root / "pass-fake-error-code"
+    def mut_fake_err(case: dict[str, Any], cdir: Path) -> None:
+        # case index 1 is m5_mod_cycle_e0601 (expects E0601); wipe stdout/stderr so E0601 is unbacked.
+        (cdir / "stdout.txt").write_text("", encoding="utf-8")
+        (cdir / "stderr.txt").write_text("", encoding="utf-8")
+    _write_synthetic_bundle(fake_err_dir, m5_ready_doc, case_index=1, case_mutator=mut_fake_err)
+    ok_ferr, errs_ferr = validate_evidence_dir(fake_err_dir)
 
     caught_contra = (
         ctrl_ok
         and (not ok_contra)
         and any("contradicts expected_exit_code" in e for e in errs_contra)
-        and any("expected_error_code" in e for e in errs_contra)
         and (not ok_null_ec)
-        and any("concrete integer exit_code" in e for e in errs_null_ec)
+        and any("concrete integer expected_exit_code" in e for e in errs_null_ec)
+        and (not ok_ferr)
+        and any("not found in stdout.txt/stderr.txt" in e for e in errs_ferr)
     )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-pass-exit-contradiction",
-            "self-check-negative (PASS oracle contradiction and null exit_code)",
-            ["validate_evidence_dir", str(contra_dir), str(null_ec_dir)],
+            "self-check-negative (PASS oracle mismatch, null expected_exit_code, unbacked error code)",
+            ["validate_evidence_dir", str(contra_dir), str(null_ec_dir), str(fake_err_dir)],
             caught_contra,
-            "validator rejected PASS exit_code mismatch, missing expected_error_code, and null exit_code"
+            "validator rejected PASS exit mismatch, null expected_exit_code, and unbacked error codes"
             if caught_contra
-            else f"control_ok={ctrl_ok} contra={errs_contra} null_ec={errs_null_ec}",
-            "\n".join(errs_contra + errs_null_ec) + "\n",
+            else f"contra={errs_contra}; null_ec={errs_null_ec}; ferr={errs_ferr}",
+            "\n".join(errs_contra + errs_null_ec + errs_ferr) + "\n",
         )
     )
 
-    # Probe 4: PASS native-webview2 missing UI evidence, empty DOM, fake PNG, or 0x0/corrupt PNG.
-    native_control = probes_root / "native_control"
-    _write_synthetic_bundle(native_control, m5_ready_doc, mode="native-webview2")
-    ok_nctrl, errs_nctrl = validate_evidence_dir(native_control)
-
-    missing_ui_dir = probes_root / "native_missing_ui"
+    # Probe 4: PASS native-webview2 UI evidence (missing ui, empty DOM, fake PNG, bad CRC, bad zlib, bad dims).
+    missing_ui_dir = probes_root / "native-missing-ui"
     def mut_missing_ui(case: dict[str, Any], cdir: Path) -> None:
         case.pop("ui_artifacts", None)
-    _write_synthetic_bundle(missing_ui_dir, m5_ready_doc, mode="native-webview2", case_mutator=mut_missing_ui)
+    _write_synthetic_bundle(
+        missing_ui_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=3, case_mutator=mut_missing_ui
+    )
     ok_miss, errs_miss = validate_evidence_dir(missing_ui_dir)
-    miss_caught = (not ok_miss) and any("ui_artifacts" in e for e in errs_miss)
 
-    fake_png_dir = probes_root / "native_fake_png"
+    fake_png_dir = probes_root / "native-fake-png"
     def mut_fake_png(case: dict[str, Any], cdir: Path) -> None:
         (cdir / "screenshot.png").write_bytes(b"this is not a png file\n")
         (cdir / "dom_snapshot.txt").write_text("   \n", encoding="utf-8")
-    _write_synthetic_bundle(fake_png_dir, m5_ready_doc, mode="native-webview2", case_mutator=mut_fake_png)
+    _write_synthetic_bundle(
+        fake_png_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=3, case_mutator=mut_fake_png
+    )
     ok_fake, errs_fake = validate_evidence_dir(fake_png_dir)
-    fake_caught = (
-        (not ok_fake)
+
+    bad_zlib_dir = probes_root / "native-bad-zlib-png"
+    def mut_bad_zlib(case: dict[str, Any], cdir: Path) -> None:
+        bad_png = (
+            PNG_SIGNATURE
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IDAT", b"not-zlib-at-all")
+            + _png_chunk(b"IEND", b"")
+        )
+        (cdir / "screenshot.png").write_bytes(bad_png)
+    _write_synthetic_bundle(
+        bad_zlib_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=3, case_mutator=mut_bad_zlib
+    )
+    ok_zlib, errs_zlib = validate_evidence_dir(bad_zlib_dir)
+
+    bad_dims_dir = probes_root / "native-bad-dims-png"
+    def mut_bad_dims(case: dict[str, Any], cdir: Path) -> None:
+        # 64x64 header with only 32x32 scanlines
+        raw_32 = b"".join(b"\x00" + (b"\x00\x00\x00" * 32) for _ in range(32))
+        bad_png = (
+            PNG_SIGNATURE
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(raw_32))
+            + _png_chunk(b"IEND", b"")
+        )
+        (cdir / "screenshot.png").write_bytes(bad_png)
+    _write_synthetic_bundle(
+        bad_dims_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=3, case_mutator=mut_bad_dims
+    )
+    ok_dims, errs_dims = validate_evidence_dir(bad_dims_dir)
+
+    caught_ui = (
+        ok_nctrl
+        and (not ok_miss)
+        and any("ui_artifacts" in e for e in errs_miss)
+        and (not ok_fake)
         and any("not a valid PNG" in e for e in errs_fake)
         and any("is empty" in e for e in errs_fake)
-    )
-
-    bad_crc_png_dir = probes_root / "native_bad_crc_png"
-    def mut_bad_crc_png(case: dict[str, Any], cdir: Path) -> None:
-        corrupt = bytearray(VALID_PNG_BYTES)
-        corrupt[20] ^= 0xFF
-        (cdir / "screenshot.png").write_bytes(bytes(corrupt))
-    _write_synthetic_bundle(bad_crc_png_dir, m5_ready_doc, mode="native-webview2", case_mutator=mut_bad_crc_png)
-    ok_crc, errs_crc = validate_evidence_dir(bad_crc_png_dir)
-    crc_caught = (not ok_crc) and any("CRC mismatch" in e for e in errs_crc)
-
-    caught_ui = ok_nctrl and miss_caught and fake_caught and crc_caught
-    ui_detail = (
-        "native control passed; validator rejected missing ui_artifacts, empty DOM, fake PNG, and corrupt CRC PNG"
-        if caught_ui
-        else f"native_control_ok={ok_nctrl} errs={errs_nctrl}; miss={errs_miss}; fake={errs_fake}; crc={errs_crc}"
+        and (not ok_zlib)
+        and any("zlib decompression failed" in e for e in errs_zlib)
+        and (not ok_dims)
+        and any("decompressed IDAT length" in e for e in errs_dims)
     )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-native-ui-evidence",
-            "self-check-negative (native WebView2 DOM+PNG evidence)",
-            ["validate_evidence_dir", str(fake_png_dir), str(bad_crc_png_dir)],
+            "self-check-negative (native WebView2 DOM+PNG structure, zlib, and scanline size)",
+            ["validate_evidence_dir", str(fake_png_dir), str(bad_zlib_dir), str(bad_dims_dir)],
             caught_ui,
-            ui_detail,
-            "\n".join(errs_miss + errs_fake + errs_crc) + "\n",
+            "native control passed; validator rejected missing UI, empty DOM, fake PNG, corrupt IDAT zlib, and dimension mismatch"
+            if caught_ui
+            else f"nctrl={ok_nctrl} {errs_nctrl}; miss={errs_miss}; fake={errs_fake}; zlib={errs_zlib}; dims={errs_dims}",
+            "\n".join(errs_miss + errs_fake + errs_zlib + errs_dims) + "\n",
         )
     )
 
-    # Probe 5: PASS runtime process_cleanup (lingering PID, missing process_cleanup, duplicate/empty PIDs).
-    leak_dir = probes_root / "lingering_pid"
+    # Probe 5: PASS runtime process_cleanup (lingering PID, duplicate PIDs, missing pc, unbacked PIDs).
+    leak_dir = probes_root / "lingering-pid"
     def mut_leak(case: dict[str, Any], cdir: Path) -> None:
         case["process_cleanup"]["lingering_pids_after_teardown"] = [424242]
         case["process_cleanup"]["spawned_pids"] = [1234, 1234]
-    _write_synthetic_bundle(leak_dir, m5_ready_doc, mode="native-webview2", case_mutator=mut_leak)
+    _write_synthetic_bundle(
+        leak_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=3, case_mutator=mut_leak
+    )
     ok_leak, errs_leak = validate_evidence_dir(leak_dir)
 
-    missing_pc_dir = probes_root / "missing_process_cleanup"
+    missing_pc_dir = probes_root / "missing-process-cleanup"
     def mut_missing_pc(case: dict[str, Any], cdir: Path) -> None:
         case.pop("process_cleanup", None)
-    _write_synthetic_bundle(missing_pc_dir, m5_ready_doc, mode="headless-rpc", case_mutator=mut_missing_pc)
+    _write_synthetic_bundle(
+        missing_pc_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=0, case_mutator=mut_missing_pc
+    )
     ok_mpc, errs_mpc = validate_evidence_dir(missing_pc_dir)
+
+    fab_pid_dir = probes_root / "fabricated-pids"
+    def mut_fab_pid(case: dict[str, Any], cdir: Path) -> None:
+        case["process_cleanup"]["spawned_pids"] = [999999]
+    _write_synthetic_bundle(
+        fab_pid_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=0, case_mutator=mut_fab_pid
+    )
+    ok_fab, errs_fab = validate_evidence_dir(fab_pid_dir)
 
     caught_leak = (
         ok_nctrl
@@ -2485,54 +3021,65 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         and any("duplicate PIDs" in e for e in errs_leak)
         and (not ok_mpc)
         and any("missing required process_cleanup" in e for e in errs_mpc)
+        and (not ok_fab)
+        and any("pids_snapshot.json PIDs" in e for e in errs_fab)
     )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-lingering-pid",
-            "self-check-negative (required process_cleanup and zero-orphan PID teardown)",
-            ["validate_evidence_dir", str(leak_dir), str(missing_pc_dir)],
+            "self-check-negative (required process_cleanup, zero-orphan teardown, pids_snapshot.json parity)",
+            ["validate_evidence_dir", str(leak_dir), str(missing_pc_dir), str(fab_pid_dir)],
             caught_leak,
-            "validator rejected lingering PIDs, duplicate spawned_pids, and omitted process_cleanup on runtime PASS"
+            "validator rejected lingering PIDs, duplicate PIDs, omitted process_cleanup, and fabricated PIDs"
             if caught_leak
-            else f"native_control_ok={ok_nctrl}; leak={errs_leak}; missing_pc={errs_mpc}",
-            "\n".join(errs_leak + errs_mpc) + "\n",
+            else f"leak={errs_leak}; mpc={errs_mpc}; fab={errs_fab}",
+            "\n".join(errs_leak + errs_mpc + errs_fab) + "\n",
         )
     )
 
-    # Probe 6: PASS manifest with m5_compiler_ready false or unhealthy doctor.
-    unready_dir = probes_root / "pass_unready_doctor"
-    _write_synthetic_bundle(unready_dir, doctor_data, mode="compiler")
+    # Probe 6: PASS manifest with unready doctor OR internally forged/contradictory doctor.json.
+    unready_dir = probes_root / "pass-unready-doctor"
+    _write_synthetic_bundle(unready_dir, doctor_data)
     ok_unready, errs_unready = validate_evidence_dir(unready_dir)
-    unready_caught = ctrl_ok and (not ok_unready) and any("m5_compiler_ready" in e for e in errs_unready)
 
-    bad_doc = copy.deepcopy(m5_ready_doc)
-    bad_doc["ok"] = False
-    bad_doc["host_support_ok"] = False
-    bad_doc["fingerprint_match"] = False
-    if isinstance(bad_doc.get("skill_structure"), dict):
-        bad_doc["skill_structure"]["ok"] = False
-    unhealthy_dir = probes_root / "pass_unhealthy_doctor"
-    _write_synthetic_bundle(unhealthy_dir, bad_doc, mode="compiler")
-    ok_unhealthy, errs_unhealthy = validate_evidence_dir(unhealthy_dir)
-    unhealthy_caught = ctrl_ok and (not ok_unhealthy) and len(errs_unhealthy) >= 4
-    caught_doc = unready_caught and unhealthy_caught
+    forged_doc = copy.deepcopy(m5_ready_doc)
+    forged_doc["loomc_doctor"]["milestone"] = "m4"
+    forged_doc["loomc_doctor"]["ok"] = False
+    forged_doc["loomc_doctor"]["source_fingerprint"] = "deadbeef" * 8
+    forged_doc["git"]["commit"] = "aaaaaaa"
+    forged_dir = probes_root / "pass-forged-doctor"
+    def mut_forged_manifest(m: dict[str, Any]) -> None:
+        m["git_commit"] = "bbbbbbb"
+    _write_synthetic_bundle(forged_dir, forged_doc, manifest_mutator=mut_forged_manifest)
+    ok_forged, errs_forged = validate_evidence_dir(forged_dir)
+
+    caught_doc = (
+        ctrl_ok
+        and (not ok_unready)
+        and any("m5_compiler_ready" in e for e in errs_unready)
+        and (not ok_forged)
+        and any("doctor.loomc_doctor.ok" in e for e in errs_forged)
+        and any("doctor.loomc_doctor.milestone" in e for e in errs_forged)
+        and any("doctor fingerprints" in e for e in errs_forged)
+        and any("doctor.git.commit" in e for e in errs_forged)
+    )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-pass-with-unready-doctor",
-            "self-check-negative (PASS doctor prerequisite)",
-            ["validate_evidence_dir", str(unready_dir)],
+            "self-check-negative (PASS doctor prerequisite and internal consistency)",
+            ["validate_evidence_dir", str(unready_dir), str(forged_dir)],
             caught_doc,
-            "validator rejected PASS bundle with m5_compiler_ready=false and unhealthy doctor.json"
+            "validator rejected m4 doctor and internally contradictory forged doctor.json"
             if caught_doc
-            else f"control_ok={ctrl_ok}; unready ok={ok_unready} errs={errs_unready}; unhealthy ok={ok_unhealthy} errs={errs_unhealthy}",
-            "\n".join(errs_unready + errs_unhealthy) + "\n",
+            else f"unready={errs_unready}; forged={errs_forged}",
+            "\n".join(errs_unready + errs_forged) + "\n",
         )
     )
 
     # Probe 7: unhashable enum values (list/dict) + boolean-as-int must produce structured errors.
-    unhash_dir = probes_root / "unhashable_enum"
+    unhash_dir = probes_root / "unhashable-enum"
     def mut_unhash_case(case: dict[str, Any], cdir: Path) -> None:
         case["mode"] = {"bad": "dict"}
         case["status"] = ["PASS"]
@@ -2574,52 +3121,70 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         )
     )
 
-    # Probe 8: missing or corrupt drop_balance (live != 0) when required.
-    missing_drop_dir = probes_root / "drop_missing"
+    # Probe 8: missing, unbalanced, or stderr-contradicted drop_balance.
+    missing_drop_dir = probes_root / "drop-missing"
     def mut_missing_drop(case: dict[str, Any], cdir: Path) -> None:
         case.pop("drop_balance", None)
-        case["requires_drop_balance"] = True
     _write_synthetic_bundle(
-        missing_drop_dir, m5_ready_doc, mode="headless-rpc", case_mutator=mut_missing_drop
+        missing_drop_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=0, case_mutator=mut_missing_drop
     )
     ok_mdrop, errs_mdrop = validate_evidence_dir(missing_drop_dir)
-    mdrop_caught = (not ok_mdrop) and any("missing required drop_balance" in e for e in errs_mdrop)
 
-    bad_drop_dir = probes_root / "drop_unbalanced"
-    def mut_bad_drop(case: dict[str, Any], cdir: Path) -> None:
-        case["drop_balance"] = {"allocs": 4, "drops": 3, "live": 1}
+    contra_drop_dir = probes_root / "drop-stderr-mismatch"
+    def mut_contra_drop(case: dict[str, Any], cdir: Path) -> None:
+        (cdir / "stderr.txt").write_text("[loom-trace] summary allocs=5 drops=2 live=3\n", encoding="utf-8")
     _write_synthetic_bundle(
-        bad_drop_dir, m5_ready_doc, mode="headless-rpc", case_mutator=mut_bad_drop
+        contra_drop_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=0, case_mutator=mut_contra_drop
     )
-    ok_bdrop, errs_bdrop = validate_evidence_dir(bad_drop_dir)
-    bdrop_caught = (not ok_bdrop) and any("drop_balance" in e for e in errs_bdrop)
-    caught_drop = mdrop_caught and bdrop_caught
+    ok_cdrop, errs_cdrop = validate_evidence_dir(contra_drop_dir)
+
+    empty_trace_dir = probes_root / "drop-empty-stderr"
+    def mut_empty_trace(case: dict[str, Any], cdir: Path) -> None:
+        (cdir / "stderr.txt").write_text("", encoding="utf-8")
+    _write_synthetic_bundle(
+        empty_trace_dir, m5_ready_doc, target_feature="desktop-e2e-app", case_index=0, case_mutator=mut_empty_trace
+    )
+    ok_edrop, errs_edrop = validate_evidence_dir(empty_trace_dir)
+
+    caught_drop = (
+        ok_nctrl
+        and (not ok_mdrop)
+        and any("missing required drop_balance" in e for e in errs_mdrop)
+        and (not ok_cdrop)
+        and any("contradicts stderr.txt" in e for e in errs_cdrop)
+        and (not ok_edrop)
+        and any("stderr.txt missing [loom-trace] summary" in e for e in errs_edrop)
+    )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-drop-balance",
-            "self-check-negative (drop balance live=0)",
-            ["validate_evidence_dir", str(bad_drop_dir)],
+            "self-check-negative (drop balance live=0 and stderr.txt cross-check)",
+            ["validate_evidence_dir", str(contra_drop_dir), str(empty_trace_dir)],
             caught_drop,
-            "validator rejected missing drop_balance and live=1 on PASS headless-rpc case"
+            "validator rejected missing drop_balance, missing stderr trace, and stderr/manifest contradiction"
             if caught_drop
-            else f"missing ok={ok_mdrop} errs={errs_mdrop}; bad ok={ok_bdrop} errs={errs_bdrop}",
-            "\n".join(errs_mdrop + errs_bdrop) + "\n",
+            else f"mdrop={errs_mdrop}; cdrop={errs_cdrop}; edrop={errs_edrop}",
+            "\n".join(errs_mdrop + errs_cdrop + errs_edrop) + "\n",
         )
     )
 
-    # Probe 9: PASS crash/panic/token-leak rejected, while honest FAIL crash evidence is accepted.
-    pass_crash_dir = probes_root / "pass_crash_panic"
+    # Probe 9: PASS crash/panic/token-leak across all channels rejected; honest FAIL crash accepted.
+    pass_crash_dir = probes_root / "pass-crash-panic"
     def mut_pass_crash(case: dict[str, Any], cdir: Path) -> None:
         case["exit_code"] = 101
-        case["command"] = ["app", "--rpc-token", "deadbeef"]
-        (cdir / "cmd.txt").write_text("app --rpc-token deadbeef\n", encoding="utf-8")
+        case["command"] = ["curl", "-H", "X-Loom-Token: 0123456789abcdef0123456789abcdef"]
+        case["reason"] = "LOOM_RPC_TOKEN=0123456789abcdef0123456789abcdef"
+        (cdir / "cmd.txt").write_text("curl -H X-Loom-Token: 0123456789abcdef0123456789abcdef\n", encoding="utf-8")
         (cdir / "exit_code.txt").write_text("101\n", encoding="utf-8")
-        (cdir / "stderr.txt").write_text("thread 'main' panicked at src/main.rs:1\n", encoding="utf-8")
-    _write_synthetic_bundle(pass_crash_dir, m5_ready_doc, mode="compiler", case_mutator=mut_pass_crash)
+        (cdir / "stderr.txt").write_text(
+            "LOOM_RPC_TOKEN=0123456789abcdef0123456789abcdef\nthread 'main' panicked at src/main.rs:1\n",
+            encoding="utf-8",
+        )
+    _write_synthetic_bundle(pass_crash_dir, m5_ready_doc, case_mutator=mut_pass_crash)
     ok_pcrash, errs_pcrash = validate_evidence_dir(pass_crash_dir)
 
-    honest_fail_dir = probes_root / "honest_fail_crash"
+    honest_fail_dir = probes_root / "honest-fail-crash"
     def mut_honest_fail_case(case: dict[str, Any], cdir: Path) -> None:
         case["status"] = "FAIL"
         case["exit_code"] = 101
@@ -2628,11 +3193,15 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         (cdir / "stderr.txt").write_text("thread 'main' panicked at src/main.rs:1\n", encoding="utf-8")
     def mut_honest_fail_manifest(m: dict[str, Any]) -> None:
         m["status"] = "FAIL"
-        m["summary"] = {"passed": 0, "failed": 1, "skipped_env": 0, "unmet_precondition": 0}
+        m["summary"] = {
+            "passed": len(m["cases"]) - 1,
+            "failed": 1,
+            "skipped_env": 0,
+            "unmet_precondition": 0,
+        }
     _write_synthetic_bundle(
         honest_fail_dir,
         m5_ready_doc,
-        mode="compiler",
         case_mutator=mut_honest_fail_case,
         manifest_mutator=mut_honest_fail_manifest,
     )
@@ -2642,32 +3211,108 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         (not ok_pcrash)
         and any("crash exit code 101" in e for e in errs_pcrash)
         and any("Rust panic output" in e for e in errs_pcrash)
-        and any("exposes RPC token" in e for e in errs_pcrash)
+        and any(".reason exposes RPC token" in e for e in errs_pcrash)
+        and any("stderr.txt exposes RPC token" in e for e in errs_pcrash)
+        and any(".command exposes RPC token" in e for e in errs_pcrash)
         and ok_hfail
     )
     meta_cases.append(
         record_meta_case(
             run_dir,
             "meta-catch-pass-crash-and-token-leak",
-            "self-check-negative (PASS crash/panic/token rejection vs honest FAIL acceptance)",
+            "self-check-negative (PASS crash/panic/token rejection across all channels vs honest FAIL)",
             ["validate_evidence_dir", str(pass_crash_dir), str(honest_fail_dir)],
             caught_crash,
-            "validator rejected PASS crash/panic/token leak while accepting honest FAIL crash bundle"
+            "validator rejected PASS crash/panic and token leaks across command/reason/cmd/stderr while accepting honest FAIL"
             if caught_crash
-            else f"pass_crash ok={ok_pcrash} errs={errs_pcrash}; honest_fail ok={ok_hfail} errs={errs_hfail}",
+            else f"pcrash={errs_pcrash}; hfail ok={ok_hfail} errs={errs_hfail}",
             "\n".join(errs_pcrash + errs_hfail) + "\n",
         )
     )
 
-    # Probe 10: cleanup preserves evidence, detects missing manifest, and enforces PID create_time guard.
-    clean_root = probes_root / "cleanup_probe"
+    # Probe 10: catalog completeness, run_id directory binding, and validate_run_id edge cases.
+    cat_dir = probes_root / "catalog-dropped-case"
+    def mut_catalog(m: dict[str, Any]) -> None:
+        m["run_id"] = "wrong-run-id"
+        m["cases"] = m["cases"][:1]
+        m["summary"]["passed"] = 1
+    _write_synthetic_bundle(cat_dir, m5_ready_doc, manifest_mutator=mut_catalog)
+    ok_cat, errs_cat = validate_evidence_dir(cat_dir)
+
+    bad_rids_rejected = True
+    for bad_rid in (".", "..", "CON", "con.txt", "NUL", "../evil", "-bad", "bad."):
+        try:
+            validate_run_id(bad_rid)
+            bad_rids_rejected = False
+        except ValueError:
+            pass
+    caught_cat = (
+        ctrl_ok
+        and bad_rids_rejected
+        and (not ok_cat)
+        and any("does not match run directory name" in e for e in errs_cat)
+        and any("missing required catalog cases" in e for e in errs_cat)
+    )
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-catalog-and-run-id",
+            "self-check-negative (catalog completeness, run_id dir match, reserved run-id rejection)",
+            ["validate_evidence_dir", str(cat_dir)],
+            caught_cat,
+            "validator rejected dropped catalog cases, run_id/dir mismatch, and reserved/dot run-ids"
+            if caught_cat
+            else f"bad_rids_rejected={bad_rids_rejected}; cat={errs_cat}",
+            "\n".join(errs_cat) + "\n",
+        )
+    )
+
+    # Probe 11: fail-closed cleanup refuses unverified PIDs (bare int, missing/null create_time, corrupt JSON)
+    # and preserves scratch dir so pids.json is not lost.
+    fc_root = probes_root / "cleanup-fail-closed"
+    fc_scratch = fc_root / "scratch"
+    fc_artifacts = fc_root / "artifacts"
+    fc_results: list[bool] = []
+    fc_logs: list[str] = []
+    for sub_id, payload in (
+        ("bare-int", json.dumps([os.getpid()])),
+        ("null-ctime", json.dumps([{"pid": os.getpid(), "create_time": None}])),
+        ("corrupt-json", "{not valid json"),
+    ):
+        sdir = fc_scratch / f"loom-desktop-verify-{sub_id}"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "pids.json").write_text(payload + "\n", encoding="utf-8")
+        adir = fc_artifacts / sub_id
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "manifest.json").write_text('{"ok": true}\n', encoding="utf-8")
+        rc_fc, msgs_fc = cleanup_run(sub_id, scratch_root=fc_scratch, artifacts_root=fc_artifacts)
+        # Process is still alive (we're still running!), exit code must be 1, scratch dir preserved.
+        ok_sub = rc_fc == 1 and sdir.is_dir() and (sdir / "pids.json").is_file()
+        fc_results.append(ok_sub)
+        fc_logs.extend(msgs_fc)
+    caught_fc = all(fc_results)
+    meta_cases.append(
+        record_meta_case(
+            run_dir,
+            "meta-catch-cleanup-fail-closed-pid",
+            "self-check-negative (fail-closed PID verification refuses bare/null create_time and preserves scratch)",
+            ["cleanup_run", "bare-int", "null-ctime", "corrupt-json"],
+            caught_fc,
+            "cleanup refused bare-int, null create_time, and corrupt pids.json without killing PID and preserved scratch"
+            if caught_fc
+            else f"fc_results={fc_results} logs={fc_logs}",
+            "\n".join(fc_logs) + "\n",
+        )
+    )
+
+    # Probe 12: cleanup preserves evidence, guards PID create_time mismatch, and fails on missing manifest.
+    clean_root = probes_root / "cleanup-probe"
     clean_scratch = clean_root / "scratch"
     clean_artifacts = clean_root / "artifacts"
     keep_scratch = clean_scratch / "loom-desktop-verify-keep"
     (keep_scratch / "profile").mkdir(parents=True, exist_ok=True)
     (keep_scratch / "profile" / "data.txt").write_text("temp\n", encoding="utf-8")
-    if os.name == "nt":
-        # Bogus create_time for our own live PID proves the handle check refuses mismatched PIDs.
+    if os.name == "nt" or Path("/proc").is_dir():
         (keep_scratch / "pids.json").write_text(
             json.dumps([{"pid": os.getpid(), "create_time": 1}]) + "\n", encoding="utf-8"
         )
@@ -2675,7 +3320,7 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
     keep_artifacts.mkdir(parents=True, exist_ok=True)
     (keep_artifacts / "manifest.json").write_text('{"sentinel": true}\n', encoding="utf-8")
     code_keep, msgs_keep = cleanup_run("keep", scratch_root=clean_scratch, artifacts_root=clean_artifacts)
-    pid_guard_ok = (not _pid_alive(os.getpid(), expected_create_time=1)) if os.name == "nt" else True
+    pid_guard_ok = not _pid_alive(os.getpid(), expected_create_time=1)
     keep_ok = (
         code_keep == 0
         and pid_guard_ok
@@ -2704,7 +3349,7 @@ def cmd_self_check_negative(args: argparse.Namespace) -> int:
         )
     )
 
-    manifest = build_manifest(run_id, doctor_data, "m5", meta_cases)
+    manifest = build_manifest(run_id, doctor_data, "m5", meta_cases, run_kind="self-check")
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print_summary(manifest, run_dir)
     return 0 if manifest["status"] == "PASS" else 1
@@ -2763,7 +3408,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite.add_argument("--loomc", default=None)
     p_suite.set_defaults(func=cmd_run_suite)
 
-    p_neg = sub.add_parser("self-check-negative", help="Prove the validator catches ten injected defects")
+    p_neg = sub.add_parser("self-check-negative", help="Prove the validator and cleanup catch twelve injected defects")
     p_neg.add_argument("--run-id", default=None)
     p_neg.add_argument("--loomc", default=None)
     p_neg.set_defaults(func=cmd_self_check_negative)
